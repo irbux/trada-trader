@@ -5,8 +5,7 @@ trading is the only supported mode for contributions: never point code at live t
 
 ## Before you start
 
-Python 3.11 or newer is required. Fork the repository, clone your fork, and create a virtualenv in
-the repository root:
+Python 3.11 or newer is required. Clone the repository and create a virtualenv in its root:
 
 ```sh
 python -m venv .venv
@@ -27,8 +26,8 @@ git checkout -b task/<task-id>-<slug> origin/main
 
 ## Check your changes locally
 
-- Run the test suite with `python -m pytest` from the repository root. Tests are offline: they mock
-  the broker client and the model calls and need no API keys. Add a test with every behaviour change.
+- When the repository has tests, run `python -m pytest` from the root. Tests must run offline, mock
+  the broker client, and need no API keys. Add a test with every behaviour change.
 - Run `git diff --check` to catch trailing whitespace and other whitespace errors.
 - Keep the diff limited to what the change needs.
 
@@ -38,17 +37,18 @@ git checkout -b task/<task-id>-<slug> origin/main
   real order ids, and keep them out of tests, fixtures, logs and commit messages as well.
 - `.env` stays ignored. When the project needs an example, commit `.env.example` with placeholder
   values only.
-- Code and tests target the Alpaca paper endpoint through a mocked client, never live trading.
+- Tests use a mocked broker client, and any code that talks to Alpaca uses the paper endpoint by
+  default. Never point anything at live trading.
 
 ## Commit messages
 
-Write the subject in the imperative mood, keep it under about 72 characters, and reference the task
-id, for example `task-id: Add order size guard`. Use the body to explain the reason for a change
-when the diff does not make it obvious.
+Write the subject in the imperative mood, under about 72 characters, referencing the task id, for
+example `task-id: Add order size guard`. Explain the reason in the body when the diff does not.
 
 ## Open a pull request
 
-Push your branch to your remote and open a pull request against `main`:
+Push your branch to your remote and open a pull request against `main`. If you work from a fork,
+keep its `main` in sync with this repository and add `--head <your-user>:<branch>`.
 
 ```sh
 git push -u origin task/<task-id>-<slug>
