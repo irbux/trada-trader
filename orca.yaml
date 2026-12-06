@@ -1,0 +1,10 @@
+setupAgentStartupPolicy: wait-for-setup
+scripts:
+  setup: |
+    cd "$ORCA_WORKTREE_PATH"
+    python3 -m venv .venv
+    if [ -f pyproject.toml ]; then
+      .venv/bin/python -m pip --disable-pip-version-check install --no-cache-dir .
+    elif [ -f requirements.txt ]; then
+      .venv/bin/python -m pip --disable-pip-version-check install --no-cache-dir -r requirements.txt
+    fi
