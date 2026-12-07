@@ -23,7 +23,8 @@ from trada.broker.base import (
 )
 from trada.canonical import hash_canonical
 from trada.certificate import CertificateCheck, CertificateContext, CertificateResult
-from trada.clock import UTC, Clock, MarketCalendar, in_window, session_date as calc_session_date
+from trada.clock import UTC, Clock, MarketCalendar, in_window, parse_ts
+from trada.clock import session_date as calc_session_date
 from trada.config import Limits, TradaConfig
 from trada.journal import Journal, verify
 from trada.killswitch import engage, is_engaged
@@ -201,6 +202,10 @@ class SessionRunner:
         if mode not in (Mode.DRY_RUN, Mode.PAPER):
             raise ValueError(f"mode {mode.value!r} is refused")
         with self.state.session_lock():
+            # Read persistent broker state only now, while this run holds the lock.
+            refresh = getattr(self.broker, "refresh", None)
+            if callable(refresh):
+                refresh()
             result = verify(self.state.journal_dir)
             if not result.ok:
                 failure = result.failure
@@ -278,6 +283,10 @@ class SessionRunner:
         interrupted = [s for s in summaries.values()
                        if s.submission_started and not s.ended and not s.recovered]
         if interrupted:
+            # Engage first: a failure in the recovery lookups below cannot undo it.
+            ids = ", ".join(s.session_id for s in interrupted)
+            self._engage(session, "interrupted_session",
+                         f"session(s) {ids} started a submission and did not end")
             for earlier in interrupted:
                 self._recover(session, earlier.session_id, earlier.client_order_ids)
             return Outcome.HALTED, ExitCode.BLOCKED, None
@@ -321,6 +330,10 @@ class SessionRunner:
 
         # Steps 16 and 17: reconcile and check the account.
         self._post_session(session)
+        if is_engaged(self.state.kill_path):
+            # An operator kill during the last order or the reconciliation.
+            self._halt(session, "kill_switch_engaged",
+                       "the kill switch is engaged at the end of the session")
         if session.halts or session.kill_events:
             return Outcome.HALTED, ExitCode.BLOCKED, dry
         if dry.checked.plan.orders:
@@ -337,8 +350,6 @@ class SessionRunner:
             else:
                 data.update(order.to_data())
             self._append(session, "order", data)
-        self._engage(session, "interrupted_session",
-                     f"session {earlier_id} started a submission and did not end")
         self._halt(session, "interrupted_session",
                    f"session {earlier_id} was interrupted; an operator must check it",
                    recovered_session_id=earlier_id)
@@ -504,11 +515,13 @@ class SessionRunner:
             if not report.passed:
                 blocking.append("rules")
         clean = not blocking and plan is not None and report is not None and report.passed
+        checked_at = self.clock.now()
         self._append(session, "dry_run_result", {
-            "clean": clean, "plan_hash": plan.plan_hash if plan else None, "blocking": blocking})
+            "clean": clean, "plan_hash": plan.plan_hash if plan else None, "blocking": blocking,
+            "plan_seq": plan_seq, "checked_at": checked_at})
         checked = None
         if plan is not None and plan_seq is not None:
-            checked = CheckedPlan(plan, plan.plan_hash, clean, plan_seq, self.clock.now(),
+            checked = CheckedPlan(plan, plan.plan_hash, clean, plan_seq, checked_at,
                                   session.session_id)
         return DryRunResult(clean, checks, blocking, plan, report, checked, False, cert)
 
@@ -526,19 +539,41 @@ class SessionRunner:
     # ------------------------------------------------------------------ submit
 
     def submit(self, session: Session, checked: CheckedPlan) -> SubmitResult:
-        """Submit a checked plan. This is the only caller of ``broker.submit_order``."""
+        """Submit a checked plan. This is the only caller of ``broker.submit_order``.
+
+        It does not trust the caller: it reads the dry run result and the plan
+        from the journal of this session, and it binds the plan age to the
+        journaled check time.
+        """
         if not isinstance(checked, CheckedPlan):
             raise SubmissionRefused("plan_not_checked", "submit needs a CheckedPlan")
-        if not checked.clean:
-            raise SubmissionRefused("plan_not_clean", "the dry run was not clean")
+        if session.mode != Mode.PAPER:
+            raise SubmissionRefused("not_paper_session", f"the session mode is {session.mode.value}")
         if checked.session_id != session.session_id:
             raise SubmissionRefused("plan_other_session", "the plan belongs to another session")
-        age = self.clock.now() - checked.checked_at
-        if age > timedelta(seconds=self.config.session.max_plan_age_seconds):
+        records = [r for r in self.journal.records() if r.get("session_id") == session.session_id]
+        if not any(r.get("type") == "session_start" for r in records):
+            raise SubmissionRefused("no_active_session", "the session has no session_start record")
+        if any(r.get("type") == "session_end" for r in records):
+            raise SubmissionRefused("no_active_session", "the session has ended")
+        results = [r["data"] for r in records if r.get("type") == "dry_run_result"]
+        if not results:
+            raise SubmissionRefused("no_dry_run", "the journal has no dry run result for this session")
+        dry = results[-1]
+        if dry.get("plan_hash") != checked.plan_hash or dry.get("plan_seq") != checked.plan_seq:
+            raise SubmissionRefused("plan_changed", "the plan is not the plan of the dry run result")
+        if dry.get("clean") is not True or dry.get("blocking") or not checked.clean:
+            raise SubmissionRefused("plan_not_clean", "the dry run was not clean")
+        try:
+            checked_at = parse_ts(dry.get("checked_at"))
+        except (TypeError, ValueError) as exc:
+            raise SubmissionRefused("plan_changed", "the dry run result has no check time") from exc
+        deadline = checked_at + timedelta(seconds=self.config.session.max_plan_age_seconds)
+        age = self.clock.now() - checked_at
+        if self.clock.now() > deadline:
             raise PlanStale(f"the plan is {age.total_seconds():.0f} s old")
-        record = self.journal.get(checked.plan_seq)
-        if (record is None or record.get("type") != "plan"
-                or record.get("session_id") != session.session_id):
+        record = next((r for r in records if r.get("seq") == checked.plan_seq), None)
+        if record is None or record.get("type") != "plan":
             raise SubmissionRefused("plan_changed", "the plan record is not in the journal")
         data = record["data"]
         if (data.get("plan_hash") != checked.plan_hash
@@ -552,23 +587,35 @@ class SessionRunner:
         session.submission_started = True
         result = SubmitResult()
         for order in plan.orders:
-            if is_engaged(self.state.kill_path):
-                self._halt(session, "kill_switch_engaged", "the kill switch was engaged during submission")
-                result.halt_reason = "kill_switch_engaged"
-                break
             request = OrderRequest(
                 client_order_id=plan.client_order_id(order), symbol=order.symbol,
                 side=order.side, qty=order.qty, order_type=order.order_type,
                 time_in_force=order.time_in_force, limit_price=order.limit_price)
-            accepted = self._submit_one(session, request)
-            if accepted is None:
+            status, _accepted = self._submit_one(session, request, deadline)
+            if status == "killed":
+                self._halt(session, "kill_switch_engaged",
+                           f"the kill switch was engaged before {request.client_order_id}")
+                result.halt_reason = "kill_switch_engaged"
+                break
+            if status == "stale":
+                self._halt(session, "plan_stale",
+                           f"the plan became stale before {request.client_order_id}")
+                result.halt_reason = "plan_stale"
+                break
+            if status == "rejected":
                 self._halt(session, "order_rejected", f"the broker rejected {request.client_order_id}")
                 result.halt_reason = "order_rejected"
                 break
             result.handled.append(request.client_order_id)
         return result
 
-    def _submit_one(self, session: Session, request: OrderRequest) -> BrokerOrder | None:
+    def _submit_one(self, session: Session, request: OrderRequest,
+                    deadline: datetime) -> tuple[str, BrokerOrder | None]:
+        """Submit one order. Return ``submitted``, ``exists``, ``rejected``, ``killed`` or ``stale``.
+
+        The kill switch and the plan age are checked again immediately before
+        each submission attempt, also inside the retry loop.
+        """
         errors = 0
         max_errors = self.config.broker.max_consecutive_errors
         delay = float(self.config.broker.retry_delay_seconds)
@@ -593,7 +640,11 @@ class SessionRunner:
                 self._append(session, "order", {
                     "client_order_id": request.client_order_id, "event": "exists",
                     "status": existing.status, "broker_order_id": existing.broker_order_id, **fields})
-                return existing
+                return "exists", existing
+            if is_engaged(self.state.kill_path):
+                return "killed", None
+            if self.clock.now() > deadline:
+                return "stale", None
             try:
                 accepted = self.broker.submit_order(request)
             except BrokerUnavailable as exc:
@@ -603,11 +654,11 @@ class SessionRunner:
                 self._append(session, "order", {
                     "client_order_id": request.client_order_id, "event": "rejected",
                     "status": "rejected", "broker_order_id": None, "detail": str(exc), **fields})
-                return None
+                return "rejected", None
             self._append(session, "order", {
                 "client_order_id": request.client_order_id, "event": "submitted",
                 "status": accepted.status, "broker_order_id": accepted.broker_order_id, **fields})
-            return accepted
+            return "submitted", accepted
 
     # ------------------------------------------------------------------ after submit
 

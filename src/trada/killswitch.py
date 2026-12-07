@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,24 +35,52 @@ class KillSwitchError(Exception):
 
 
 def is_engaged(path: str | Path) -> bool:
-    """True when the path exists in any form. An error also means engaged."""
+    """True unless ``lstat`` confirms that the path is missing.
+
+    Any other outcome means engaged: a file of any type, a folder, a symbolic
+    link (also a broken one), a FIFO, and any error during the lookup.
+    """
     try:
-        return os.path.lexists(path)
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
     except Exception:
         return True
+    return True
+
+
+MAX_CONTENT_BYTES = 64 * 1024
 
 
 def read_content(path: str | Path) -> Any:
-    """Content of the file for display. Never used for a decision."""
+    """Content of the file for display. Never used for a decision.
+
+    It reads only a confirmed regular file, opened without following a symbolic
+    link and without blocking, so a link to another file or a FIFO is never read.
+    """
     p = Path(path)
     try:
-        if p.is_dir():
-            return {"note": "KILL is a folder"}
-        if p.is_symlink() and not p.exists():
-            return {"note": "KILL is a broken symbolic link"}
-        raw = p.read_bytes()
+        info = os.lstat(p)
+    except OSError as exc:
+        return {"note": f"KILL cannot be inspected: {exc.strerror or exc}"}
+    if stat.S_ISLNK(info.st_mode):
+        return {"note": "KILL is a symbolic link; its target is not read"}
+    if stat.S_ISDIR(info.st_mode):
+        return {"note": "KILL is a folder"}
+    if not stat.S_ISREG(info.st_mode):
+        return {"note": "KILL is not a regular file; it is not read"}
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         return {"note": f"KILL is not readable: {exc.strerror or exc}"}
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # replaced between lstat and open
+            return {"note": "KILL is not a regular file; it is not read"}
+        raw = os.read(fd, MAX_CONTENT_BYTES)
+    except OSError as exc:
+        return {"note": f"KILL is not readable: {exc.strerror or exc}"}
+    finally:
+        os.close(fd)
     text = raw.decode("utf-8", errors="replace")
     try:
         return json.loads(text)
@@ -141,7 +170,7 @@ def release(path: str | Path, *, journal: "Journal", operator: str, reason: str,
         "operator": operator, "old_content": old_content,
     })
     try:
-        if p.is_dir() and not p.is_symlink():
+        if stat.S_ISDIR(os.lstat(p).st_mode):
             os.rmdir(p)
         else:
             os.unlink(p)

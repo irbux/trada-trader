@@ -14,25 +14,32 @@ from trada.state import StateDir, clean_streak, summarize_sessions
 LIVE_LOCKED = "Live mode is locked in this version."
 
 
+REQUIRED_CLEAN_SESSIONS = 20
+
+
 def live_blockers(*, certificate_status: str, streak: int, kill_engaged: bool,
                   journal_ok: bool) -> list[dict[str, Any]]:
-    """The 6 conditions for live. Conditions 4, 5 and 6 are always blocked in trada-0003."""
+    """The 6 conditions for live (trading pipeline spec, section 7).
+
+    Conditions 4, 5 and 6 always show "blocked" in this version. This code
+    does not implement live trading and does not read credentials.
+    """
     return [
-        {"condition": 1, "name": "valid certificate",
+        {"condition": 1, "name": "certificate identity match",
          "state": "met" if certificate_status == "ok" else "blocked",
          "detail": f"certificate status is {certificate_status}"},
-        {"condition": 2, "name": "clean paper sessions in a row",
-         "state": "blocked",
-         "detail": f"clean_streak is {streak}; the live gate (trada-0009) sets the required count"},
-        {"condition": 3, "name": "kill switch released and journal verifies",
+        {"condition": 2, "name": f"{REQUIRED_CLEAN_SESSIONS} clean paper sessions",
+         "state": "met" if streak >= REQUIRED_CLEAN_SESSIONS else "blocked",
+         "detail": f"clean_streak is {streak} of {REQUIRED_CLEAN_SESSIONS}"},
+        {"condition": 3, "name": "kill switch",
          "state": "met" if (not kill_engaged and journal_ok) else "blocked",
          "detail": f"kill_switch_engaged={kill_engaged} journal_ok={journal_ok}"},
-        {"condition": 4, "name": "live broker adapter", "state": "blocked",
-         "detail": "no live broker adapter exists"},
-        {"condition": 5, "name": "live gate", "state": "blocked",
-         "detail": "the live gate is not built (trada-0009)"},
-        {"condition": 6, "name": "owner approval", "state": "blocked",
-         "detail": "the owner has not approved live trading"},
+        {"condition": 4, "name": "owner authorization file", "state": "blocked",
+         "detail": "not met: live mode is locked in this version"},
+        {"condition": 5, "name": "config plus environment switch", "state": "blocked",
+         "detail": "not met: live mode is locked in this version"},
+        {"condition": 6, "name": "live credentials", "state": "blocked",
+         "detail": "not met: live mode is locked in this version"},
     ]
 
 

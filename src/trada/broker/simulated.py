@@ -43,7 +43,19 @@ class SimulatedBroker:
         self.slippage_bps = Decimal(slippage_bps)
         self.market_data = market_data
         self.clock = clock
-        self._state = self._load()
+        # The state file is read at the first use, not here: the runner takes
+        # the session lock first and then calls ``refresh``.
+        self._cached: dict[str, Any] | None = None
+
+    @property
+    def _state(self) -> dict[str, Any]:
+        if self._cached is None:
+            self._cached = self._load()
+        return self._cached
+
+    def refresh(self) -> None:
+        """Forget the cached state. The next call reads ``sim-broker.json`` again."""
+        self._cached = None
 
     # ----- state file -----
 

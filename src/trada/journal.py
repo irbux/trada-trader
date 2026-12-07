@@ -24,6 +24,7 @@ ENVELOPE_FIELDS = frozenset({"v", "seq", "ts", "type", "session_id", "data", "pr
 FORBIDDEN_KEYS = frozenset({"key", "secret", "token", "password", "account_id"})
 DAY_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$")
 HEAD_NAME = "HEAD"
+HEAD_TMP_NAME = "HEAD.tmp"
 LOCK_NAME = ".lock"
 _HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -161,7 +162,7 @@ class Journal:
         return record
 
     def _write_head(self, seq: int, digest: str) -> None:
-        tmp = self.dir / (HEAD_NAME + ".tmp")
+        tmp = self.dir / HEAD_TMP_NAME
         data = canonical_dumps({"seq": seq, "hash": digest}).encode("utf-8")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
@@ -224,9 +225,47 @@ class VerifyResult:
         }
 
 
+@contextmanager
+def _shared_lock(directory: Path) -> Iterator[None]:
+    """Hold the append lock shared while verify reads. Create no file.
+
+    An append holds the lock exclusive, so verify sees the journal before or
+    after an append, never in the middle of one. Without a lock file no
+    append has run yet, and verify reads without a lock.
+    """
+    try:
+        fd = os.open(directory / LOCK_NAME, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def verify(journal_dir: str | Path) -> VerifyResult:
-    """Read-only verification of the whole journal (design note 6.4)."""
+    """Read-only verification of the whole journal (design note 6.4).
+
+    It never raises for a journal problem: an unreadable file or folder is a
+    verification failure (``ok`` false), so the caller can engage the kill switch.
+    """
     directory = Path(journal_dir)
+    try:
+        if not directory.exists():
+            return VerifyResult(ok=True)
+        with _shared_lock(directory):
+            return _verify_snapshot(directory)
+    except Exception as exc:  # an I/O error must not escape as a crash
+        return VerifyResult(ok=False, failure=VerifyFailure(
+            None, None, None, "unreadable", f"{type(exc).__name__}: {exc}"))
+
+
+def _verify_snapshot(directory: Path) -> VerifyResult:
     result = VerifyResult(ok=True)
 
     def fail(file: str | None, line: int | None, seq: Any, check: str, detail: str) -> VerifyResult:
@@ -241,7 +280,8 @@ def verify(journal_dir: str | Path) -> VerifyResult:
 
     day_files: list[Path] = []
     for entry in sorted(directory.iterdir(), key=lambda p: p.name):
-        if entry.name in (HEAD_NAME, LOCK_NAME):
+        if entry.name in (HEAD_NAME, LOCK_NAME, HEAD_TMP_NAME):
+            # HEAD.tmp: an interrupted HEAD replacement. HEAD itself is checked below.
             continue
         if DAY_FILE_RE.fullmatch(entry.name) and entry.is_file() and not entry.is_symlink():
             day_files.append(entry)
@@ -255,7 +295,10 @@ def verify(journal_dir: str | Path) -> VerifyResult:
     for path in day_files:
         name = path.name
         file_date = DAY_FILE_RE.fullmatch(name).group(1)  # type: ignore[union-attr]
-        raw = path.read_bytes()
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return fail(name, None, None, "unreadable", f"cannot read: {exc.strerror or exc}")
         if not raw:
             return fail(name, None, None, "empty_file", "the day file is empty")
         lines = raw.split(b"\n")

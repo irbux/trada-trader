@@ -72,6 +72,10 @@ def basic_certificate_check(ctx: CertificateContext) -> CertificateResult:
         return CertificateResult("unreadable", file_hash, (f"not JSON: {exc}",))
     if not isinstance(doc, dict):
         return CertificateResult("unreadable", file_hash, ("not a JSON object",))
+    # demo = true blocks, whatever else is wrong in the document. This check
+    # comes before every other classification.
+    if doc.get("demo") is True:
+        return CertificateResult("demo", file_hash, ("demo certificate",))
     missing = [name for name in REQUIRED_FIELDS if name not in doc]
     if missing:
         return CertificateResult("unreadable", file_hash, (f"missing fields: {', '.join(missing)}",))
@@ -83,9 +87,6 @@ def basic_certificate_check(ctx: CertificateContext) -> CertificateResult:
     except (TypeError, ValueError) as exc:
         return CertificateResult("unreadable", file_hash, (f"created_at: {exc}",))
 
-    # A demo certificate blocks, even before its hash is checked.
-    if doc["demo"]:
-        return CertificateResult("demo", file_hash, ("demo certificate",))
     body = {k: v for k, v in doc.items() if k != "content_hash"}
     try:
         computed = hash_canonical(body)

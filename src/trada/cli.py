@@ -54,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     group = run.add_mutually_exclusive_group(required=True)
     group.add_argument("--dry-run", action="store_true", help="check only; submit nothing")
     group.add_argument("--mode", choices=[m.value for m in Mode], help="session mode")
-    run.add_argument("--inputs", metavar="FILE", required=True, help="session inputs JSON file")
+    # --inputs is checked in cmd_run, after the live refusal: a live request exits 3.
+    run.add_argument("--inputs", metavar="FILE", help="session inputs JSON file (required)")
 
     status = sub.add_parser("status", help="show mode, kill switch, sessions and live blockers")
     status.add_argument("--json", action="store_true")
@@ -105,9 +106,16 @@ def _err(text: str) -> None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     requested = Mode.DRY_RUN if args.dry_run else Mode(args.mode)
+    # An explicit live request is refused first, before any other check, and
+    # nothing is read or journaled.
+    if requested == Mode.LIVE:
+        _err("refused: live mode is locked in this version")
+        return ExitCode.BLOCKED
+    if not args.inputs:
+        raise UsageError("--inputs is required")
     config = _config(args)
     limits, limits_hash = load_limits(config.limits_path)
-    if requested == Mode.LIVE or config.mode == Mode.LIVE:
+    if config.mode == Mode.LIVE:
         _err("refused: live mode is locked in this version")
         return ExitCode.BLOCKED
     if requested.rank > config.mode.rank:
@@ -181,8 +189,14 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_kill(args: argparse.Namespace) -> int:
     state = _state(args)
     clock = SystemClock()
-    result = verify(state.journal_dir)
-    journal: Journal | None = Journal(state.journal_dir, clock) if result.ok else None
+    # Journal I/O must never stop a manual kill: every journal step is guarded,
+    # and engage() creates the file before it journals.
+    journal: Journal | None = None
+    try:
+        if verify(state.journal_dir).ok:
+            journal = Journal(state.journal_dir, clock)
+    except Exception as exc:
+        _err(f"warning: journal check failed: {exc}")
     if journal is None:
         _err("warning: the journal does not verify; the kill is not journaled")
     else:

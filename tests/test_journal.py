@@ -118,13 +118,32 @@ def test_removed_last_line_fails(jdir):
     _fails(jdir, "head")
 
 
-def test_removed_newest_record_and_rewound_head_fails(jdir):
+def test_rollback_with_rewritten_head_is_caught_only_when_inconsistent(jdir):
+    """A coordinated rollback of records and HEAD.
+
+    Known limitation (design note, risk 1): a hash chain is not a signature.
+    A person who removes the newest records and rewrites HEAD to the new
+    newest record makes a consistent-looking journal, and verify passes. Verify
+    still catches a rollback where HEAD and the records do not agree.
+    """
     build(jdir)
+    records = read_records(jdir)
     path = files(jdir)[-1]
     items = lines(path)
-    write_lines(path, items[:-1])
-    # HEAD still names seq 6: the removal is found.
-    _fails(jdir)
+
+    # Inconsistent rollback: 2 records removed, HEAD rewritten to the first removed one.
+    write_lines(path, items[:-2])
+    (jdir / "HEAD").write_text(canonical_dumps({"seq": 5, "hash": records[4]["hash"]}))
+    _fails(jdir, "head")
+
+    # Inconsistent rollback: HEAD names the right seq with a wrong hash.
+    (jdir / "HEAD").write_text(canonical_dumps({"seq": 4, "hash": records[3]["prev_hash"]}))
+    _fails(jdir, "head")
+
+    # Consistent rollback: HEAD matches the new newest record. Verify cannot detect it.
+    (jdir / "HEAD").write_text(canonical_dumps({"seq": 4, "hash": records[3]["hash"]}))
+    result = verify(jdir)
+    assert result.ok and result.last_seq == 4
 
 
 def test_removed_first_day_file_fails(jdir):
