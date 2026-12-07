@@ -1,0 +1,21 @@
+# Image with code and tests only. Config, state and keys come in at `docker run`.
+FROM python:3.12-slim-bookworm AS build
+WORKDIR /build
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /dist .
+
+FROM python:3.12-slim-bookworm
+ARG TRADA_CODE_COMMIT=unknown
+ENV TRADA_CODE_COMMIT=${TRADA_CODE_COMMIT} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+COPY --from=build /dist /tmp/dist
+RUN pip install --no-cache-dir "$(ls /tmp/dist/*.whl)[test]" && rm -rf /tmp/dist
+RUN useradd --create-home --shell /usr/sbin/nologin trada
+WORKDIR /app
+COPY pyproject.toml ./
+COPY tests ./tests
+RUN chown -R trada:trada /app
+USER trada
+CMD ["trada", "--help"]
