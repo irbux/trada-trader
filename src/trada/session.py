@@ -760,7 +760,10 @@ class SessionRunner:
         one with a ``final`` record: a final record does not mean that its fills
         are complete. A fill is journaled for the quantity and the value that
         the journal does not hold yet, and always before the final record. An
-        order gets at most one final record.
+        order gets at most one final record. A filled quantity that the journal
+        does not hold yet, with no broker average price, is not settled: the
+        order stays pending, and at the timeout it gets no fill record, no
+        final record and a halt.
         """
         finals, filled, values = self._journaled_order_state(session)
         timeout = timedelta(seconds=float(self.config.broker.order_timeout_seconds))
@@ -774,7 +777,7 @@ class SessionRunner:
             for cid in pending:
                 order = self._call(lambda cid=cid: self.broker.get_order_by_client_id(cid))
                 latest[cid] = order
-                if order is None or not order.is_final:
+                if order is None or not order.is_final or self._price_missing(order, filled):
                     still.append(cid)
             pending = still
             if not pending or self.clock.now() >= deadline:
@@ -785,8 +788,14 @@ class SessionRunner:
             order = latest.get(cid)
             if order is None:
                 continue
+            if self._price_missing(order, filled):
+                # Never journal a fill at 0 USD. Without a fill record and a
+                # final record, reconciliation finds the difference.
+                self._halt(session, "order_not_final",
+                           f"{cid} filled {order.filled_qty} with no average fill price")
+                continue
             # The value of the whole fill at the broker, minus the value journaled.
-            total_value = order.filled_qty * (order.filled_avg_price or ZERO)
+            total_value = order.filled_qty * (order.filled_avg_price or ZERO)  # price known here
             new_qty = order.filled_qty - filled.get(cid, ZERO)
             new_value = total_value - values.get(cid, ZERO)
             if new_qty > ZERO:
@@ -800,6 +809,12 @@ class SessionRunner:
                 self._halt(session, "order_underfilled",
                            f"{cid} filled {order.filled_qty} of {order.qty} ({order.status})")
         session.orders_filled = self._count_filled(session)
+
+    @staticmethod
+    def _price_missing(order: BrokerOrder, filled: Mapping[str, Decimal]) -> bool:
+        """A filled quantity that the journal does not hold, with no average price."""
+        new_qty = order.filled_qty - filled.get(order.client_order_id, ZERO)
+        return new_qty > ZERO and order.filled_avg_price is None
 
     def _count_filled(self, session: Session) -> int:
         """Orders with a final record and a full fill, counted from the journal."""

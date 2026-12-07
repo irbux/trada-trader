@@ -149,20 +149,28 @@ class Journal:
             }
             record["hash"] = record_hash(record)
             line = (canonical_dumps(record) + "\n").encode("utf-8")
-            # Check HEAD.tmp before anything is written: a refused append must
-            # leave the day file and HEAD unchanged.
-            self._prepare_head_tmp()
-            day_path = self.dir / f"{record['ts'][:10]}.jsonl"
-            fd = os.open(day_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            # Create the temporary HEAD before anything is written to the day
+            # file: a refused append must leave the day file and HEAD unchanged.
+            head_fd = self._open_head_tmp()
             try:
-                view = memoryview(line)
-                while view:
-                    written = os.write(fd, view)
-                    view = view[written:]
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            self._write_head(seq, record["hash"])
+                day_path = self.dir / f"{record['ts'][:10]}.jsonl"
+                fd = os.open(day_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+                try:
+                    view = memoryview(line)
+                    while view:
+                        written = os.write(fd, view)
+                        view = view[written:]
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except BaseException:
+                os.close(head_fd)
+                try:
+                    os.unlink(self.dir / HEAD_TMP_NAME)
+                except OSError:
+                    pass
+                raise
+            self._write_head(head_fd, seq, record["hash"])
         return record
 
     def _prepare_head_tmp(self) -> None:
@@ -177,18 +185,24 @@ class Journal:
                 raise JournalError("HEAD.tmp is not a regular file; the journal needs a manual check")
             os.unlink(tmp)  # left over from an interrupted HEAD replacement
 
-    def _write_head(self, seq: int, digest: str) -> None:
-        tmp = self.dir / HEAD_TMP_NAME
-        data = canonical_dumps({"seq": seq, "hash": digest}).encode("utf-8")
+    def _open_head_tmp(self) -> int:
+        """Prepare and create HEAD.tmp; return the open file descriptor."""
         self._prepare_head_tmp()
         # Exclusive create, no symbolic link followed: never write through a planted path.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        return os.open(self.dir / HEAD_TMP_NAME,
+                       os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+
+    def _write_head(self, fd: int, seq: int, digest: str) -> None:
+        """Write HEAD into the open HEAD.tmp, then rename it. Call this only
+        after the day file is synced."""
+        data = memoryview(canonical_dumps({"seq": seq, "hash": digest}).encode("utf-8"))
         try:
-            os.write(fd, data)
+            while data:
+                data = data[os.write(fd, data):]
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp, self.dir / HEAD_NAME)
+        os.replace(self.dir / HEAD_TMP_NAME, self.dir / HEAD_NAME)
 
     def records(self) -> list[dict[str, Any]]:
         return read_records(self.dir)
