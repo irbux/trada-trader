@@ -470,7 +470,8 @@ def test_f10_live_without_inputs_option_or_config_exits_3(state_dir):
 
 # ----- f11: the 6 conditions that block live -----
 
-CONDITIONS = ["certificate identity match", "20 clean paper sessions", "kill switch",
+CONDITIONS = ["certificate identity match", "20 clean paper sessions in a row from the same identity",
+              "kill switch",
               "owner authorization file", "config plus environment switch", "live credentials"]
 
 

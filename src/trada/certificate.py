@@ -66,16 +66,21 @@ def basic_certificate_check(ctx: CertificateContext) -> CertificateResult:
     except OSError as exc:
         return CertificateResult("unreadable", None, (f"cannot read: {exc.strerror or exc}",))
     file_hash = sha256_tag(raw)
+    # 1. demo = true blocks, whatever else is wrong in the document. Decode
+    #    without the float rule first, so an unrelated value cannot hide it.
+    try:
+        loose = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        return CertificateResult("unreadable", file_hash, (f"not JSON: {exc}",))
+    if isinstance(loose, dict) and loose.get("demo") is True:
+        return CertificateResult("demo", file_hash, ("demo certificate",))
+    # 2. The certificate itself must have no float value.
     try:
         doc = json.loads(raw.decode("utf-8"), parse_float=_no_float)
     except ValueError as exc:
-        return CertificateResult("unreadable", file_hash, (f"not JSON: {exc}",))
+        return CertificateResult("unreadable", file_hash, (f"not valid: {exc}",))
     if not isinstance(doc, dict):
         return CertificateResult("unreadable", file_hash, ("not a JSON object",))
-    # demo = true blocks, whatever else is wrong in the document. This check
-    # comes before every other classification.
-    if doc.get("demo") is True:
-        return CertificateResult("demo", file_hash, ("demo certificate",))
     missing = [name for name in REQUIRED_FIELDS if name not in doc]
     if missing:
         return CertificateResult("unreadable", file_hash, (f"missing fields: {', '.join(missing)}",))

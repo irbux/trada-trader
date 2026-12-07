@@ -189,27 +189,33 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_kill(args: argparse.Namespace) -> int:
     state = _state(args)
     clock = SystemClock()
-    # Journal I/O must never stop a manual kill: every journal step is guarded,
-    # and engage() creates the file before it journals.
+    # 1. Create the KILL file first. Nothing here waits for the journal.
+    event = engage(state.kill_path, clock=clock, source="operator", trigger="manual",
+                   reason=args.reason, operator=args.operator)
+    _out(f"kill switch {event}")
+    # 2. Then journal and alert, as a best effort. This can wait for the
+    #    journal lock, but the kill switch is already engaged.
     journal: Journal | None = None
     try:
         if verify(state.journal_dir).ok:
             journal = Journal(state.journal_dir, clock)
+        else:
+            _err("warning: the journal does not verify; the kill is not journaled")
     except Exception as exc:
         _err(f"warning: journal check failed: {exc}")
-    if journal is None:
-        _err("warning: the journal does not verify; the kill is not journaled")
-    else:
+    if journal is not None:
         try:
             journal.append("operator_action", {"action": "kill", "operator": args.operator,
                                                "reason": args.reason})
+            journal.append("kill_switch", {"event": event, "trigger": "manual", "source": "operator",
+                                           "reason": args.reason, "operator": args.operator})
         except Exception as exc:
             _err(f"warning: the kill is not journaled: {exc}")
             journal = None
-    event = engage(state.kill_path, clock=clock, source="operator", trigger="manual",
-                   reason=args.reason, operator=args.operator, journal=journal,
-                   alerts=LogAlertSink(journal))
-    _out(f"kill switch {event}")
+    try:
+        LogAlertSink(journal).send("kill_switch", f"kill switch {event}: manual: {args.reason}")
+    except Exception as exc:
+        _err(f"warning: alert failed: {exc}")
     return ExitCode.OK
 
 

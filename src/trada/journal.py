@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -164,7 +165,16 @@ class Journal:
     def _write_head(self, seq: int, digest: str) -> None:
         tmp = self.dir / HEAD_TMP_NAME
         data = canonical_dumps({"seq": seq, "hash": digest}).encode("utf-8")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            info = os.lstat(tmp)
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if not stat.S_ISREG(info.st_mode):
+                raise JournalError("HEAD.tmp is not a regular file; the journal needs a manual check")
+            os.unlink(tmp)  # left over from an interrupted HEAD replacement
+        # Exclusive create, no symbolic link followed: never write through a planted path.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
         try:
             os.write(fd, data)
             os.fsync(fd)
@@ -226,21 +236,21 @@ class VerifyResult:
 
 
 @contextmanager
-def _shared_lock(directory: Path) -> Iterator[None]:
+def _shared_lock(directory: Path) -> Iterator[bool]:
     """Hold the append lock shared while verify reads. Create no file.
 
     An append holds the lock exclusive, so verify sees the journal before or
-    after an append, never in the middle of one. Without a lock file no
-    append has run yet, and verify reads without a lock.
+    after an append, never in the middle of one. Yield ``False`` when there is
+    no lock file yet: then the caller must check again after its read.
     """
     try:
         fd = os.open(directory / LOCK_NAME, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
-        yield
+        yield False
         return
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
-        yield
+        yield True
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -258,8 +268,14 @@ def verify(journal_dir: str | Path) -> VerifyResult:
     try:
         if not directory.exists():
             return VerifyResult(ok=True)
-        with _shared_lock(directory):
-            return _verify_snapshot(directory)
+        for _ in range(3):
+            with _shared_lock(directory) as locked:
+                result = _verify_snapshot(directory)
+            if locked or not os.path.lexists(directory / LOCK_NAME):
+                return result
+            # A first append created the lock while verify read without it:
+            # read again, under the lock.
+        return result
     except Exception as exc:  # an I/O error must not escape as a crash
         return VerifyResult(ok=False, failure=VerifyFailure(
             None, None, None, "unreadable", f"{type(exc).__name__}: {exc}"))
@@ -280,8 +296,14 @@ def _verify_snapshot(directory: Path) -> VerifyResult:
 
     day_files: list[Path] = []
     for entry in sorted(directory.iterdir(), key=lambda p: p.name):
-        if entry.name in (HEAD_NAME, LOCK_NAME, HEAD_TMP_NAME):
-            # HEAD.tmp: an interrupted HEAD replacement. HEAD itself is checked below.
+        if entry.name in (HEAD_NAME, HEAD_TMP_NAME):
+            # HEAD and HEAD.tmp must be regular files. HEAD.tmp is a leftover of an
+            # interrupted HEAD replacement; the next append removes it.
+            if not stat.S_ISREG(os.lstat(entry).st_mode):
+                return fail(entry.name, None, None, "unexpected_file",
+                            f"{entry.name} is not a regular file")
+            continue
+        if entry.name == LOCK_NAME:
             continue
         if DAY_FILE_RE.fullmatch(entry.name) and entry.is_file() and not entry.is_symlink():
             day_files.append(entry)

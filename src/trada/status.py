@@ -28,9 +28,13 @@ def live_blockers(*, certificate_status: str, streak: int, kill_engaged: bool,
         {"condition": 1, "name": "certificate identity match",
          "state": "met" if certificate_status == "ok" else "blocked",
          "detail": f"certificate status is {certificate_status}"},
-        {"condition": 2, "name": f"{REQUIRED_CLEAN_SESSIONS} clean paper sessions",
-         "state": "met" if streak >= REQUIRED_CLEAN_SESSIONS else "blocked",
-         "detail": f"clean_streak is {streak} of {REQUIRED_CLEAN_SESSIONS}"},
+        {"condition": 2,
+         "name": f"{REQUIRED_CLEAN_SESSIONS} clean paper sessions in a row from the same identity",
+         # Blocked in this version: no session carries identity evidence yet.
+         "state": "blocked",
+         "detail": (f"needs {REQUIRED_CLEAN_SESSIONS} consecutive clean paper sessions from the "
+                    f"same running identity; this version has no identity evidence "
+                    f"(clean_streak is {streak})")},
         {"condition": 3, "name": "kill switch",
          "state": "met" if (not kill_engaged and journal_ok) else "blocked",
          "detail": f"kill_switch_engaged={kill_engaged} journal_ok={journal_ok}"},

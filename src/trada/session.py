@@ -81,6 +81,13 @@ class Check:
         return {"name": self.name, "ok": self.ok, "blocking": self.blocking, "detail": self.detail}
 
 
+@dataclass
+class _Attempt:
+    """Broker errors in a row for one order."""
+
+    errors: int = 0
+
+
 @dataclass(frozen=True)
 class CheckedPlan:
     """A plan that the dry run checked and journaled. Only the runner creates one."""
@@ -165,6 +172,8 @@ class SessionRunner:
         self.package_version = package_version
         self.code_commit = code_commit
         self.clock_kind = clock_kind or getattr(clock, "kind", "system")
+        # The session that this runner opened and whose session lock it holds now.
+        self._active_session_id: str | None = None
 
     # ------------------------------------------------------------------ helpers
 
@@ -241,7 +250,11 @@ class SessionRunner:
                 "package_version": self.package_version,
                 "code_commit": self.code_commit,
             })
-            yield session
+            self._active_session_id = session.session_id
+            try:
+                yield session
+            finally:
+                self._active_session_id = None
 
     def end_session(self, session: Session, outcome: Outcome) -> None:
         self._append(session, "session_end", {
@@ -590,19 +603,25 @@ class SessionRunner:
     def submit(self, session: Session, checked: CheckedPlan) -> SubmitResult:
         """Submit a checked plan. This is the only caller of ``broker.submit_order``.
 
-        It does not trust the caller: it reads the dry run result and the plan
-        from the journal of this session, and it binds the plan age to the
-        journaled check time.
+        It does not trust the caller or the session object: the session must be
+        the one that this runner holds the session lock for, its journaled mode
+        must be paper, and the dry run result, the plan and the check time are
+        read from the journal.
         """
         if not isinstance(checked, CheckedPlan):
             raise SubmissionRefused("plan_not_checked", "submit needs a CheckedPlan")
-        if session.mode != Mode.PAPER:
-            raise SubmissionRefused("not_paper_session", f"the session mode is {session.mode.value}")
+        if self._active_session_id is None or session.session_id != self._active_session_id:
+            raise SubmissionRefused("no_active_session",
+                                    "the session is not the session this runner holds the lock for")
         if checked.session_id != session.session_id:
             raise SubmissionRefused("plan_other_session", "the plan belongs to another session")
         records = [r for r in self.journal.records() if r.get("session_id") == session.session_id]
-        if not any(r.get("type") == "session_start" for r in records):
-            raise SubmissionRefused("no_active_session", "the session has no session_start record")
+        starts = [r["data"] for r in records if r.get("type") == "session_start"]
+        if len(starts) != 1:
+            raise SubmissionRefused("no_active_session", "the session has no single session_start record")
+        if starts[0].get("mode") != Mode.PAPER.value or session.mode != Mode.PAPER:
+            raise SubmissionRefused("not_paper_session",
+                                    f"the journaled session mode is {starts[0].get('mode')}")
         if any(r.get("type") == "session_end" for r in records):
             raise SubmissionRefused("no_active_session", "the session has ended")
         results = [r["data"] for r in records if r.get("type") == "dry_run_result"]
@@ -630,97 +649,121 @@ class SessionRunner:
                 or checked.plan.plan_hash != checked.plan_hash):
             raise SubmissionRefused("plan_changed", "the plan does not match the journaled plan")
 
+        # The checked-plan gate is passed.
         plan = checked.plan
         session.submitted_plan = plan
         self._append(session, "submission_start",
                      {"plan_hash": checked.plan_hash, "plan_seq": checked.plan_seq})
         session.submission_started = True
         result = SubmitResult()
+        halts = {"killed": ("kill_switch_engaged", "the kill switch was engaged before"),
+                 "stale": ("plan_stale", "the plan became stale before"),
+                 "rejected": ("order_rejected", "the broker rejected")}
         for order in plan.orders:
             request = OrderRequest(
                 client_order_id=plan.client_order_id(order), symbol=order.symbol,
                 side=order.side, qty=order.qty, order_type=order.order_type,
                 time_in_force=order.time_in_force, limit_price=order.limit_price)
-            status, _accepted = self._submit_one(session, request, deadline)
-            if status == "killed":
-                self._halt(session, "kill_switch_engaged",
-                           f"the kill switch was engaged before {request.client_order_id}")
-                result.halt_reason = "kill_switch_engaged"
+            attempt = _Attempt()
+            while True:
+                status = self._submit_one(session, request, deadline, attempt)
+                if status != "send":
+                    break
+                # The one broker submission call of the package.
+                try:
+                    accepted = self.broker.submit_order(request)
+                except BrokerUnavailable as exc:
+                    self._count_error(attempt, exc)
+                    continue
+                except BrokerRejected as exc:
+                    self._order_record(session, request, "rejected", "rejected", None, detail=str(exc))
+                    status = "rejected"
+                    break
+                self._order_record(session, request, "submitted", accepted.status,
+                                   accepted.broker_order_id)
+                status = "submitted"
                 break
-            if status == "stale":
-                self._halt(session, "plan_stale",
-                           f"the plan became stale before {request.client_order_id}")
-                result.halt_reason = "plan_stale"
-                break
-            if status == "rejected":
-                self._halt(session, "order_rejected", f"the broker rejected {request.client_order_id}")
-                result.halt_reason = "order_rejected"
+            if status in halts:
+                reason, text = halts[status]
+                self._halt(session, reason, f"{text} {request.client_order_id}")
+                result.halt_reason = reason
                 break
             result.handled.append(request.client_order_id)
             if request.client_order_id not in session.handled:
                 session.handled.append(request.client_order_id)
         return result
 
-    def _submit_one(self, session: Session, request: OrderRequest,
-                    deadline: datetime) -> tuple[str, BrokerOrder | None]:
-        """Submit one order. Return ``submitted``, ``exists``, ``rejected``, ``killed`` or ``stale``.
+    def _order_record(self, session: Session, request: OrderRequest, event: str, status: str,
+                      broker_order_id: str | None, **extra: Any) -> None:
+        self._append(session, "order", {
+            "client_order_id": request.client_order_id, "event": event, "status": status,
+            "broker_order_id": broker_order_id, "symbol": request.symbol, "side": request.side,
+            "qty": request.qty, "order_type": request.order_type,
+            "time_in_force": request.time_in_force, "limit_price": request.limit_price, **extra})
 
-        The kill switch and the plan age are checked again immediately before
-        each submission attempt, also inside the retry loop.
+    def _count_error(self, attempt: "_Attempt", exc: Exception) -> None:
+        attempt.errors += 1
+        if attempt.errors >= self.config.broker.max_consecutive_errors:
+            raise BrokerErrorsExceeded(f"{attempt.errors} broker errors in a row: {exc}") from exc
+        self.clock.sleep(float(self.config.broker.retry_delay_seconds))
+
+    def _submit_one(self, session: Session, request: OrderRequest, deadline: datetime,
+                    attempt: "_Attempt") -> str:
+        """The checks before one submission attempt. ``submit`` is its only caller.
+
+        Return ``exists`` (the broker has the client_order_id: never send it
+        again), ``killed``, ``stale`` or ``send``. ``submit`` makes the broker
+        call only on ``send``, so the kill switch, the plan age and the
+        duplicate id are checked immediately before every attempt, retries too.
         """
-        errors = 0
-        max_errors = self.config.broker.max_consecutive_errors
-        delay = float(self.config.broker.retry_delay_seconds)
-        fields = {"symbol": request.symbol, "side": request.side, "qty": request.qty,
-                  "order_type": request.order_type, "time_in_force": request.time_in_force,
-                  "limit_price": request.limit_price}
-
-        def failed(exc: Exception) -> None:
-            nonlocal errors
-            errors += 1
-            if errors >= max_errors:
-                raise BrokerErrorsExceeded(f"{errors} broker errors in a row: {exc}") from exc
-            self.clock.sleep(delay)
-
         while True:
             try:
                 existing = self.broker.get_order_by_client_id(request.client_order_id)
             except BrokerUnavailable as exc:
-                failed(exc)
+                self._count_error(attempt, exc)
                 continue
             if existing is not None:
-                self._append(session, "order", {
-                    "client_order_id": request.client_order_id, "event": "exists",
-                    "status": existing.status, "broker_order_id": existing.broker_order_id, **fields})
-                return "exists", existing
+                self._order_record(session, request, "exists", existing.status,
+                                   existing.broker_order_id)
+                return "exists"
             if is_engaged(self.state.kill_path):
-                return "killed", None
+                return "killed"
             if self.clock.now() > deadline:
-                return "stale", None
-            try:
-                accepted = self.broker.submit_order(request)
-            except BrokerUnavailable as exc:
-                failed(exc)
-                continue
-            except BrokerRejected as exc:
-                self._append(session, "order", {
-                    "client_order_id": request.client_order_id, "event": "rejected",
-                    "status": "rejected", "broker_order_id": None, "detail": str(exc), **fields})
-                return "rejected", None
-            self._append(session, "order", {
-                "client_order_id": request.client_order_id, "event": "submitted",
-                "status": accepted.status, "broker_order_id": accepted.broker_order_id, **fields})
-            return "submitted", accepted
+                return "stale"
+            return "send"
 
     # ------------------------------------------------------------------ after submit
 
+    def _journaled_order_state(self, session: Session) -> tuple[set[str], dict[str, Decimal]]:
+        """Client order ids with a ``final`` order record, and the filled quantity
+        journaled per client order id, for this session."""
+        finals: set[str] = set()
+        filled: dict[str, Decimal] = {}
+        for record in self.journal.records():
+            if record.get("session_id") != session.session_id:
+                continue
+            data = record.get("data") or {}
+            if record.get("type") == "order" and data.get("event") == "final":
+                finals.add(data["client_order_id"])
+            elif record.get("type") == "fill":
+                cid = data["client_order_id"]
+                filled[cid] = filled.get(cid, ZERO) + Decimal(data["qty"])
+        return finals, filled
+
     def _await_final(self, session: Session, plan: Plan, handled: list[str]) -> None:
-        """Step 15: wait until every order is final or the timeout ends."""
+        """Step 15: wait until every order is final or the timeout ends.
+
+        Safe to call more than once: an order that already has a ``final``
+        record is not polled or journaled again, and a fill is journaled only
+        for the quantity that the journal does not hold yet.
+        """
+        finals, filled = self._journaled_order_state(session)
         timeout = timedelta(seconds=float(self.config.broker.order_timeout_seconds))
         delay = float(self.config.broker.retry_delay_seconds)
         deadline = self.clock.now() + timeout
         latest: dict[str, BrokerOrder | None] = {}
-        pending = list(handled)
+        pending = [cid for cid in handled if cid not in finals]
+        to_journal = list(pending)
         while True:
             still: list[str] = []
             for cid in pending:
@@ -733,21 +776,32 @@ class SessionRunner:
                 break
             self.clock.sleep(delay)
 
-        for cid in handled:
+        for cid in to_journal:
             order = latest.get(cid)
             if order is None:
                 continue
             if order.is_final:
                 self._append(session, "order", {"event": "final", **order.to_data()})
-            if order.filled_qty > ZERO:
+            new_qty = order.filled_qty - filled.get(cid, ZERO)
+            if new_qty > ZERO:
                 self._append(session, "fill", {
                     "client_order_id": cid, "symbol": order.symbol, "side": order.side,
-                    "qty": order.filled_qty, "price": order.filled_avg_price})
-            if order.is_final and order.filled_qty == order.qty:
-                session.orders_filled += 1
-            elif order.is_final:
+                    "qty": new_qty, "price": order.filled_avg_price})
+            if order.is_final and order.filled_qty != order.qty:
                 self._halt(session, "order_underfilled",
                            f"{cid} filled {order.filled_qty} of {order.qty} ({order.status})")
+        session.orders_filled = self._count_filled(session)
+
+    def _count_filled(self, session: Session) -> int:
+        """Orders with a final record and a full fill, counted from the journal."""
+        count = 0
+        for record in self.journal.records():
+            data = record.get("data") or {}
+            if (record.get("session_id") == session.session_id and record.get("type") == "order"
+                    and data.get("event") == "final"
+                    and Decimal(data["filled_qty"]) == Decimal(data["qty"])):
+                count += 1
+        return count
 
     def _post_session(self, session: Session) -> None:
         """Step 16: post-session snapshot, reconciliation and account checks."""
