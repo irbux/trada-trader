@@ -149,6 +149,9 @@ class Journal:
             }
             record["hash"] = record_hash(record)
             line = (canonical_dumps(record) + "\n").encode("utf-8")
+            # Check HEAD.tmp before anything is written: a refused append must
+            # leave the day file and HEAD unchanged.
+            self._prepare_head_tmp()
             day_path = self.dir / f"{record['ts'][:10]}.jsonl"
             fd = os.open(day_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
             try:
@@ -162,9 +165,9 @@ class Journal:
             self._write_head(seq, record["hash"])
         return record
 
-    def _write_head(self, seq: int, digest: str) -> None:
+    def _prepare_head_tmp(self) -> None:
+        """Refuse a HEAD.tmp that is not a regular file; remove an ordinary leftover."""
         tmp = self.dir / HEAD_TMP_NAME
-        data = canonical_dumps({"seq": seq, "hash": digest}).encode("utf-8")
         try:
             info = os.lstat(tmp)
         except FileNotFoundError:
@@ -173,6 +176,11 @@ class Journal:
             if not stat.S_ISREG(info.st_mode):
                 raise JournalError("HEAD.tmp is not a regular file; the journal needs a manual check")
             os.unlink(tmp)  # left over from an interrupted HEAD replacement
+
+    def _write_head(self, seq: int, digest: str) -> None:
+        tmp = self.dir / HEAD_TMP_NAME
+        data = canonical_dumps({"seq": seq, "hash": digest}).encode("utf-8")
+        self._prepare_head_tmp()
         # Exclusive create, no symbolic link followed: never write through a planted path.
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
         try:

@@ -322,8 +322,16 @@ def test_r5b_head_tmp_folder_fails_verify_and_blocks_append(tmp_path):
     (jdir / "HEAD.tmp").mkdir()
     result = verify(jdir)
     assert not result.ok and result.failure.check == "unexpected_file"
+    day, head = jdir / "2026-12-07.jsonl", jdir / "HEAD"
+    day_before, head_before = day.read_bytes(), head.read_bytes()
     with pytest.raises(JournalError):
         journal.append("alert", {"kind": "a", "message": "2"})
+    # Round 3, item 3: a refused append changes nothing.
+    assert day.read_bytes() == day_before
+    assert head.read_bytes() == head_before
+    (jdir / "HEAD.tmp").rmdir()
+    result = verify(jdir)
+    assert result.ok and result.warnings == [] and result.last_seq == 1
 
 
 def test_r5b_head_tmp_symlink_fails_verify_and_is_never_written_through(tmp_path):
@@ -333,9 +341,13 @@ def test_r5b_head_tmp_symlink_fails_verify_and_is_never_written_through(tmp_path
     os.symlink(target, jdir / "HEAD.tmp")
     result = verify(jdir)
     assert not result.ok and result.failure.check == "unexpected_file"
+    day_before = (jdir / "2026-12-07.jsonl").read_bytes()
+    head_before = (jdir / "HEAD").read_bytes()
     with pytest.raises(JournalError):
         journal.append("alert", {"kind": "a", "message": "2"})
     assert target.read_text() == "keep me"
+    assert (jdir / "2026-12-07.jsonl").read_bytes() == day_before
+    assert (jdir / "HEAD").read_bytes() == head_before
 
 
 def test_r5b_head_symlink_fails_verify(tmp_path):

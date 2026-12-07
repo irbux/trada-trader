@@ -42,7 +42,7 @@ from trada.models import (
     RuleReport,
 )
 from trada.planner import PlanError, build_plan
-from trada.reconcile import JournaledFill, JournaledOrder, reconcile
+from trada.reconcile import JournaledFill, JournaledOrder, fill_value, reconcile
 from trada.rules import check_account, check_plan
 from trada.signals import InputsError, MarketData, OverlaySource, SignalSource
 from trada.state import GOOD_OUTCOMES, StateDir, peak_equity, summarize_sessions
@@ -734,11 +734,13 @@ class SessionRunner:
 
     # ------------------------------------------------------------------ after submit
 
-    def _journaled_order_state(self, session: Session) -> tuple[set[str], dict[str, Decimal]]:
-        """Client order ids with a ``final`` order record, and the filled quantity
-        journaled per client order id, for this session."""
+    def _journaled_order_state(
+            self, session: Session) -> tuple[set[str], dict[str, Decimal], dict[str, Decimal]]:
+        """For this session: client order ids with a ``final`` order record, and
+        the filled quantity and value journaled per client order id."""
         finals: set[str] = set()
         filled: dict[str, Decimal] = {}
+        values: dict[str, Decimal] = {}
         for record in self.journal.records():
             if record.get("session_id") != session.session_id:
                 continue
@@ -748,21 +750,24 @@ class SessionRunner:
             elif record.get("type") == "fill":
                 cid = data["client_order_id"]
                 filled[cid] = filled.get(cid, ZERO) + Decimal(data["qty"])
-        return finals, filled
+                values[cid] = values.get(cid, ZERO) + fill_value(data)
+        return finals, filled, values
 
     def _await_final(self, session: Session, plan: Plan, handled: list[str]) -> None:
         """Step 15: wait until every order is final or the timeout ends.
 
-        Safe to call more than once: an order that already has a ``final``
-        record is not polled or journaled again, and a fill is journaled only
-        for the quantity that the journal does not hold yet.
+        Safe to call more than once. Every handled order is queried again, also
+        one with a ``final`` record: a final record does not mean that its fills
+        are complete. A fill is journaled for the quantity and the value that
+        the journal does not hold yet, and always before the final record. An
+        order gets at most one final record.
         """
-        finals, filled = self._journaled_order_state(session)
+        finals, filled, values = self._journaled_order_state(session)
         timeout = timedelta(seconds=float(self.config.broker.order_timeout_seconds))
         delay = float(self.config.broker.retry_delay_seconds)
         deadline = self.clock.now() + timeout
         latest: dict[str, BrokerOrder | None] = {}
-        pending = [cid for cid in handled if cid not in finals]
+        pending = list(handled)
         to_journal = list(pending)
         while True:
             still: list[str] = []
@@ -780,14 +785,18 @@ class SessionRunner:
             order = latest.get(cid)
             if order is None:
                 continue
-            if order.is_final:
-                self._append(session, "order", {"event": "final", **order.to_data()})
+            # The value of the whole fill at the broker, minus the value journaled.
+            total_value = order.filled_qty * (order.filled_avg_price or ZERO)
             new_qty = order.filled_qty - filled.get(cid, ZERO)
+            new_value = total_value - values.get(cid, ZERO)
             if new_qty > ZERO:
                 self._append(session, "fill", {
                     "client_order_id": cid, "symbol": order.symbol, "side": order.side,
-                    "qty": new_qty, "price": order.filled_avg_price})
-            if order.is_final and order.filled_qty != order.qty:
+                    "qty": new_qty, "price": new_value / new_qty, "value": new_value})
+            if not order.is_final or cid in finals:
+                continue
+            self._append(session, "order", {"event": "final", **order.to_data()})
+            if order.filled_qty != order.qty:
                 self._halt(session, "order_underfilled",
                            f"{cid} filled {order.filled_qty} of {order.qty} ({order.status})")
         session.orders_filled = self._count_filled(session)
@@ -826,7 +835,8 @@ class SessionRunner:
                     d["client_order_id"], d["symbol"], d["side"], Decimal(d["qty"]))
             elif r["type"] == "fill":
                 fills.append(JournaledFill(d["client_order_id"], d["symbol"], d["side"],
-                                           Decimal(d["qty"]), Decimal(d["price"])))
+                                           Decimal(d["qty"]), Decimal(d["price"]),
+                                           fill_value(d)))
         result = reconcile(
             pre_cash=Decimal(pre["cash"]),
             pre_positions={s: Decimal(p["qty"]) for s, p in pre["positions"].items()},

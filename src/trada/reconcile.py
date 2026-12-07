@@ -26,6 +26,18 @@ class JournaledFill:
     side: str
     qty: Decimal
     price: Decimal
+    value: Decimal | None = None  # exact cash value; None in old records
+
+    @property
+    def cash_value(self) -> Decimal:
+        return self.value if self.value is not None else self.qty * self.price
+
+
+def fill_value(data: Mapping[str, Any]) -> Decimal:
+    """Cash value of a ``fill`` record: ``value`` when present, else qty x price."""
+    if data.get("value") is not None:
+        return Decimal(data["value"])
+    return Decimal(data["qty"]) * Decimal(data["price"])
 
 
 @dataclass(frozen=True)
@@ -77,7 +89,7 @@ def reconcile(*, pre_cash: Decimal, pre_positions: Mapping[str, Decimal],
     for fill in fills:
         sign = Decimal(1) if fill.side == "buy" else Decimal(-1)
         expected_qty[fill.symbol] = expected_qty.get(fill.symbol, ZERO) + sign * fill.qty
-        cash -= sign * fill.qty * fill.price
+        cash -= sign * fill.cash_value
     symbols = sorted(set(expected_qty) | set(broker_positions))
     for symbol in symbols:
         expected = expected_qty.get(symbol, ZERO)
