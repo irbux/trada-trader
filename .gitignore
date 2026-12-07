@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local test and smoke-test state (tests/conftest.py puts pytest tmp folders here)
+.tmp/

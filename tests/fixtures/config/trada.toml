@@ -1,0 +1,36 @@
+schema_version = 1
+mode = "paper"                  # highest mode allowed: "dry-run" or "paper". "live" is refused.
+limits_file = "limits.toml"
+
+[broker]
+kind = "simulated"              # the only kind in trada-0003
+max_consecutive_errors = 3
+retry_delay_seconds = 2
+order_timeout_seconds = 60
+
+[broker.simulated]
+starting_cash = 100000.00       # USD
+slippage_bps = 0
+fixed_now = "2026-12-07T14:40:00Z"
+
+[session]
+timezone = "America/New_York"
+window_start = "09:35"          # placeholder; trada-0007 sets the real window
+window_end = "15:45"
+max_plan_age_seconds = 120
+order_type = "market"
+time_in_force = "day"
+
+[freshness]
+max_price_age_seconds = 900
+max_weights_age_seconds = 345600   # placeholder; trada-0004 sets the real rule
+
+[reconciliation]
+cash_tolerance = 0.01           # USD
+
+[certificate]
+file = "certificate.json"       # relative to the state directory
+max_age_days = 90               # the loader refuses a value above 90
+
+[status]
+last_sessions = 5

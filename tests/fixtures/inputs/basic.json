@@ -1,0 +1,13 @@
+{
+  "schema": "trada/session-inputs/1",
+  "weights": {
+    "as_of": "2026-12-04T21:00:00Z",
+    "source": "fixture",
+    "values": {"AAA": "0.20", "BBB": "0.20", "CCC": "0.05"}
+  },
+  "prices": {
+    "AAA": {"price": "101.25", "as_of": "2026-12-07T14:38:00Z"},
+    "BBB": {"price": "48.10", "as_of": "2026-12-07T14:38:00Z"},
+    "CCC": {"price": "20.00", "as_of": "2026-12-07T14:38:00Z"}
+  }
+}

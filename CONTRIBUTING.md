@@ -12,8 +12,8 @@ python -m venv .venv
 source .venv/bin/activate
 ```
 
-Install the project with pip: `pip install -e .` when the repository ships a `pyproject.toml`, or
-`pip install -r requirements.txt` when it ships that instead. `.venv/` and `.env` are git-ignored.
+Install the project and its test tools with pip: `pip install -e ".[test]"`. The `test` extra adds
+pytest. `.venv/`, `.tmp/` and `.env` are git-ignored.
 
 ## Work on a branch
 

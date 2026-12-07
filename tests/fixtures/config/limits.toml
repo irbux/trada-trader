@@ -1,0 +1,14 @@
+schema_version = 1
+
+# Test limits with synthetic symbols.
+[limits]
+allowed_symbols = ["AAA", "BBB", "CCC"]
+allowed_order_types = ["market"]
+max_order_notional = 25000.00        # USD per order
+max_orders_per_session = 10
+max_turnover_per_session = 0.50
+max_weight_per_symbol = 0.35
+max_gross_exposure = 1.00            # the loader refuses a value above 1.00
+min_cash_buffer = 0.02
+daily_loss_limit = 0.03
+max_drawdown_from_peak = 0.15
