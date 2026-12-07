@@ -428,3 +428,18 @@ def test_stale_plan_halts_the_session(tmp_path):
     assert result.outcome == "HALTED"
     assert halts(env) == ["plan_stale"]
     assert env.sim.sim_order_count() == 0
+
+
+@pytest.mark.parametrize("cash", ["-100000", "-100500"])  # equity 0 and equity -500
+def test_non_positive_equity_and_peak_halt_before_any_plan(tmp_path, cash):
+    # A fresh journal: the peak is the current equity, so it is 0 or less (A2).
+    # The account check halts before the plan, so R5 positive_equity is never reached.
+    env = make_env(tmp_path)
+    env.sim.sim_adjust_cash(Decimal(cash))
+    result = env.runner().run(Mode.PAPER)
+    assert result.outcome == "HALTED" and result.exit_code == 3
+    breaches = [(r["data"]["limit"], r["data"]["observed"]) for r in env.records("limit_breach")]
+    assert ("max_drawdown_from_peak", None) in breaches
+    assert env.kill_engaged
+    assert env.records("plan") == [] and env.records("submission_start") == []
+    assert env.sim.sim_order_count() == 0

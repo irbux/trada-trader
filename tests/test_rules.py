@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from trada.rules import check_account, check_plan
+from trada.models import Position
 
 from tests.support.builders import D, account, fixture_limits, order, position
 
@@ -249,3 +250,53 @@ def test_a2_peak_includes_current_equity():
 def test_rules_use_decimal_only():
     report = check([order("AAA", "buy", 251)])
     assert isinstance(report.breaches[0].observed, Decimal)
+
+
+# Checks without a limit key (QA at 6c7cce7): each breach rejects the plan.
+def _breach(report, rule, limit):
+    assert not report.passed
+    found = [b for b in report.breaches if (b.rule, b.limit) == (rule, limit)]
+    assert found, rules_of(report)
+    return found[0]
+
+
+def test_r10_unknown_side_breaches():
+    report = check([order("AAA", "short", 10)])
+    breach = _breach(report, "R10", "known_side")
+    assert breach.scope == "order" and breach.symbol == "AAA"
+    assert breach.observed == "short" and breach.allowed == ["buy", "sell"]
+
+
+def test_r5_zero_equity_breaches_positive_equity():
+    report = check([order("AAA", "buy", 1)], acct=account("0", cash="1000"))
+    breach = _breach(report, "R5", "positive_equity")
+    assert breach.scope == "plan" and breach.observed == D(0)
+
+
+def test_r5_negative_equity_breaches_positive_equity():
+    report = check([order("AAA", "sell", 1)], acct=account("-500", cash="-500"),
+                   positions={"AAA": position("AAA", 10, 100)})
+    breach = _breach(report, "R5", "positive_equity")
+    assert breach.observed == D(-500)
+
+
+def test_r7_held_position_without_price_breaches_price_available():
+    # CCC is held, is not in the plan, has no market price and no broker price.
+    held = {"CCC": Position("CCC", D(10), None)}
+    prices = {"AAA": D(100), "BBB": D(100)}
+    report = check([order("AAA", "buy", 1)], positions=held, prices=prices)
+    breach = _breach(report, "R7", "price_available")
+    assert breach.scope == "plan" and breach.symbol == "CCC" and breach.observed is None
+    assert rules_of(report) == [("R7", "price_available")]
+
+
+def test_a2_zero_peak_breaches():
+    report = check_account(account("0", last_close="1000"), D(0), fixture_limits())
+    breach = _breach(report, "A2", "max_drawdown_from_peak")
+    assert breach.scope == "account" and breach.observed is None
+
+
+def test_a2_negative_peak_breaches():
+    report = check_account(account("-500", last_close="1000"), D(-100), fixture_limits())
+    breach = _breach(report, "A2", "max_drawdown_from_peak")
+    assert breach.observed is None
