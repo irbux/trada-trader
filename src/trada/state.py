@@ -83,6 +83,7 @@ class SessionSummary:
     orders_planned: int | None = None
     submission_started: bool = False
     recovered: bool = False
+    reconciled: bool = False
     client_order_ids: list[str] = field(default_factory=list)
 
     @property
@@ -128,6 +129,8 @@ def summarize_sessions(records: Iterable[dict[str, Any]]) -> dict[str, SessionSu
             summary.orders_planned = len(ids)
         elif rtype == "submission_start":
             summary.submission_started = True
+        elif rtype == "reconciliation":
+            summary.reconciled = True
         elif rtype == "session_end":
             summary.ended = True
             summary.outcome = data.get("outcome")

@@ -7,6 +7,7 @@ that the dry run checked and journaled.
 
 from __future__ import annotations
 
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -106,6 +107,9 @@ class Session:
     peak_equity: Decimal | None = None
     orders_planned: int = 0
     orders_filled: int = 0
+    submitted_plan: Plan | None = None
+    handled: list[str] = field(default_factory=list)
+    settled: bool = False
 
 
 @dataclass
@@ -266,9 +270,48 @@ class SessionRunner:
                 if session.submission_started:
                     self._engage(session, "internal_error", detail)
                 outcome, code = Outcome.HALTED, ExitCode.INTERNAL
+            if session.submission_started and not session.settled:
+                self._settle_after_halt(session)
             self.end_session(session, outcome)
             return SessionResult(session.session_id, mode, outcome.value, int(code),
                                  session.exploratory, list(session.halts), dry)
+
+    def _settle_after_halt(self, session: Session) -> None:
+        """Best effort after an error halt during or after submission.
+
+        Read the final state of every order of the plan that is at the broker,
+        journal the fills, take the post-session snapshot and reconcile. The
+        kill switch stays engaged whatever this finds. A failure here is
+        journaled and does not raise: the next run then recovers the session,
+        because it has no reconciliation record.
+        """
+        plan = session.submitted_plan
+        try:
+            if plan is None:
+                return
+            handled = list(session.handled)
+            for order in plan.orders:
+                cid = plan.client_order_id(order)
+                if cid in handled:
+                    continue
+                found = self._call(lambda cid=cid: self.broker.get_order_by_client_id(cid))
+                if found is not None:
+                    self._append(session, "order", {
+                        "client_order_id": cid, "event": "exists", "status": found.status,
+                        "broker_order_id": found.broker_order_id, "symbol": found.symbol,
+                        "side": found.side, "qty": found.qty, "order_type": found.order_type,
+                        "time_in_force": found.time_in_force, "limit_price": found.limit_price})
+                    handled.append(cid)
+            session.handled = handled
+            self._await_final(session, plan, handled)
+            self._post_session(session)
+            session.settled = True
+        except Exception as exc:
+            detail = f"settle after halt failed: {type(exc).__name__}: {exc}"
+            try:
+                self._halt(session, "internal_error", detail)
+            except Exception as journal_exc:  # the journal itself may be the problem
+                print(f"warning: {detail}; not journaled: {journal_exc}", file=sys.stderr)
 
     def _execute(self, session: Session) -> tuple[Outcome, int, DryRunResult | None]:
         mode = session.mode
@@ -280,8 +323,11 @@ class SessionRunner:
 
         # Step 6: earlier sessions.
         summaries = summarize_sessions(session.prior_records)
+        # A submission with no session end, or with no reconciliation record,
+        # needs recovery.
         interrupted = [s for s in summaries.values()
-                       if s.submission_started and not s.ended and not s.recovered]
+                       if s.submission_started and (not s.ended or not s.reconciled)
+                       and not s.recovered]
         if interrupted:
             # Engage first: a failure in the recovery lookups below cannot undo it.
             ids = ", ".join(s.session_id for s in interrupted)
@@ -330,6 +376,7 @@ class SessionRunner:
 
         # Steps 16 and 17: reconcile and check the account.
         self._post_session(session)
+        session.settled = True
         if is_engaged(self.state.kill_path):
             # An operator kill during the last order or the reconciliation.
             self._halt(session, "kill_switch_engaged",
@@ -371,8 +418,10 @@ class SessionRunner:
 
         # Broker connectivity.
         try:
-            self._call(broker.get_clock)
+            broker_clock = self._call(broker.get_clock)
             checks.append(Check("broker_connectivity", True, True, "get_clock answered"))
+            checks.append(Check("broker_market_open", bool(broker_clock.is_open), True,
+                                f"broker clock is_open={broker_clock.is_open}"))
         except BrokerError as exc:
             checks.append(Check("broker_connectivity", False, True, str(exc)))
 
@@ -582,6 +631,7 @@ class SessionRunner:
             raise SubmissionRefused("plan_changed", "the plan does not match the journaled plan")
 
         plan = checked.plan
+        session.submitted_plan = plan
         self._append(session, "submission_start",
                      {"plan_hash": checked.plan_hash, "plan_seq": checked.plan_seq})
         session.submission_started = True
@@ -607,6 +657,8 @@ class SessionRunner:
                 result.halt_reason = "order_rejected"
                 break
             result.handled.append(request.client_order_id)
+            if request.client_order_id not in session.handled:
+                session.handled.append(request.client_order_id)
         return result
 
     def _submit_one(self, session: Session, request: OrderRequest,

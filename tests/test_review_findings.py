@@ -486,3 +486,77 @@ def test_f11_status_lists_the_6_live_conditions_in_json_and_text(state_dir, caps
     text = capsys.readouterr().out
     for number, name in enumerate(CONDITIONS, start=1):
         assert f"{number}. {name}:" in text
+
+
+# ----- SME finding 1: settle the orders after a broker-error halt -----
+
+class FailAfterFirstSubmit(FaultInjectingBroker):
+    """The first submit_order succeeds; every later one fails with BrokerUnavailable."""
+
+    def __init__(self, inner, fail_reconcile_listing=False):
+        super().__init__(inner)
+        self.submits = 0
+        self.fail_reconcile_listing = fail_reconcile_listing
+
+    def submit_order(self, request):
+        self.submits += 1
+        if self.submits > 1:
+            raise BrokerUnavailable("injected")
+        return self.inner.submit_order(request)
+
+    def list_orders(self, *, since, open_only=False):
+        if self.fail_reconcile_listing and not open_only:
+            raise BrokerUnavailable("injected listing failure")
+        return self.inner.list_orders(since=since, open_only=open_only)
+
+
+def test_sme1_broker_errors_after_one_fill_still_journal_fill_snapshot_and_reconciliation(tmp_path):
+    env = make_env(tmp_path)
+    result = env.runner(FailAfterFirstSubmit(env.sim)).run(Mode.PAPER)
+    assert result.outcome == "HALTED" and result.exit_code == 3
+    assert env.kill_engaged
+    assert [r["data"]["trigger"] for r in env.records("kill_switch")][0] == "broker_errors"
+    assert env.sim.sim_order_count() == 1
+    fills = [r["data"] for r in env.records("fill")]
+    assert [(f["symbol"], f["qty"]) for f in fills] == [("AAA", "197")]
+    phases = [r["data"]["phase"] for r in env.records("account_snapshot")]
+    assert phases == ["pre_session", "post_session"]
+    recon = env.records("reconciliation")
+    assert len(recon) == 1 and recon[0]["data"]["matched"] is True
+    assert env.kill_engaged  # the kill switch stays engaged after a matched reconciliation
+
+
+def test_sme1_session_without_reconciliation_is_recovered_on_the_next_run(tmp_path):
+    env = make_env(tmp_path)
+    broker = FailAfterFirstSubmit(env.sim, fail_reconcile_listing=True)
+    first = env.runner(broker).run(Mode.PAPER)
+    assert first.outcome == "HALTED"
+    assert env.records("reconciliation") == []
+    assert env.records("session_end")  # the session ended, but it never reconciled
+    env.state.kill_path.unlink()  # an operator release
+    second = env.runner().run(Mode.PAPER)
+    assert second.outcome == "HALTED"
+    assert env.kill_engaged
+    halt = env.records("halt")[-1]["data"]
+    assert halt["reason"] == "interrupted_session"
+    assert halt["recovered_session_id"] == first.session_id
+    assert env.sim.sim_order_count() == 1
+
+
+# ----- SME finding 5: the broker clock is_open flag blocks -----
+
+class ClosedMarket(HookBroker):
+    def get_clock(self):
+        from trada.models import BrokerClock
+        return BrokerClock(self.inner.get_clock().timestamp, False)
+
+
+@pytest.mark.parametrize("mode,outcome", [(Mode.DRY_RUN, "DRY_RUN_BLOCKED"), (Mode.PAPER, "HALTED")])
+def test_sme5_broker_clock_closed_blocks_the_session(tmp_path, mode, outcome):
+    env = make_env(tmp_path)
+    result = env.runner(ClosedMarket(env.sim)).run(mode)
+    assert result.outcome == outcome and result.exit_code == 3
+    checks = {c["name"]: c for c in env.records("preflight")[0]["data"]["checks"]}
+    assert checks["broker_market_open"]["ok"] is False
+    assert checks["calendar"]["ok"] is True  # the weekday and window check still passes
+    assert env.sim.sim_order_count() == 0
