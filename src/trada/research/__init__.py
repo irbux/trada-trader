@@ -1,0 +1,1 @@
+"""Research: the selection rule, the run ledger and the one real-data guard."""
