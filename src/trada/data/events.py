@@ -50,6 +50,7 @@ class Split:
     old: Decimal
     announced_on: date | None = None
     evidence_kind: str | None = None
+    cash_in_lieu: bool = False
 
     def __post_init__(self) -> None:
         if self.old <= ZERO or self.new <= ZERO:

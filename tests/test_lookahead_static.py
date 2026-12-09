@@ -37,6 +37,14 @@ def test_d8_strategy_imports_no_quality_or_resolutions():
         assert not any(n.endswith("resolutions") for n in names)
 
 
+def test_d8_sizing_and_selection_import_no_quality():
+    for name in ("sizing.py", "research/selection.py"):
+        path = PKG / name
+        if path.exists():
+            names = _imports(path)
+            assert "trada.data.quality" not in names, name
+
+
 def test_d9_planted_import_is_found(tmp_path):
     bad = tmp_path / "bad.py"
     bad.write_text("import trada.data.cache\nimport trada_fetch\n")

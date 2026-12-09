@@ -1,8 +1,8 @@
 schema_version = 1
 
-# Placeholder values (open question Q1). The owner sets the real values.
+# The registered universe and limits of base-trend-001 (design A.7).
 [limits]
-allowed_symbols = []                 # empty until trada-0004 fixes the universe; an empty list allows nothing
+allowed_symbols = ["SPY", "IJR", "EFA", "EEM", "IYR", "IEF", "TLT", "LQD", "GLD"]
 allowed_order_types = ["market"]
 max_order_notional = 25000.00        # USD per order
 max_orders_per_session = 10
@@ -12,3 +12,5 @@ max_gross_exposure = 1.00            # the loader refuses a value above 1.00
 min_cash_buffer = 0.02
 daily_loss_limit = 0.03
 max_drawdown_from_peak = 0.15
+max_price_deviation = 0.01           # R11; the loader refuses a value above 0.05
+buy_reserve = 0.05                   # R12

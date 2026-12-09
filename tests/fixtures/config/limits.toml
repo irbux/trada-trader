@@ -12,3 +12,5 @@ max_gross_exposure = 1.00            # the loader refuses a value above 1.00
 min_cash_buffer = 0.02
 daily_loss_limit = 0.03
 max_drawdown_from_peak = 0.15
+max_price_deviation = 0.01
+buy_reserve = 0.05

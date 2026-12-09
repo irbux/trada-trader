@@ -8,13 +8,28 @@ and the limits. It accepts or rejects a plan. It never clips.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Mapping, Sequence
 
 from trada.config import Limits
+from trada.fees import buy_fees
 from trada.models import AccountSnapshot, Breach, OrderIntent, Position, RuleReport
+from trada.prereg import Fees
 
 ZERO = Decimal(0)
+
+
+@dataclass(frozen=True)
+class FundingInputs:
+    """The R12 funding inputs (design A.3, C.3). The reserved marks already carry
+    the buy reserve; in paper they come from the converted broker marks."""
+
+    spendable_cash: Decimal
+    reserved_marks: Mapping[str, Decimal]
+    cost_per_side: Decimal
+    fee_model: Fees
+    cost_multiplier: Decimal = Decimal(1)
 
 
 def _order_price(order: OrderIntent, prices: Mapping[str, Decimal]) -> Decimal | None:
@@ -29,8 +44,9 @@ def _order_price(order: OrderIntent, prices: Mapping[str, Decimal]) -> Decimal |
 
 def check_plan(orders: Sequence[OrderIntent], account: AccountSnapshot,
                positions: Mapping[str, Position], prices: Mapping[str, Decimal],
-               limits: Limits) -> RuleReport:
-    """Evaluate R1 to R10 and collect every breach. Any breach rejects the plan."""
+               limits: Limits, funding: FundingInputs | None = None) -> RuleReport:
+    """Evaluate R1 to R12 and collect every breach. Any breach rejects the plan.
+    R12 runs only for a plan with at least one buy and only when funding is given."""
     breaches: list[Breach] = []
     equity = account.equity
 
@@ -144,6 +160,23 @@ def check_plan(orders: Sequence[OrderIntent], account: AccountSnapshot,
         if cash_ratio < limits.min_cash_buffer:
             breaches.append(Breach("R8", "min_cash_buffer", "plan", None, cash_ratio,
                                    limits.min_cash_buffer))
+
+    # R12: buy funding. No planned sale gives a credit. Equality passes.
+    if has_buy and funding is not None:
+        buy_orders = [o for o in orders if o.side == "buy"]
+        exact = ZERO
+        buys: list[tuple[Decimal, Decimal]] = []
+        for order in buy_orders:
+            mark = prices.get(order.symbol)
+            reserved = funding.reserved_marks.get(order.symbol)
+            if mark is None or reserved is None:
+                continue
+            exact += order.qty * reserved * (Decimal(1) + funding.cost_per_side)
+            buys.append((order.qty, order.qty * mark))
+        obligation = exact + buy_fees(buys, funding.fee_model, funding.cost_multiplier)
+        budget = funding.spendable_cash - limits.min_cash_buffer * equity
+        if obligation > budget:
+            breaches.append(Breach("R12", "buy_funding", "plan", None, obligation, budget))
 
     return RuleReport(tuple(breaches))
 
