@@ -143,9 +143,12 @@ def build_synthetic_history(fixture: dict[str, Any], calendar: ExchangeCalendar,
                 cash_in_lieu_announced_at=_time(event.get("cash_in_lieu_announcement_time"),
                                                 "cash_in_lieu_announcement_time")))
         elif kind == "termination":
+            # A numeric 0 is a known zero rate. Only null or an absent value is
+            # unresolved consideration (S1, Q-C).
+            proceeds = event.get("proceeds")
             terminations[symbol] = Termination(
                 symbol, date.fromisoformat(event["date"]),
-                _dec(event["proceeds"], "proceeds") if event.get("proceeds") else None)
+                None if proceeds is None else _dec(proceeds, "proceeds"))
         else:
             raise SyntheticError(f"unknown event kind {kind!r}")
     bars: dict[str, tuple[Bar, ...]] = {}

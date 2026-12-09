@@ -232,36 +232,50 @@ def test_f4_missing_event_day_adjustment_is_flagged():
 
 def test_f5_full_t1_weights_and_orders_ignore_the_execution_bar_and_later():
     # For each sampled decision, mutate every bar from its OWN next execution session
-    # inclusive, add an unknown later action, and assert unchanged weights AND
-    # submitted order quantities through that session (R20, T1, D.4). The fill price
-    # may change with the execution open; the order size may not.
+    # inclusive, turn that execution bar into a no-trade bar so submissions go
+    # unfilled, and add an unknown action on that execution day. The weights and the
+    # submitted quantities (filled and unfilled) must not change (R20, T1, D.4, S3).
     prereg = load_registration(PREREG_PATH)
     fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": list(prereg.symbols),
                "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
-    start, end = date(2005, 1, 3), date(2006, 12, 31)
-    base = build_synthetic_history(fixture, CAL, start=start, end=end)
+    hist_start, end = date(2005, 1, 3), date(2007, 12, 31)
+    start = date(2007, 1, 3)  # the common warm-up precedes the scored window (T14)
+    base = build_synthetic_history(fixture, CAL, start=hist_start, end=end)
     strategy = get_strategy(prereg.raw["strategy"]["name"])
     params = prereg.variant_params(1)
     limits = make_limits(allowed_symbols=prereg.symbols, max_weight_per_symbol="1.0")
-    sched = ((date(2005, 1, 3), params),)
-    decisions = [date(2006, 1, 31), date(2006, 2, 28), date(2006, 3, 31)]
+    sched = ((start, params),)
+    decisions = [date(2006, 12, 29), date(2007, 1, 31), date(2007, 2, 28), date(2007, 3, 30)]
+    exercised_unfilled = False
 
-    def qty_tuples(result):
-        return [(t.day, t.symbol, t.side, t.qty) for t in result.trades]
+    def submitted(result):
+        rows = [(t.day, t.symbol, t.side, t.qty) for t in result.trades]
+        rows += [(date.fromisoformat(u["day"]), u["symbol"], u["side"], D(u["qty"]))
+                 for u in result.unfilled_orders]
+        return sorted(rows)
 
     for dec in decisions:
         exec_session = CAL.session_after(dec)
-        mutated_bars = {
-            sym: tuple(regular_bar(b.day, D(999), D(999), D(999), D(999), D(9999))
-                       if b.day >= exec_session and b.bar_class == "regular" else b
-                       for b in series)
-            for sym, series in base.bars.items()}
-        # An unknown action after the execution session must not reach this plan.
+        mutated_bars = {}
+        for sym, series in base.bars.items():
+            rows = []
+            for b in series:
+                if b.day < exec_session:
+                    rows.append(b)
+                elif b.day == exec_session:
+                    rows.append(Bar(b.day, "no_trade"))  # the submission goes unfilled
+                else:
+                    rows.append(regular_bar(b.day, D(999), D(999), D(999), D(999), D(9999)))
+            mutated_bars[sym] = tuple(rows)
+        # An unknown action on the execution day, and a second one after it. Neither
+        # is known before the open of the execution session.
         later = CAL.session_after(exec_session)
         mut_divs = {s: base.dividends.get(s, ()) + (
+            Dividend(s, exec_session, D(1), pay_date=later, announced_on=exec_session,
+                     evidence_kind="date_only"),
             Dividend(s, later, D(1), pay_date=CAL.session_after(later), announced_on=None),)
             for s in prereg.symbols}
-        mutated = History(calendar=CAL, start=start, bars=mutated_bars, dividends=mut_divs,
+        mutated = History(calendar=CAL, start=hist_start, bars=mutated_bars, dividends=mut_divs,
                           splits=base.splits, terminations=base.terminations)
         w_base = dict(compute_weights(strategy, base.as_of(dec, prereg.symbols), exec_session, params))
         w_mut = dict(compute_weights(strategy, mutated.as_of(dec, prereg.symbols), exec_session, params))
@@ -269,7 +283,13 @@ def test_f5_full_t1_weights_and_orders_ignore_the_execution_bar_and_later():
         spec = RunSpec(start, exec_session, sched, (1, 0))
         r_base = run_backtest(base, prereg, limits, prereg.sizing, spec)
         r_mut = run_backtest(mutated, prereg, limits, prereg.sizing, spec)
-        assert qty_tuples(r_mut) == qty_tuples(r_base)
+        assert submitted(r_mut) == submitted(r_base)
+        # Where the session submits orders, the no-trade execution bar leaves them
+        # unfilled: the submission is unchanged, only its fill outcome differs.
+        if any(r[0] == exec_session for r in submitted(r_base)):
+            assert any(u["day"] == exec_session.isoformat() for u in r_mut.unfilled_orders)
+            exercised_unfilled = True
+    assert exercised_unfilled
 
 
 # --- F6 / R16: the intermediate v1 event header reads -----------------------------

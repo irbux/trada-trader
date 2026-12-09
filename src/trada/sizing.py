@@ -398,14 +398,21 @@ def size_plan(*, session_date: date, target_weights: Mapping[str, Decimal],
                      fee_model, cost_multiplier, positions, adjustments)
     kept = _round_drop(kept, marks, positions, sizing, adjustments)
     capped = capped_scaled_target(target_weights, limits, sizing.headroom)
-    # C.3 step 7: the trace holds the foregone target weight, the confirmed cash and
-    # the marked residual holding as separate values (SME blocker 5).
-    adjustments.append(Adjustment("confirmed_cash", None, spendable, spendable, "confirmed_cash"))
+    # C.3 step 7 and A.3: the trace holds the foregone target weight, the confirmed
+    # cash, the spendable cash and the final permitted holding at its mark, as
+    # separate values (SME blocker 5, S4).
+    adjustments.append(Adjustment("confirmed_cash", None, account.cash, account.cash,
+                                  "confirmed_cash"))
+    adjustments.append(Adjustment("spendable_cash", None, spendable, spendable, "spendable_cash"))
+    final_held = dict(held)
+    for order in kept:
+        delta = order.qty if order.side == "buy" else -order.qty
+        final_held[order.symbol] = final_held.get(order.symbol, ZERO) + delta
     for symbol in blocked:
         if capped.get(symbol, ZERO) > ZERO:
             adjustments.append(Adjustment("cash_slot", symbol, capped[symbol], ZERO,
                                           "foregone_target_weight"))
-        residual_value = held.get(symbol, ZERO) * marks.get(symbol, ZERO)
+        residual_value = final_held.get(symbol, ZERO) * marks.get(symbol, ZERO)
         if residual_value > ZERO:
             adjustments.append(Adjustment("marked_residual", symbol, residual_value, residual_value,
                                           "marked_residual_holding"))

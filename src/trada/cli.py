@@ -315,6 +315,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                 "selection": {
                     "baseline_pair": list(runner.BASELINE_PAIR),
                     "variants": [{"variant": number, "score": str(selection.scores[number]),
+                                  "comparison_score": (str(selection.rounded[number])
+                                                       if selection.rounded[number] is not None
+                                                       else None),
                                   "eligible": selection.eligible[number]}
                                  for number in range(1, prereg.trials + 1)],
                     "winner": selection.winner,

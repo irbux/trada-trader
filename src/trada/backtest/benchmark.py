@@ -35,7 +35,7 @@ class BenchmarkState:
     cash: Decimal
     positions: Mapping[str, Decimal]
     receivables: tuple[tuple[date | None, Decimal], ...] = ()
-    deferred: tuple[tuple[date | None, Decimal, date | None, str, Decimal], ...] = ()
+    deferred: tuple[tuple[date | None, Decimal, date | None, str, Decimal, Decimal, Decimal], ...] = ()
     invested: bool = False
 
 
@@ -122,8 +122,9 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
             new_qty = positions.get(symbol, ZERO) * split.factor
             positions[symbol] = new_qty
             # A later split carries a frozen settlement residual; the claim is fixed (Q-B).
-            deferred = [(ps, amt, pay, kind, res * split.factor if kind == "cash_in_lieu" else res)
-                        for ps, amt, pay, kind, res in deferred]
+            deferred = [(ps, amt, pay, kind, res * split.factor if kind == "cash_in_lieu" else res,
+                         frozen, rate)
+                        for ps, amt, pay, kind, res, frozen, rate in deferred]
             if split.has_documented_settlement:
                 if split.cash_in_lieu_announced_on is None:
                     raise BacktestError(
@@ -142,7 +143,8 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                     else:
                         settle_ps = _settlement_posting_session(calendar, split, e)
                         deferred.append((settle_ps, claim, split.cash_in_lieu_pay_date,
-                                         "cash_in_lieu", residual))
+                                         "cash_in_lieu", residual, residual,
+                                         split.cash_in_lieu_amount))
         for div in divs:
             if div.ex_date != e:
                 continue
@@ -156,7 +158,7 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                                                 div.announced_at, close_d):
                 receivables.append((release, amount))
             else:
-                deferred.append((ps, amount, div.pay_date, "dividend", ZERO))
+                deferred.append((ps, amount, div.pay_date, "dividend", ZERO, ZERO, ZERO))
         # Mark before the investment (carried close of d).
         bar = history.bar_on(symbol, e)
         mark_pre = carried_mark(history.bars_of(symbol), divs, splits, execution_session=e,
@@ -195,15 +197,20 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
         receivables = still
         # Post deferred at their own posting session close.
         remaining = []
-        for ps, amount, pay, kind, residual in deferred:
-            if ps is not None and ps <= e:
-                if kind == "cash_in_lieu":
-                    # Remove exactly the carried residual, never a floor of the whole
-                    # position (Q-B).
-                    positions[symbol] = positions.get(symbol, ZERO) - residual
-                receivables.append((_release_session(calendar, pay) if pay else None, amount))
-            else:
-                remaining.append((ps, amount, pay, kind, residual))
+        for ps, amount, pay, kind, residual, frozen, rate in deferred:
+            if ps is None or ps > e:
+                remaining.append((ps, amount, pay, kind, residual, frozen, rate))
+                continue
+            if kind == "cash_in_lieu":
+                # Remove and pay only the held part of the residual; an intervening
+                # sale already paid the sold part at the market price (B1, Q-B).
+                held = positions.get(symbol, ZERO)
+                held_part = min(residual, held)
+                if held_part <= ZERO:
+                    continue
+                amount = _round_cent(frozen * rate * (held_part / residual))
+                positions[symbol] = held - held_part
+            receivables.append((_release_session(calendar, pay) if pay else None, amount))
         deferred = remaining
         # A documented termination retires the position at the close of its last bar
         # and posts the proceeds rate as a receivable (Q-C, A.2), same as the engine.

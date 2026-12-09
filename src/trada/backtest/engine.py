@@ -55,6 +55,8 @@ class Entitlement:
     posting_session: date | None
     kind: str = "dividend"
     residual_qty: Decimal = ZERO
+    frozen_residual: Decimal = ZERO
+    rate: Decimal = ZERO
 
 
 @dataclass(frozen=True)
@@ -281,20 +283,30 @@ def _settlement_posting_session(calendar: ExchangeCalendar, split, ex_date: date
 def _pending_with_fees(orders, marks, limits, cost_per_side, fees, multiplier) -> tuple:
     """Pending intents whose reserved cost includes the applicable buy fees, so a
     later plan cannot spend cash the due plan has committed to fees (R8/S8). The fee
-    is allocated over the actual dollar notionals, so the reservations sum to the
-    reserved principals plus the exact rounded buy fee (SME blocker 3)."""
+    is allocated over the actual dollar notionals. The final buy takes any rounding
+    remainder, so the reservations sum to the reserved principals plus the exact
+    registered buy fee (SME3, N1)."""
     buys = [(o.qty, o.qty * marks[o.symbol]) for o in orders if o.side == "buy"]
     total_fee = buy_fees(buys, fees, multiplier)
     notional = sum((value for _, value in buys), ZERO)
     out = []
+    allocated = ZERO
+    seen_buys = 0
     for o in orders:
         if o.side != "buy":
             out.append(PendingIntent(o.symbol, o.side, o.qty, ZERO))
             continue
         value = o.qty * marks[o.symbol]
         base = value * (ONE + limits.buy_reserve) * (ONE + cost_per_side)
-        share = value / notional if notional > ZERO else ZERO
-        out.append(PendingIntent(o.symbol, o.side, o.qty, base + total_fee * share))
+        seen_buys += 1
+        if seen_buys == len(buys):
+            part = total_fee - allocated
+        else:
+            # Allocate in whole cents so base + part needs no sub-cent digit; the
+            # final buy takes the remainder and the sum is exact (N1).
+            part = _round_cent(total_fee * value / notional) if notional > ZERO else ZERO
+            allocated += part
+        out.append(PendingIntent(o.symbol, o.side, o.qty, base + part))
     return tuple(out)
 
 
@@ -321,10 +333,10 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     max_lookback = _run_spec_lookback(prereg)
     if spec.initial_state is None:
         # T14 applies before scoring: the common warm-up must fit before the scored
-        # window where the calendar permits prior bars. When the history starts at the
-        # calendar start no earlier bars exist, so the warm-up may run into the window.
+        # window. A window that starts before the warm-up is available is refused, so
+        # the warm-up is never scored (B2).
         available = len(calendar.sessions_between(history.start, spec.start))
-        if available < max_lookback + 1 and history.start != calendar.start:
+        if available < max_lookback + 1:
             raise BacktestError(
                 f"insufficient warm-up before the scored window: {available} sessions, "
                 f"need {max_lookback + 1} (T14)")
@@ -411,7 +423,9 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                             # posting; a notice beyond the calendar never posts (Q-A).
                             settle_ps = _settlement_posting_session(calendar, split, e)
                             deferred.append(Entitlement(symbol, claim, e, split.cash_in_lieu_pay_date,
-                                                        settle_ps, kind="cash_in_lieu", residual_qty=residual))
+                                                        settle_ps, kind="cash_in_lieu", residual_qty=residual,
+                                                        frozen_residual=residual,
+                                                        rate=split.cash_in_lieu_amount))
             for div in history.dividends.get(symbol, ()):
                 if div.ex_date != e:
                     continue
@@ -595,15 +609,23 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                     close_marks[symbol] = mark
         remaining_deferred: list[Entitlement] = []
         for ent in deferred:
-            if ent.posting_session is not None and ent.posting_session <= e:
-                if ent.kind == "cash_in_lieu":
-                    # Remove exactly the carried residual, never a floor of the whole
-                    # position; shares and cash are never both in equity (Q-B).
-                    positions[ent.symbol] = positions.get(ent.symbol, ZERO) - ent.residual_qty
-                receivables.append(Receivable(ent.kind, ent.symbol, ent.amount, ent.ex_date,
-                                             _release_session(calendar, ent.pay_date) if ent.pay_date else None))
-            else:
+            if ent.posting_session is None or ent.posting_session > e:
                 remaining_deferred.append(ent)
+                continue
+            amount = ent.amount
+            if ent.kind == "cash_in_lieu":
+                # An intervening sale can have sold part of the residual. Remove only
+                # the held part and pay only that part; a sold part already received
+                # the market price. The position never goes short (B1, Q-B).
+                held = positions.get(ent.symbol, ZERO)
+                held_part = min(ent.residual_qty, held)
+                if held_part <= ZERO:
+                    continue  # nothing held: no claim and no posting of cash
+                amount = _round_cent(ent.frozen_residual * ent.rate
+                                     * (held_part / ent.residual_qty))
+                positions[ent.symbol] = held - held_part
+            receivables.append(Receivable(ent.kind, ent.symbol, amount, ent.ex_date,
+                                         _release_session(calendar, ent.pay_date) if ent.pay_date else None))
         deferred = remaining_deferred
         # A documented termination retires the position at the close of its last bar
         # and posts the proceeds (a per-share rate) as a receivable in equity at that

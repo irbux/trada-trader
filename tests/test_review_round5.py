@@ -216,17 +216,17 @@ def test_r20_s1_common_first_execution_for_all_variants():
     fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": list(prereg.symbols),
                "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
     from trada.data.synthetic import build_synthetic_history
-    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2006, 6, 30))
+    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2008, 6, 30))
     first_days = []
     for variant in range(1, 7):
         params = prereg.variant_params(variant)
-        spec = RunSpec(date(2005, 1, 3), date(2006, 6, 30),
-                       ((date(2005, 1, 3), params),), (1, 0))
+        spec = RunSpec(date(2007, 1, 3), date(2008, 6, 30),
+                       ((date(2007, 1, 3), params),), (1, 0))
         result = run_backtest(hist, prereg, make_limits(allowed_symbols=prereg.symbols,
                                                         max_weight_per_symbol="1.0"),
                               prereg.sizing, spec)
         first_days.append(result.trades[0].day if result.trades else None)
-    assert all(d == date(2006, 2, 1) for d in first_days), first_days
+    assert all(d == date(2007, 1, 3) for d in first_days), first_days
 
 
 def test_r12_s10_active_target_carries_across_a_mid_month_restart():
@@ -362,28 +362,29 @@ def test_r23_t1_registered_strategy_orders_ignore_future_and_unknown_actions():
     prereg = load_registration(Path(__file__).resolve().parent.parent / "prereg" / "base-trend-001.toml")
     fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": list(prereg.symbols),
                "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
-    start, end = date(2005, 1, 3), date(2006, 12, 31)
-    base = build_synthetic_history(fixture, CAL, start=start, end=end)
+    start, end = date(2007, 1, 3), date(2008, 12, 31)
+    hist_start = date(2005, 1, 3)  # the common warm-up precedes the scored window (T14)
+    base = build_synthetic_history(fixture, CAL, start=hist_start, end=end)
     limits = make_limits(allowed_symbols=prereg.symbols, max_weight_per_symbol="1.0")
     params = prereg.variant_params(1)
-    spec = RunSpec(start, end, ((date(2005, 1, 3), params),), (1, 0))
+    spec = RunSpec(start, end, ((date(2007, 1, 3), params),), (1, 0))
 
     def run(hist):
         return run_backtest(hist, prereg, limits, prereg.sizing, spec)
 
     def with_hist(bars=None, dividends=None):
-        return History(calendar=CAL, start=start, bars=bars if bars is not None else base.bars,
+        return History(calendar=CAL, start=hist_start, bars=bars if bars is not None else base.bars,
                        dividends=dividends if dividends is not None else base.dividends,
                        splits=base.splits, terminations=base.terminations)
 
-    ex = date(2006, 3, 1)  # a month-start execution session
+    ex = date(2008, 3, 1)  # a month-start execution session
     # A large known distribution on every symbol shifts the invested book past the
     # drift band; a second distribution announced two sessions later is unknown here.
-    known = tuple(Dividend(s, ex, D(20), pay_date=date(2006, 3, 10),
-                           announced_on=date(2005, 12, 1), evidence_kind="date_only")
+    known = tuple(Dividend(s, ex, D(20), pay_date=date(2008, 3, 10),
+                           announced_on=date(2007, 12, 1), evidence_kind="date_only")
                   for s in prereg.symbols)
-    later = tuple(Dividend(s, ex, D(20), pay_date=date(2006, 3, 15),
-                           announced_on=date(2006, 3, 3), evidence_kind="date_only")
+    later = tuple(Dividend(s, ex, D(20), pay_date=date(2008, 3, 15),
+                           announced_on=date(2008, 3, 3), evidence_kind="date_only")
                   for s in prereg.symbols)
     a = run(with_hist(dividends={s: (known[i],) for i, s in enumerate(prereg.symbols)}))
     b = run(with_hist(dividends={s: (known[i], later[i]) for i, s in enumerate(prereg.symbols)}))
@@ -395,7 +396,7 @@ def test_r23_t1_registered_strategy_orders_ignore_future_and_unknown_actions():
     assert oa == ob  # the later notice cannot change an earlier submitted order
 
     # Mutate every bar strictly after a later cutoff anchor.
-    future_cut = date(2006, 6, 1)
+    future_cut = date(2008, 6, 1)
     mutated = {}
     for symbol, series in base.bars.items():
         mutated[symbol] = tuple(

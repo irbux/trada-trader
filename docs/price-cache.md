@@ -72,7 +72,10 @@ kind, ex_date, pay_date, record_date, amount, split_new, split_old, announced_on
   amount once, so the distribution for each old share is `amount * F` (A.8); the
   entitlement uses the share count before both actions. With no same-day split
   `F` is 1 and the distribution equals the amount. For a termination it is the
-  proceeds. Reading the unrestated vendor field is the fetch adapter's job.
+  liquidation rate: USD for each share on the termination-day share basis. The
+  book value is the held quantity times this rate, rounded half up to the cent.
+  An empty value is unresolved consideration and stops the run; a numeric `0` is a
+  known zero rate. Reading the unrestated vendor field is the fetch adapter's job.
 - `split_new`, `split_old`: decimal strings, both required for a split.
   `F = split_new / split_old`.
 - `announced_on`: ISO date or empty. The vendor's declaration date.
@@ -81,10 +84,15 @@ kind, ex_date, pay_date, record_date, amount, split_new, split_old, announced_on
 - `announcement_time`: `HH:MM:SS` or empty, only with `date_time` evidence. A
   timed notice at or after the exchange close is not known before the next open.
 - `cash_in_lieu`: `true` or empty. A split flag for a fractional-share settlement.
-- `cash_in_lieu_pay_date`, `cash_in_lieu_amount`: the documented settlement pay
-  date and the actual cash amount. A documented settlement needs the flag, a pay
-  date AND an explicit amount; without an amount the below-step part stays an
-  exact-decimal asset (Q4).
+- `cash_in_lieu_pay_date`: the documented settlement pay date. A documented
+  settlement needs the flag, a pay date AND an explicit rate; without a rate the
+  below-step part stays an exact-decimal asset (Q4).
+- `cash_in_lieu_amount`: the settlement rate, in USD for each NEW share on the
+  ex-date basis of the split that made the residual. It is not a total for a
+  holding. The claim is the frozen residual times this rate, rounded half up to
+  the cent. A later split never changes the claim; it only converts the residual
+  shares. At the posting the book pays only the held part of the residual: an
+  intervening sale already paid the sold part at the market price (B1, Q-B).
 - `cash_in_lieu_announced_on`, `cash_in_lieu_evidence_kind`,
   `cash_in_lieu_announcement_time`: the settlement's own notice, with the same
   evidence rules as the split notice. The claim posts at the first close at which

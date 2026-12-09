@@ -19,6 +19,7 @@ COPY pyproject.toml ./
 COPY tests ./tests
 COPY prereg ./prereg
 COPY config ./config
+COPY docs ./docs
 RUN chown -R trada:trada /app
 USER trada
 CMD ["trada", "--help"]

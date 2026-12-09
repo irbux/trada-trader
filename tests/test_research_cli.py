@@ -26,7 +26,7 @@ def _fixture(tmp_path):
 def test_t50_synthetic_backtest_cli(tmp_path, capsys):
     fixture = _fixture(tmp_path)
     code = main(["--config", str(CONFIG), "backtest", "--prereg", str(PREREG),
-                 "--synthetic", str(fixture), "--start", "2005-01-03", "--end", "2006-06-30",
+                 "--synthetic", str(fixture), "--start", "2007-01-03", "--end", "2008-06-30",
                  "--variant", "1"])
     out = capsys.readouterr().out
     assert code == 0
@@ -38,7 +38,7 @@ def test_t50_synthetic_backtest_cli(tmp_path, capsys):
 def test_t50_synthetic_all_variants(tmp_path, capsys):
     fixture = _fixture(tmp_path)
     code = main(["--config", str(CONFIG), "backtest", "--prereg", str(PREREG),
-                 "--synthetic", str(fixture), "--start", "2005-01-03", "--end", "2006-06-30",
+                 "--synthetic", str(fixture), "--start", "2007-01-03", "--end", "2008-06-30",
                  "--variant", "all"])
     out = capsys.readouterr().out
     assert code == 0
@@ -51,7 +51,7 @@ def test_r20_synthetic_mid_month_start_runs(tmp_path, capsys):
     # date itself, so the run completes instead of refusing (R20).
     fixture = _fixture(tmp_path)
     code = main(["--config", str(CONFIG), "backtest", "--prereg", str(PREREG),
-                 "--synthetic", str(fixture), "--start", "2005-01-10", "--end", "2006-06-30",
+                 "--synthetic", str(fixture), "--start", "2007-01-10", "--end", "2008-06-30",
                  "--variant", "1"])
     out = capsys.readouterr().out
     assert code == 0, out

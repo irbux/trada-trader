@@ -70,6 +70,16 @@ class QualityIssue:
                 "record_digest": self.record_digest}
 
 
+def _bar_content(bar: Bar) -> dict[str, str]:
+    """The registered content of the affected bar record (C.2). The open takes part
+    because it sets a simulated fill, so a changed open invalidates a confirmation."""
+    return {"bar_class": bar.bar_class,
+            "open": str(bar.open) if bar.open is not None else "",
+            "high": str(bar.high) if bar.high is not None else "",
+            "low": str(bar.low) if bar.low is not None else "",
+            "close": str(bar.close) if bar.close is not None else ""}
+
+
 def _digest(check: int, symbol: str, day: date | None, detail: str, inputs: object = None) -> str:
     return hash_canonical({"check": check, "symbol": symbol,
                            "day": day.isoformat() if day else None, "detail": detail,
@@ -158,7 +168,7 @@ def _check_bar_fields(symbol: str, bars: tuple[Bar, ...], issues: list[QualityIs
             # Volume with no eligible open is a quality flag (C.2, T39, R9/S10).
             issues.append(_issue(3, symbol, bar.day,
                                  "no eligible price with positive volume", is_flag=True,
-                                 inputs={"volume": str(bar.volume)}))
+                                 inputs={**_bar_content(bar), "volume": str(bar.volume)}))
 
 
 def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
@@ -178,13 +188,13 @@ def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, 
             if change > th.return_flag:
                 issues.append(_issue(3, symbol, bar.day,
                                      f"close-to-close change {change} above {th.return_flag}", is_flag=True,
-                                     inputs={"prev_close": str(prev_close), "close": str(close)}))
+                                     inputs={**_bar_content(bar), "prev_close": str(prev_close)}))
         if prev_close is not None and close == prev_close:
             equal_run += 1
             if equal_run >= th.equal_closes_flag:
                 issues.append(_issue(3, symbol, bar.day,
                                      f"{equal_run} equal closes in a row", is_flag=True,
-                                     inputs={"close": str(close), "run": equal_run}))
+                                     inputs={**_bar_content(bar), "run": equal_run}))
         else:
             equal_run = 1
         for div in dividends:
@@ -192,7 +202,8 @@ def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, 
                 if div.amount > th.dividend_flag * prev_close:
                     issues.append(_issue(3, symbol, bar.day,
                                          f"dividend above {th.dividend_flag} of the close before", is_flag=True,
-                                         inputs={"amount": str(div.amount), "prev_close": str(prev_close)}))
+                                         inputs={**_bar_content(bar), "amount": str(div.amount),
+                                                 "prev_close": str(prev_close)}))
         closes.append(close)
         prev_close = close
 
