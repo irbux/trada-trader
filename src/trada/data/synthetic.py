@@ -80,16 +80,25 @@ def _explicit_bars(symbol: str, items: list[dict[str, Any]]) -> tuple[Bar, ...]:
 
 
 def build_synthetic_history(fixture: dict[str, Any], calendar: ExchangeCalendar, *,
-                            start: date, end: date) -> History:
-    """Build a History over the calendar sessions from ``start`` to ``end``."""
+                            start: date, end: date, allow_explicit: bool = False) -> History:
+    """Build a History over the calendar sessions from ``start`` to ``end``.
+
+    The public synthetic route generates every bar from the seed (A.11, R16). A
+    handcrafted price history (``bars``) is refused unless ``allow_explicit`` is
+    set, which only isolated unit tests do; arbitrary external histories cannot
+    enter the synthetic route without the real-data guard.
+    """
     sessions = calendar.sessions_between(start, end)
     if not sessions:
         raise SyntheticError("the synthetic range has no session")
+    explicit = fixture.get("bars", {})
+    if explicit and not allow_explicit:
+        raise SyntheticError("the public synthetic route accepts only seed-generated bars, "
+                             "not a handcrafted price history")
     seed = fixture["seed"]
     base = _dec(fixture.get("base_price", "100"), "base_price")
     drift = _dec(fixture.get("drift_bps", "2"), "drift_bps") / Decimal(10000)
     vol = _dec(fixture.get("vol_bps", "50"), "vol_bps") / Decimal(10000)
-    explicit = fixture.get("bars", {})
     bars: dict[str, tuple[Bar, ...]] = {}
     for offset, symbol in enumerate(fixture["symbols"]):
         if symbol in explicit:

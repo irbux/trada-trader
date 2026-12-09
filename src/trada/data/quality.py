@@ -107,11 +107,17 @@ class QualityReport:
 
 
 def _check_coverage(history: History, calendar: ExchangeCalendar, required_start: date,
-                    required_end: date, issues: list[QualityIssue]) -> None:
-    for symbol in history.symbols:
+                    required_end: date, issues: list[QualityIssue],
+                    required_symbols: tuple[str, ...] | None = None) -> None:
+    symbols = required_symbols if required_symbols is not None else history.symbols
+    for symbol in symbols:
         bars = history.bars_of(symbol)
         termination = history.terminations.get(symbol)
         end = termination.day if termination is not None else required_end
+        if not bars:
+            issues.append(_issue(1, symbol, required_start,
+                                 "the registered instrument has no history", is_flag=False))
+            continue
         expected = calendar.sessions_between(required_start, end)
         have = {b.day for b in bars}
         expected_set = set(expected)
@@ -121,7 +127,7 @@ def _check_coverage(history: History, calendar: ExchangeCalendar, required_start
         for bar in bars:
             if bar.day not in expected_set:
                 issues.append(_issue(1, symbol, bar.day, "bar outside the required range", is_flag=False))
-        if termination is None and bars and bars[-1].day < required_end:
+        if termination is None and bars[-1].day < required_end:
             issues.append(_issue(8, symbol, bars[-1].day,
                                  "bars end before the required end with no termination", is_flag=False))
 
@@ -202,6 +208,11 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
     from trada.data.events import distribution_per_old_share, split_factor_on
     regular = [b for b in bars if b.close is not None and b.vendor_adj_close is not None]
     if len(regular) < 2:
+        # The required adjusted series is absent: with events present the check
+        # cannot silently pass (S14).
+        if (dividends or splits) and not any(b.vendor_adj_close is not None for b in bars):
+            issues.append(_issue(6, symbol, None,
+                                 "missing vendor adjusted series for the adjustment check", is_flag=False))
         return
     # Build a forward adjusted close from the raw data and the events.
     adj: list[Decimal] = [regular[0].close]
@@ -239,10 +250,12 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
 def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                        required_start: date, required_end: date,
                        field_definitions_ok: bool = True,
-                       known_through: date | None = None) -> QualityReport:
-    """Run the checks of C.2. ``known_through`` is the decision session for check 11."""
+                       known_through: date | None = None,
+                       required_symbols: tuple[str, ...] | None = None) -> QualityReport:
+    """Run the checks of C.2. ``known_through`` is the decision session for check 11.
+    ``required_symbols`` enforces the registered universe (R13/S14)."""
     issues: list[QualityIssue] = []
-    _check_coverage(history, history.calendar, required_start, required_end, issues)
+    _check_coverage(history, history.calendar, required_start, required_end, issues, required_symbols)
     unknown = 0
     for symbol in history.symbols:
         bars = history.bars_of(symbol)

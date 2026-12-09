@@ -188,7 +188,7 @@ def _complete_scenario(tmp_path):
         'schema = "trada/price-cache/1"\nretrieval_time = "2026-12-09T00:00:00Z"\n'
         f'calendar_hash = "{CAL.sha256}"\nscope = "train-1"\n'
         f'ledger_identity = "{genesis["hash"]}"\nacceptance_report_digest = "sha256:acc"\n'
-        'accepted_by = "irbux"\naccepted_on = "2026-12-09"\nreason = "first vintage"\n')
+        'accepted_by = "irbux"\naccepted_on = "2026-12-09"\nreason = "first vintage"\npredecessor = 0\n')
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "approval build vintage"], cwd=repo, check=True)
     return repo, research, p

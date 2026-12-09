@@ -171,10 +171,10 @@ def _value(value: Any, spec: str, name: str) -> Any:
             raise PreregError(f"{name}: must be a boolean")
         return value
     if spec == "dec":
-        if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
+        if not isinstance(value, str):
             raise PreregError(f"{name}: must be a decimal string")
         try:
-            result = Decimal(str(value))
+            result = Decimal(value)
         except InvalidOperation as exc:
             raise PreregError(f"{name}: not a decimal: {value!r}") from exc
         if not result.is_finite():
@@ -413,7 +413,7 @@ def check_limits_and_sizing(prereg: Prereg, limits: Any, sizing_config: Any,
     reg = prereg.limits
     for key in ("max_order_notional", "max_orders_per_session", "max_turnover_per_session",
                 "max_weight_per_symbol", "max_gross_exposure", "min_cash_buffer",
-                "daily_loss_limit", "max_drawdown_from_peak"):
+                "daily_loss_limit", "max_drawdown_from_peak", "max_price_deviation", "buy_reserve"):
         if Decimal(str(getattr(limits, key))) != Decimal(str(reg[key])):
             raise PreregError(f"limits.{key} differs from the registration")
     if tuple(limits.allowed_order_types) != tuple(reg["allowed_order_types"]):
@@ -442,7 +442,7 @@ _VINTAGE_ENTRY_SCHEMA: dict[str, Any] = {
     "number": "int", "snapshot_digest": "str", "source": "str", "plan": "str",
     "schema": "str", "retrieval_time": "str", "calendar_hash": "str", "scope": "str",
     "ledger_identity": "str", "acceptance_report_digest": "str",
-    "accepted_by": "str", "accepted_on": "str", "reason": "str",
+    "accepted_by": "str", "accepted_on": "str", "reason": "str", "predecessor": "int",
 }
 
 
@@ -483,6 +483,7 @@ class Vintage:
     accepted_by: str
     accepted_on: str
     reason: str
+    predecessor: int = 0
 
 
 @dataclass(frozen=True)
@@ -493,7 +494,7 @@ class VintagesFile:
 
     @property
     def newest(self) -> Vintage | None:
-        return max(self.entries, key=lambda v: v.number) if self.entries else None
+        return self.entries[-1] if self.entries else None
 
 
 def load_vintages(path: str | Path) -> VintagesFile:
@@ -514,8 +515,14 @@ def load_vintages(path: str | Path) -> VintagesFile:
         entries.append(Vintage(v["number"], v["snapshot_digest"], v["source"], v["plan"],
                                v["schema"], v["retrieval_time"], v["calendar_hash"], v["scope"],
                                v["ledger_identity"], v["acceptance_report_digest"],
-                               v["accepted_by"], v["accepted_on"], v["reason"]))
+                               v["accepted_by"], v["accepted_on"], v["reason"], v["predecessor"]))
     extra = set(data) - {"schema", "registration", "entry"}
     if extra:
         raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
+    # Unique, sequential numbers; each entry names its predecessor (A.10, R19).
+    for i, entry in enumerate(entries, start=1):
+        if entry.number != i:
+            raise PreregError("vintage numbers must be unique and sequential from 1")
+        if entry.predecessor != i - 1:
+            raise PreregError(f"vintage {entry.number} must name predecessor {i - 1}")
     return VintagesFile(registration, tuple(entries), digest)
