@@ -12,8 +12,9 @@ import csv
 import io
 import json
 import os
+import tempfile
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
@@ -25,7 +26,8 @@ from trada.data.events import Dividend, Split, Termination
 CACHE_SCHEMA = "trada/price-cache/1"
 BAR_COLUMNS = ("date", "bar_class", "open", "high", "low", "close", "volume", "vendor_adj_close")
 EVENT_COLUMNS = ("kind", "ex_date", "pay_date", "record_date", "amount",
-                 "split_new", "split_old", "announced_on", "announcement_evidence_kind")
+                 "split_new", "split_old", "announced_on", "announcement_evidence_kind",
+                 "announcement_time", "cash_in_lieu", "cash_in_lieu_pay_date", "cash_in_lieu_amount")
 
 
 class CacheError(ValueError):
@@ -48,6 +50,18 @@ def _parse_s(text: str) -> date | None:
     return None if text == "" else date.fromisoformat(text)
 
 
+def _t(value: time | None) -> str:
+    return "" if value is None else value.isoformat()
+
+
+def _parse_t(text: str) -> time | None:
+    return None if text == "" else time.fromisoformat(text)
+
+
+def _b(value: bool) -> str:
+    return "true" if value else ""
+
+
 def bar_to_row(bar: Bar) -> dict[str, str]:
     return {"date": bar.day.isoformat(), "bar_class": bar.bar_class,
             "open": _d(bar.open), "high": _d(bar.high), "low": _d(bar.low),
@@ -68,16 +82,24 @@ def events_to_rows(dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
         rows.append({"kind": "dividend", "ex_date": _s(div.ex_date), "pay_date": _s(div.pay_date),
                      "record_date": _s(div.record_date), "amount": _d(div.amount),
                      "split_new": "", "split_old": "", "announced_on": _s(div.announced_on),
-                     "announcement_evidence_kind": div.evidence_kind or ""})
+                     "announcement_evidence_kind": div.evidence_kind or "",
+                     "announcement_time": _t(div.announced_at),
+                     "cash_in_lieu": "", "cash_in_lieu_pay_date": "", "cash_in_lieu_amount": ""})
     for split in splits:
         rows.append({"kind": "split", "ex_date": _s(split.ex_date), "pay_date": "", "record_date": "",
                      "amount": "", "split_new": _d(split.new), "split_old": _d(split.old),
                      "announced_on": _s(split.announced_on),
-                     "announcement_evidence_kind": split.evidence_kind or ""})
+                     "announcement_evidence_kind": split.evidence_kind or "",
+                     "announcement_time": _t(split.announced_at),
+                     "cash_in_lieu": _b(split.cash_in_lieu),
+                     "cash_in_lieu_pay_date": _s(split.cash_in_lieu_pay_date),
+                     "cash_in_lieu_amount": _d(split.cash_in_lieu_amount)})
     for term in terminations:
         rows.append({"kind": "termination", "ex_date": _s(term.day), "pay_date": "", "record_date": "",
                      "amount": _d(term.proceeds), "split_new": "", "split_old": "",
-                     "announced_on": "", "announcement_evidence_kind": ""})
+                     "announced_on": "", "announcement_evidence_kind": "",
+                     "announcement_time": "", "cash_in_lieu": "",
+                     "cash_in_lieu_pay_date": "", "cash_in_lieu_amount": ""})
     return rows
 
 
@@ -90,13 +112,17 @@ def rows_to_events(symbol: str, rows: list[dict[str, str]]) -> tuple[
         kind = row["kind"]
         announced = _parse_s(row["announced_on"])
         evidence = row["announcement_evidence_kind"] or None
+        announced_at = _parse_t(row.get("announcement_time", ""))
         if kind == "dividend":
             divs.append(Dividend(symbol, _parse_s(row["ex_date"]), _parse_d(row["amount"]),
                                  _parse_s(row["pay_date"]), _parse_s(row["record_date"]),
-                                 announced, evidence))
+                                 announced, evidence, announced_at))
         elif kind == "split":
             spl.append(Split(symbol, _parse_s(row["ex_date"]), _parse_d(row["split_new"]),
-                             _parse_d(row["split_old"]), announced, evidence))
+                             _parse_d(row["split_old"]), announced, evidence, announced_at,
+                             cash_in_lieu=row.get("cash_in_lieu", "") == "true",
+                             cash_in_lieu_pay_date=_parse_s(row.get("cash_in_lieu_pay_date", "")),
+                             cash_in_lieu_amount=_parse_d(row.get("cash_in_lieu_amount", ""))))
         elif kind == "termination":
             terms.append(Termination(symbol, _parse_s(row["ex_date"]), _parse_d(row["amount"])))
         else:
@@ -166,41 +192,73 @@ def write_generation(cache_dir: str | Path, generation_id: str, meta: Generation
                      dividends: Mapping[str, tuple[Dividend, ...]] | None = None,
                      splits: Mapping[str, tuple[Split, ...]] | None = None,
                      terminations: Mapping[str, Termination] | None = None) -> dict[str, Any]:
-    """Write one generation and switch CURRENT with one atomic rename. Returns the manifest."""
+    """Write one generation and switch CURRENT with one atomic rename. Returns the manifest.
+
+    A reused generation id is refused. The files are written into a unique staging
+    folder and renamed into place as one unit, so a reader never sees a partial
+    generation and an existing pinned generation is never modified (R22, T44).
+    """
+    import uuid
     base = Path(cache_dir) / "v1" / meta.source
-    gen = base / "generations" / generation_id
-    (gen / "bars").mkdir(parents=True, exist_ok=True)
-    (gen / "events").mkdir(parents=True, exist_ok=True)
+    generations = base / "generations"
+    gen = generations / generation_id
+    if gen.exists():
+        raise CacheError(f"generation {generation_id!r} already exists; a reused id is refused")
+    generations.mkdir(parents=True, exist_ok=True)
+    staging = generations / f".staging-{uuid.uuid4().hex}"
+    (staging / "bars").mkdir(parents=True)
+    (staging / "events").mkdir(parents=True)
     files: list[dict[str, Any]] = []
-    for symbol in sorted(bars):
-        rows = [bar_to_row(b) for b in bars[symbol]]
-        raw = _csv_bytes(BAR_COLUMNS, rows)
-        (gen / "bars" / f"{symbol}.csv").write_bytes(raw)
-        files.append(_file_entry(symbol, "bars", rows, raw, BAR_COLUMNS))
-    symbols = sorted(set(bars) | set(dividends or {}) | set(splits or {}) | set(terminations or {}))
-    for symbol in symbols:
-        rows = events_to_rows((dividends or {}).get(symbol, ()), (splits or {}).get(symbol, ()),
-                              ((terminations[symbol],) if symbol in (terminations or {}) else ()))
-        raw = _csv_bytes(EVENT_COLUMNS, rows)
-        (gen / "events" / f"{symbol}.csv").write_bytes(raw)
-        files.append(_file_entry(symbol, "events", rows, raw, EVENT_COLUMNS))
-    manifest: dict[str, Any] = {
-        "schema": CACHE_SCHEMA, "source": meta.source, "plan": meta.plan,
-        "terms_version": meta.terms_version, "retrieval_time": meta.retrieval_time,
-        "cutoff_session": meta.cutoff_session, "calendar_name": meta.calendar_name,
-        "calendar_version": meta.calendar_version, "calendar_sha256": meta.calendar_sha256,
-        "generation_id": generation_id, "files": files,
-    }
-    manifest["generation_digest"] = generation_digest(manifest)
-    (gen / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="utf-8")
+    try:
+        for symbol in sorted(bars):
+            rows = [bar_to_row(b) for b in bars[symbol]]
+            raw = _csv_bytes(BAR_COLUMNS, rows)
+            (staging / "bars" / f"{symbol}.csv").write_bytes(raw)
+            files.append(_file_entry(symbol, "bars", rows, raw, BAR_COLUMNS))
+        symbols = sorted(set(bars) | set(dividends or {}) | set(splits or {}) | set(terminations or {}))
+        for symbol in symbols:
+            rows = events_to_rows((dividends or {}).get(symbol, ()), (splits or {}).get(symbol, ()),
+                                  ((terminations[symbol],) if symbol in (terminations or {}) else ()))
+            raw = _csv_bytes(EVENT_COLUMNS, rows)
+            (staging / "events" / f"{symbol}.csv").write_bytes(raw)
+            files.append(_file_entry(symbol, "events", rows, raw, EVENT_COLUMNS))
+        manifest: dict[str, Any] = {
+            "schema": CACHE_SCHEMA, "source": meta.source, "plan": meta.plan,
+            "terms_version": meta.terms_version, "retrieval_time": meta.retrieval_time,
+            "cutoff_session": meta.cutoff_session, "calendar_name": meta.calendar_name,
+            "calendar_version": meta.calendar_version, "calendar_sha256": meta.calendar_sha256,
+            "generation_id": generation_id, "files": files,
+        }
+        manifest["generation_digest"] = generation_digest(manifest)
+        (staging / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="utf-8")
+        # Publish the whole unit with one atomic rename; refuse a reused id again.
+        if gen.exists():
+            raise CacheError(f"generation {generation_id!r} already exists; a reused id is refused")
+        os.rename(staging, gen)
+    except BaseException:
+        if staging.exists():
+            import shutil
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     _switch_current(base, generation_id)
     return manifest
 
 
 def _switch_current(base: Path, generation_id: str) -> None:
-    tmp = base / "CURRENT.tmp"
-    tmp.write_text(generation_id, encoding="utf-8")
-    os.replace(tmp, base / "CURRENT")
+    """Serialize the pointer switch; two writers never share one temporary file."""
+    import fcntl
+    import uuid
+    base.mkdir(parents=True, exist_ok=True)
+    lock_path = base / ".current.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        tmp = base / f".CURRENT.{uuid.uuid4().hex}.tmp"
+        tmp.write_text(generation_id, encoding="utf-8")
+        os.replace(tmp, base / "CURRENT")
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def read_current(cache_dir: str | Path, source: str) -> str:

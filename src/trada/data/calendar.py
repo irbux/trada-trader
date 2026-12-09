@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from pathlib import Path
 
 from trada.canonical import sha256_hex
@@ -65,6 +65,17 @@ class ExchangeCalendar:
         self.sha256 = sha256
         self._index = {day: i for i, day in enumerate(sessions)}
         self._session_set = frozenset(sessions)
+        self._early_close = {e.day: e.close for e in early_closes}
+
+    def close_time(self, day: date) -> time:
+        """The scheduled close of a session in the exchange timezone (A.8).
+
+        A regular session closes at 16:00; a scheduled early close uses its own
+        time. The known-terms rule compares a notice time with this close.
+        """
+        text = self._early_close.get(day, "16:00")
+        hour, minute = text.split(":")
+        return time(int(hour), int(minute))
 
     @property
     def start(self) -> date:

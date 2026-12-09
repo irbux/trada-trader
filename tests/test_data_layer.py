@@ -270,9 +270,83 @@ def test_carried_mark_sme_example(calendar):
 
 
 def test_known_before_open_rule():
+    from datetime import time
     d = date(2005, 1, 5)
     assert is_known_before_open(date(2005, 1, 4), "date_only", d)
     assert not is_known_before_open(date(2005, 1, 5), "date_only", d)
-    assert is_known_before_open(date(2005, 1, 5), "date_time", d)
+    # A timed notice on d is known only before the close of d (R2).
+    assert is_known_before_open(date(2005, 1, 5), "date_time", d, time(15, 0), time(16, 0))
+    assert not is_known_before_open(date(2005, 1, 5), "date_time", d, time(17, 0), time(16, 0))
+    # A date_time kind with no time cannot establish that it was before the close.
+    assert not is_known_before_open(date(2005, 1, 5), "date_time", d)
     assert not is_known_before_open(None, None, d)
-    assert not is_known_before_open(date(2005, 1, 6), "date_time", d)
+    assert not is_known_before_open(date(2005, 1, 6), "date_time", d, time(15, 0), time(16, 0))
+
+
+def test_r2_known_terms_uses_the_early_close(calendar):
+    from datetime import time
+    # 2005-11-25 is a scheduled early close at 13:00.
+    d = date(2005, 11, 25)
+    assert calendar.close_time(d) == time(13, 0)
+    assert calendar.close_time(date(2005, 11, 23)) == time(16, 0)
+    # A notice at 14:00 on the early-close day is AFTER the close: not known.
+    assert not is_known_before_open(d, "date_time", d, time(14, 0), calendar.close_time(d))
+    # The same notice before a regular 16:00 close is known.
+    assert is_known_before_open(date(2005, 11, 23), "date_time", date(2005, 11, 23),
+                                  time(14, 0), calendar.close_time(date(2005, 11, 23)))
+
+
+def test_r15_split_on_no_trade_bar_gives_no_false_return(calendar):
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:4]
+    # A 2-for-1 split on a no-trade session: the index must not jump (R15/S8).
+    bars = (regular_bar(days[0], D(100), D(100), D(100), D(100)),
+            regular_bar(days[1], D(100), D(100), D(100), D(100)),
+            Bar(days[2], "no_trade"),
+            regular_bar(days[3], D(50), D(50), D(50), D(50)))
+    spl = Split("AAA", days[2], D(2), D(1), announced_on=days[0], evidence_kind="date_only")
+    tr = total_return_series(bars, (), (spl,))
+    assert tr[2] == tr[1]                       # no economic gain on the split
+    assert abs(tr[3] / tr[2] - D(1)) < D("1e-9")  # the next regular close at 50 carries flat
+
+
+def test_r15_carried_mark_on_current_basis(calendar):
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:4]
+    bars = (regular_bar(days[0], D(100), D(100), D(100), D(100)),
+            regular_bar(days[1], D(100), D(100), D(100), D(100)),
+            Bar(days[2], "no_trade"))
+    spl = Split("AAA", days[2], D(2), D(1), announced_on=days[0], evidence_kind="date_only")
+    mark = carried_mark(bars, (), (spl,), execution_session=days[2], decision_session=days[1])
+    assert mark == D(50)  # 100 on the old basis / 2 = 50 on the current basis
+
+
+def test_q4_split_settlement_terms_round_trip(tmp_path, calendar):
+    from datetime import time
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    spl = Split("AAA", days[1], D(2), D(1), announced_on=days[0], evidence_kind="date_time",
+                announced_at=time(15, 0), cash_in_lieu=True,
+                cash_in_lieu_pay_date=days[2], cash_in_lieu_amount=D("0.50"))
+    div = Dividend("AAA", days[1], D(1), pay_date=days[2], announced_on=days[0],
+                   evidence_kind="date_time", announced_at=time(9, 30))
+    bars = {"AAA": tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)}
+    write_generation(tmp_path, "g1", _meta(), bars=bars, splits={"AAA": (spl,)},
+                     dividends={"AAA": (div,)})
+    reader = PinnedReader(tmp_path, "eodhd")
+    rdiv, rspl, _ = reader.events("AAA")
+    assert rspl[0].cash_in_lieu is True                 # the flag survives the cache (S8)
+    assert rspl[0].cash_in_lieu_pay_date == days[2]
+    assert rspl[0].cash_in_lieu_amount == D("0.50")
+    assert rspl[0].announced_at == time(15, 0)
+    assert rdiv[0].announced_at == time(9, 30)
+
+
+def test_r22_reused_generation_id_refused(tmp_path, calendar):
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:2]
+    bars = {"AAA": tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)}
+    write_generation(tmp_path, "g1", _meta(), bars=bars)
+    pinned = PinnedReader(tmp_path, "eodhd")
+    with pytest.raises(CacheError):
+        write_generation(tmp_path, "g1", _meta(), bars=bars)  # a reused id is refused
+    # The pinned generation is unchanged.
+    again = PinnedReader(tmp_path, "eodhd")
+    assert again.bars("AAA") == pinned.bars("AAA")
+    assert read_current(tmp_path, "eodhd") == "g1"

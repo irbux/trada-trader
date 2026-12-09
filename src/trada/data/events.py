@@ -13,7 +13,7 @@ time (``date_time``). A date-only notice on ``d`` is not known.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 
 ZERO = Decimal(0)
@@ -34,12 +34,15 @@ class Dividend:
     record_date: date | None = None
     announced_on: date | None = None
     evidence_kind: str | None = None
+    announced_at: time | None = None
 
     def __post_init__(self) -> None:
         if self.amount < ZERO:
             raise EventError(f"{self.symbol}: a negative distribution is rejected")
         if self.evidence_kind is not None and self.evidence_kind not in EVIDENCE_KINDS:
             raise EventError(f"{self.symbol}: unknown announcement evidence kind")
+        if self.announced_at is not None and self.evidence_kind != "date_time":
+            raise EventError(f"{self.symbol}: a notice time needs evidence kind date_time")
 
 
 @dataclass(frozen=True)
@@ -50,17 +53,28 @@ class Split:
     old: Decimal
     announced_on: date | None = None
     evidence_kind: str | None = None
+    announced_at: time | None = None
     cash_in_lieu: bool = False
+    cash_in_lieu_pay_date: date | None = None
+    cash_in_lieu_amount: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.old <= ZERO or self.new <= ZERO:
             raise EventError(f"{self.symbol}: a split factor must be positive")
         if self.evidence_kind is not None and self.evidence_kind not in EVIDENCE_KINDS:
             raise EventError(f"{self.symbol}: unknown announcement evidence kind")
+        if self.announced_at is not None and self.evidence_kind != "date_time":
+            raise EventError(f"{self.symbol}: a notice time needs evidence kind date_time")
+        if self.cash_in_lieu_amount is not None and self.cash_in_lieu_amount < ZERO:
+            raise EventError(f"{self.symbol}: a negative cash-in-lieu amount is rejected")
 
     @property
     def factor(self) -> Decimal:
         return self.new / self.old
+
+    @property
+    def has_documented_settlement(self) -> bool:
+        return self.cash_in_lieu and self.cash_in_lieu_pay_date is not None
 
 
 @dataclass(frozen=True)
@@ -71,14 +85,24 @@ class Termination:
 
 
 def is_known_before_open(announced_on: date | None, evidence_kind: str | None,
-                         decision_session: date) -> bool:
-    """The known-terms rule of A.8 for an action of the session after ``decision_session``."""
+                         decision_session: date, announced_at: time | None = None,
+                         close_time: time | None = None) -> bool:
+    """The known-terms rule of A.8 for an action of the session after ``decision_session``.
+
+    A notice dated before ``d`` is known. A notice on ``d`` is known only with a
+    time (``date_time``) strictly before the exchange close of ``d``; a date-only
+    notice on ``d`` is not known. ``close_time`` is the close of ``d`` (16:00, or
+    the scheduled early close). Without a close time, a timed notice on ``d`` is
+    treated as before the close only when a time is given.
+    """
     if announced_on is None:
         return False
     if announced_on < decision_session:
         return True
     if announced_on == decision_session:
-        return evidence_kind == "date_time"
+        if evidence_kind != "date_time" or announced_at is None:
+            return False
+        return announced_at < (close_time if close_time is not None else time(16, 0))
     return False
 
 

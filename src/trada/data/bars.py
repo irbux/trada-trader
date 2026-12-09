@@ -54,9 +54,9 @@ def total_return_series(bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
                         splits: tuple[Split, ...]) -> tuple[Decimal, ...]:
     """The forward total-return index (A.8). The index at t uses data up to t only.
 
-    TR[t] / TR[t-1] = (F * close[t] + D) / close[t-1]. A non-regular bar carries
-    the last valid close so the index stays defined; the synthetic universe has
-    only regular bars.
+    TR[t] / TR[t-1] = (F * close[t] + D) / close[t-1]. A bar with no valid close
+    carries the last valid close on the CURRENT share basis: (prev - D) / F. A
+    pure split on a no-trade session therefore gives no economic gain (R15/S8).
     """
     out: list[Decimal] = []
     prev_close: Decimal | None = None
@@ -64,9 +64,12 @@ def total_return_series(bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
     for bar in bars:
         factor = split_factor_on(splits, bar.day)
         dist = distribution_per_old_share(dividends, splits, bar.day)
-        close = bar.close if bar.close is not None else prev_close
-        if close is None:
+        if bar.valid_close:
+            close = bar.close
+        elif prev_close is None:
             close = ONE
+        else:
+            close = (prev_close - dist) / factor
         if prev_close is None or prev_tr is None:
             value = close
         else:
@@ -170,7 +173,8 @@ def last_valid_close(bars: tuple[Bar, ...], on_or_before: date) -> Bar | None:
 
 def carried_mark(bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
                  splits: tuple[Split, ...], *, execution_session: date,
-                 decision_session: date, known_only: bool = True) -> Decimal | None:
+                 decision_session: date, known_only: bool = True,
+                 close_time=None) -> Decimal | None:
     """The stale-mark formula of C.5 for one current share at ``execution_session``.
 
     M is the last valid close up to ``decision_session``. D is the sum of the
@@ -189,20 +193,23 @@ def carried_mark(bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
     relevant_splits = [x for x in splits if m_date < x.ex_date <= execution_session]
     for split in relevant_splits:
         if known_only and split.ex_date == execution_session and not is_known_before_open(
-                split.announced_on, split.evidence_kind, decision_session):
+                split.announced_on, split.evidence_kind, decision_session,
+                split.announced_at, close_time):
             continue
         factor *= split.factor
     for div in dividends:
         if not m_date < div.ex_date <= execution_session:
             continue
         if known_only and div.ex_date == execution_session and not is_known_before_open(
-                div.announced_on, div.evidence_kind, decision_session):
+                div.announced_on, div.evidence_kind, decision_session,
+                div.announced_at, close_time):
             continue
         between = ONE
         for split in splits:
             if m_date < split.ex_date <= div.ex_date:
                 if known_only and split.ex_date == execution_session and not is_known_before_open(
-                        split.announced_on, split.evidence_kind, decision_session):
+                        split.announced_on, split.evidence_kind, decision_session,
+                        split.announced_at, close_time):
                     continue
                 between *= split.factor
         dist += div.amount * between
