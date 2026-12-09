@@ -161,18 +161,24 @@ def check_plan(orders: Sequence[OrderIntent], account: AccountSnapshot,
             breaches.append(Breach("R8", "min_cash_buffer", "plan", None, cash_ratio,
                                    limits.min_cash_buffer))
 
-    # R12: buy funding. No planned sale gives a credit. Equality passes.
+    # R12: buy funding. No planned sale gives a credit. Equality passes. A buy
+    # with a missing price or reserved mark rejects the plan (R24/S4).
     if has_buy and funding is not None:
         buy_orders = [o for o in orders if o.side == "buy"]
         exact = ZERO
         buys: list[tuple[Decimal, Decimal]] = []
+        incomplete = False
         for order in buy_orders:
             mark = prices.get(order.symbol)
             reserved = funding.reserved_marks.get(order.symbol)
             if mark is None or reserved is None:
+                incomplete = True
                 continue
             exact += order.qty * reserved * (Decimal(1) + funding.cost_per_side)
             buys.append((order.qty, order.qty * mark))
+        if incomplete:
+            breaches.append(Breach("R12", "buy_funding_inputs", "plan", None, None,
+                                   "a reserved mark for each buy"))
         obligation = exact + buy_fees(buys, funding.fee_model, funding.cost_multiplier)
         budget = funding.spendable_cash - limits.min_cash_buffer * equity
         if obligation > budget:

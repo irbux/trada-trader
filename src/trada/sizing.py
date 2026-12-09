@@ -226,15 +226,17 @@ def _reference_plan(target: Mapping[str, Decimal], marks: Mapping[str, Decimal],
                     stale: frozenset[str], cost_per_side: Decimal, fees: Fees, multiplier: Decimal,
                     order_type: str, time_in_force: str) -> SizingResult:
     adjustments: list[Adjustment] = []
+    # Step 1: the capped, scaled target drives every drift and mandatory decision
+    # (C.3, R11/S7). The raw input weight is never used directly for sizing.
+    capped = capped_scaled_target(target, limits, sizing.headroom)
     gross = sum((held.get(s, ZERO) * marks.get(s, ZERO) for s in held), ZERO) / equity if equity > ZERO else ZERO
     cash_ratio = spendable / equity if equity > ZERO else ZERO
     portfolio_mandatory = gross > limits.max_gross_exposure or cash_ratio < limits.min_cash_buffer
 
-    # Stale rule: no order for a stale symbol; a stale held symbol or intended buy blocks all buys.
     intended_buys: set[str] = set()
     desired: dict[str, Decimal] = {}
     mandatory: set[str] = set()
-    for symbol, target_weight in target.items():
+    for symbol, target_weight in capped.items():
         mark = marks.get(symbol)
         held_qty = held.get(symbol, ZERO)
         if mark is None or mark <= ZERO:
@@ -280,21 +282,39 @@ def _reference_plan(target: Mapping[str, Decimal], marks: Mapping[str, Decimal],
                        multiplier, positions, adjustments)
     orders = _round_drop(orders, marks, positions, sizing, adjustments)
 
-    sized_weights = {s: (held.get(s, ZERO) * marks.get(s, ZERO) / equity if equity > ZERO else ZERO)
-                     for s in target}
+    sized_weights = _book_weights(capped, held, marks, orders, equity)
+    infeasible, reason = _infeasible(capped, sized_weights, marks, held, stale, limits, equity)
+    return SizingResult(tuple(orders), sized_weights, tuple(adjustments), infeasible, reason)
+
+
+def _book_weights(target: Mapping[str, Decimal], held: Mapping[str, Decimal],
+                  marks: Mapping[str, Decimal], orders: list[OrderIntent],
+                  equity: Decimal) -> dict[str, Decimal]:
+    """The weights of the book after the real orders (positions plus pending)."""
+    after = dict(held)
     for order in orders:
         delta = order.qty if order.side == "buy" else -order.qty
-        sized_weights[order.symbol] = (held.get(order.symbol, ZERO) + delta) * marks[order.symbol] / equity
+        after[order.symbol] = after.get(order.symbol, ZERO) + delta
+    symbols = set(target) | set(after)
+    return {s: (after.get(s, ZERO) * marks.get(s, ZERO) / equity if equity > ZERO else ZERO)
+            for s in symbols}
 
-    # Infeasible: a hard limit is breached and the breaching holding cannot be sold.
-    final_gross = sum((sized_weights.get(s, ZERO) for s in target), ZERO)
-    infeasible = False
-    reason = ""
-    if final_gross > limits.max_gross_exposure:
-        stuck = any(s in stale for s in target if sized_weights.get(s, ZERO) > target[s])
-        if stuck:
-            infeasible, reason = True, "gross_exposure_stale_holding"
-    return SizingResult(tuple(orders), sized_weights, tuple(adjustments), infeasible, reason)
+
+def _infeasible(target: Mapping[str, Decimal], sized_weights: Mapping[str, Decimal],
+                marks: Mapping[str, Decimal], held: Mapping[str, Decimal],
+                stale: frozenset[str], limits: Limits, equity: Decimal) -> tuple[bool, str]:
+    """A hard limit is breached and the breaching holding cannot be sold (C.3 step 12)."""
+    if equity <= ZERO:
+        return False, ""
+    for symbol, weight in sized_weights.items():
+        if weight > limits.max_weight_per_symbol:
+            if symbol in stale or marks.get(symbol) is None:
+                return True, "weight_cap_stale_holding"
+    gross = sum(sized_weights.values(), ZERO)
+    if gross > limits.max_gross_exposure:
+        if any(s in stale for s in sized_weights if sized_weights[s] > target.get(s, ZERO)):
+            return True, "gross_exposure_stale_holding"
+    return False, ""
 
 
 def size_plan(*, session_date: date, target_weights: Mapping[str, Decimal],
@@ -339,13 +359,16 @@ def size_plan(*, session_date: date, target_weights: Mapping[str, Decimal],
         if whole != order.qty:
             adjustments.append(Adjustment("sale_blocked", order.symbol, order.qty, whole, "whole_part_only"))
         kept.append(_order(order.symbol, "sell", whole, marks[order.symbol], order_type, time_in_force))
-    # Re-run the limit steps on the real orders; a buy can only be cut.
+    # Re-run the limit steps on the real orders; a buy can only be cut. The
+    # proceeds and exposure reduction of a blocked sale give no credit (A.12).
     kept = _cut_turnover(kept, marks, account.equity, limits, sizing, positions, adjustments)
     kept = _cut_cash(kept, marks, account.equity, spendable, limits, sizing, cost_per_side,
                      fee_model, cost_multiplier, positions, adjustments)
     kept = _round_drop(kept, marks, positions, sizing, adjustments)
-    return SizingResult(tuple(kept), reference.sized_weights, tuple(adjustments),
-                        reference.infeasible, reference.reason)
+    capped = capped_scaled_target(target_weights, limits, sizing.headroom)
+    sized_weights = _book_weights(capped, held, marks, kept, account.equity)
+    infeasible, reason = _infeasible(capped, sized_weights, marks, held, stale, limits, account.equity)
+    return SizingResult(tuple(kept), sized_weights, tuple(adjustments), infeasible, reason)
 
 
 def cut_to_book(*, queued: tuple[PendingIntent, ...], marks: Mapping[str, Decimal],
@@ -372,7 +395,17 @@ def cut_to_book(*, queued: tuple[PendingIntent, ...], marks: Mapping[str, Decima
         if qty != intent.qty:
             adjustments.append(Adjustment("cut_to_book", intent.symbol, intent.qty, qty, "queued_ceiling"))
         orders.append(_order(intent.symbol, intent.side, qty, mark, order_type, time_in_force))
-    held = dict(positions)
+    # The global stale-buy rule: a stale held symbol or intended buy blocks all buys.
+    stale_held = any(positions.get(s, ZERO) > ZERO for s in stale)
+    stale_buy = any(o.side == "buy" and o.symbol in stale for o in orders)
+    if stale_held or stale_buy:
+        kept_orders = []
+        for o in orders:
+            if o.side == "buy":
+                adjustments.append(Adjustment("stale_mark", o.symbol, o.qty, ZERO, "no_buy_on_stale"))
+            else:
+                kept_orders.append(o)
+        orders = kept_orders
     spendable = account.cash
     orders = _cut_notional(orders, marks, limits, sizing, adjustments)
     orders = _cut_turnover(orders, marks, account.equity, limits, sizing, positions, adjustments)

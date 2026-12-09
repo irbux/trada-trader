@@ -9,7 +9,7 @@ decimals; money values are Decimal. Both share modes use the same code path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Mapping
@@ -17,7 +17,7 @@ from typing import Mapping
 from trada.config import Limits
 from trada.data.bars import Bar, History, carried_mark, last_valid_close
 from trada.data.calendar import ExchangeCalendar
-from trada.data.events import Dividend, Split, distribution_per_old_share, is_known_before_open
+from trada.data.events import Dividend, Split, is_known_before_open, split_factor_on
 from trada.fees import compute_day_fees, fill_price
 from trada.models import AccountSnapshot, Position
 from trada.prereg import Fees, Prereg, Sizing
@@ -29,6 +29,8 @@ ZERO = Decimal(0)
 ONE = Decimal(1)
 CENT = Decimal("0.01")
 VALID_PAIRS = frozenset({(1, 0), (2, 0), (1, 1)})
+KILL_REASONS = frozenset({"kill_latched", "A1", "A2", "daily_loss_limit", "max_drawdown_from_peak"})
+FUNDING_REASONS = frozenset({"funding_latched", "funding_failure"})
 
 
 class BacktestError(ValueError):
@@ -50,6 +52,9 @@ class Entitlement:
     amount: Decimal
     ex_date: date
     pay_date: date | None
+    posting_session: date
+    kind: str = "dividend"
+    residual_qty: Decimal = ZERO
 
 
 @dataclass(frozen=True)
@@ -78,6 +83,7 @@ class BookState:
     kill: KillRecord | None = None
     funding_failure: FundingRecord | None = None
     deferred: tuple[Entitlement, ...] = ()
+    active_target: Mapping[str, Decimal] | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,7 @@ class DayRecord:
     halted: bool
     halt_reason: str
     stale_marks: tuple[str, ...]
+    turnover: Decimal = ZERO
 
 
 @dataclass(frozen=True)
@@ -167,7 +174,7 @@ def _decision_targets(history: History, prereg: Prereg, spec: RunSpec,
     """Precompute the target weights at each monthly decision (A.1, A.3, D.6).
 
     The first decision is at the close before the first month-start on or after
-    the start, and not before the warm-up of the longest lookback ends.
+    the start, and not before the common warm-up of the registered grid ends.
     """
     calendar = history.calendar
     strategy = get_strategy(prereg.raw["strategy"]["name"])
@@ -176,7 +183,6 @@ def _decision_targets(history: History, prereg: Prereg, spec: RunSpec,
         raise BacktestError("the run range has no session")
     first_month_start = next((d for d in sessions if calendar.is_month_start(d)), sessions[0])
     first_decision = calendar.session_before(first_month_start)
-    # Warm-up: the first month-end with at least max_lookback + 1 observations.
     warmup_end = None
     for day in calendar.sessions:
         if calendar.is_month_end(day):
@@ -217,6 +223,29 @@ def _target_for(targets: tuple[tuple[date, Mapping[str, Decimal]], ...],
     return chosen
 
 
+def _posting_session(calendar: ExchangeCalendar, div: Dividend) -> date:
+    """The session at whose close a distribution is posted (A.8, R1).
+
+    A distribution known before the open of its ex-date is posted before that
+    session's submission (posting = ex-date). An unannounced one is posted at the
+    close of its ex-date, or at the close of the later notice session when the
+    source gives a notice date after the ex-date.
+    """
+    d = calendar.session_before(div.ex_date)
+    if d is not None and is_known_before_open(div.announced_on, div.evidence_kind, d,
+                                              div.announced_at, calendar.close_time(d)):
+        return div.ex_date
+    if div.announced_on is None or div.announced_on <= div.ex_date:
+        return div.ex_date
+    notice = calendar.session_on_or_before(div.announced_on) or div.ex_date
+    return max(notice, div.ex_date)
+
+
+def _run_spec_lookback(prereg: Prereg) -> int:
+    """The common warm-up uses the longest lookback of the registered grid (T14)."""
+    return max(int(l) for l, _ in prereg.grid_order)
+
+
 def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizing,
                  spec: RunSpec) -> BacktestResult:
     if spec.pair not in VALID_PAIRS:
@@ -232,7 +261,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     cost_per_side = prereg.costs.per_side * cost_multiplier
     fees = prereg.fees
     symbols = prereg.symbols
-    max_lookback = max(int(p["lookback_sessions"]) for _, p in spec.param_schedule)
+    max_lookback = _run_spec_lookback(prereg)
     targets = _decision_targets(history, prereg, spec, max_lookback)
 
     if spec.initial_state is not None:
@@ -252,104 +281,173 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     costs_paid = ZERO
     buffer_breaches = 0
     queue: tuple[PendingIntent, ...] = state.pending
+    active_target: Mapping[str, Decimal] | None = state.active_target
+    posting = {s: {div: _posting_session(calendar, div) for div in history.dividends.get(s, ())}
+               for s in symbols}
 
     sessions = calendar.sessions_between(spec.start, spec.end)
     for e in sessions:
         d = calendar.session_before(e)
+        close_d = calendar.close_time(d) if d is not None else None
         positions = dict(state.positions)
         cash = state.cash
         receivables = list(state.receivables)
         deferred = list(state.deferred)
         positions_before = dict(positions)
         latched = state.kill is not None or state.funding_failure is not None
+        halt_reason = ""
+        kill = state.kill
+        funding_failure = state.funding_failure
 
-        # 1. Actions of e: known splits apply to positions and pending; freeze and
-        #    post the entitlements of the distributions of e (A.8).
+        # 1. Actions of e: known splits apply to positions and pending; freeze each
+        #    entitlement separately and post the known ones (A.8, R1, S5, Q4).
         for symbol in symbols:
             for split in history.splits.get(symbol, ()):
                 if split.ex_date != e:
                     continue
-                if not is_known_before_open(split.announced_on, split.evidence_kind, d):
+                if not is_known_before_open(split.announced_on, split.evidence_kind, d,
+                                            split.announced_at, close_d):
                     raise BacktestError(f"{symbol}: split on {e} is not known before the open")
                 factor = split.factor
-                old_qty = positions.get(symbol, ZERO)
-                new_qty = old_qty * factor
-                if split.cash_in_lieu:
-                    rounded = floor_step(new_qty, sizing.quantity_step)
-                    residual = new_qty - rounded
-                    positions[symbol] = rounded
-                    if residual > ZERO:
-                        mark = _mark_for(history, symbol, d, e, known_only=True)
-                        amount = _round_cent(residual * (mark or ZERO))
-                        receivables.append(Receivable("cash_in_lieu", symbol, amount, e,
-                                                       _release_session(calendar, e)))
-                else:
-                    positions[symbol] = new_qty
+                new_qty = positions.get(symbol, ZERO) * factor
+                # Positions keep exact decimal quantities in both modes (Q4, S8).
+                positions[symbol] = new_qty
                 queue = tuple(PendingIntent(p.symbol, p.side, p.qty * factor, p.reserved_cost)
                               if p.symbol == symbol else p for p in queue)
-        for symbol in symbols:
-            divs = [x for x in history.dividends.get(symbol, ()) if x.ex_date == e]
-            if not divs:
-                continue
-            dist = distribution_per_old_share(tuple(divs), history.splits.get(symbol, ()), e)
-            amount = _round_cent(positions_before.get(symbol, ZERO) * dist)
-            known = all(is_known_before_open(x.announced_on, x.evidence_kind, d) for x in divs)
-            pay_date = divs[0].pay_date
-            if amount <= ZERO:
-                continue
-            if known:
-                receivables.append(Receivable("dividend", symbol, amount, e,
-                                               _release_session(calendar, pay_date) if pay_date else None))
-            else:
-                deferred.append(Entitlement(symbol, amount, e, pay_date))
+                if split.has_documented_settlement:
+                    rounded = floor_step(new_qty, sizing.quantity_step)
+                    residual = new_qty - rounded
+                    if residual > ZERO:
+                        known = is_known_before_open(split.announced_on, split.evidence_kind, d,
+                                                     split.announced_at, close_d)
+                        mark = _mark_for(history, symbol, d, e, known_only=True, close_time=close_d)
+                        amount = (split.cash_in_lieu_amount if split.cash_in_lieu_amount is not None
+                                  else _round_cent(residual * (mark or ZERO)))
+                        if known:
+                            positions[symbol] = rounded
+                            receivables.append(Receivable("cash_in_lieu", symbol, amount, e,
+                                                          _release_session(calendar, split.cash_in_lieu_pay_date)))
+                        else:
+                            probe = Dividend(symbol, e, ZERO, pay_date=split.cash_in_lieu_pay_date,
+                                             announced_on=split.announced_on,
+                                             evidence_kind=split.evidence_kind,
+                                             announced_at=split.announced_at)
+                            deferred.append(Entitlement(symbol, amount, e, split.cash_in_lieu_pay_date,
+                                                        _posting_session(calendar, probe),
+                                                        kind="cash_in_lieu", residual_qty=residual))
+            for div in history.dividends.get(symbol, ()):
+                if div.ex_date != e:
+                    continue
+                dist = div.amount * split_factor_on(history.splits.get(symbol, ()), e)
+                amount = _round_cent(positions_before.get(symbol, ZERO) * dist)
+                if amount <= ZERO:
+                    continue
+                ps = posting[symbol][div]
+                if ps <= e and is_known_before_open(div.announced_on, div.evidence_kind, d,
+                                                    div.announced_at, close_d):
+                    receivables.append(Receivable("dividend", symbol, amount, e,
+                                                 _release_session(calendar, div.pay_date) if div.pay_date else None))
+                else:
+                    deferred.append(Entitlement(symbol, amount, e, div.pay_date, ps))
 
-        # 2. Carried marks for the plan (known terms only).
+        # 2. Carried marks for the plan (known terms only, R1/R2).
         marks: dict[str, Decimal] = {}
         stale: set[str] = set()
         for symbol in symbols:
-            mark = _mark_for(history, symbol, d, e, known_only=True)
+            plan_divs = [dv for dv in history.dividends.get(symbol, ())
+                         if posting[symbol][dv] <= (d or e)
+                         or (dv.ex_date == e and is_known_before_open(dv.announced_on, dv.evidence_kind,
+                                                                      d, dv.announced_at, close_d))]
+            mark = _mark_for_divs(history, symbol, plan_divs, d, e, close_time=close_d)
             if mark is not None:
                 marks[symbol] = mark
             base = last_valid_close(history.bars_of(symbol), d) if d else None
             if base is None or base.day != d:
                 stale.add(symbol)
 
-        halt_reason = ""
         plan_orders: tuple = ()
-        spendable = cash - sum((p.reserved_cost for p in queue if p.side == "buy"), ZERO)
+        plan_notional = ZERO
         equity_pre = _equity(cash, positions, marks, tuple(receivables))
+        spendable = cash - sum((p.reserved_cost for p in queue if p.side == "buy"), ZERO)
+        # The due queue transfers its own reservations once, so the submission's
+        # spendable cash is the confirmed cash in the delay run (A.3, R12/S6).
+        submission_spendable = cash if delay == 1 else spendable
+
+        # 3. Pre-submission account check on the carried book (A.7, S15).
+        if not latched:
+            pre_account = AccountSnapshot(equity_pre, cash, state.prior_close_equity,
+                                          "active", False, _noon(e))
+            pre_report = check_account(pre_account, state.peak_equity, limits)
+            if not pre_report.passed:
+                breach = pre_report.breaches[0]
+                kill = KillRecord(e, breach.rule,
+                                  Decimal(str(breach.observed)) if breach.observed is not None else ZERO)
+                latched = True
+                halt_reason = breach.rule
+                queue = ()
 
         if latched:
-            halt_reason = "kill_latched" if state.kill is not None else "funding_latched"
+            if not halt_reason:
+                halt_reason = "kill_latched" if kill is not None else "funding_latched"
             queue = ()
         else:
             target = _target_for(targets, e)
             if target is not None:
-                account = AccountSnapshot(equity_pre, cash, state.prior_close_equity,
-                                          "active", False, _noon(e))
-                pos_models = {s: Position(s, q, marks.get(s, ZERO)) for s, q in positions.items()}
-                if delay == 1:
-                    # Execute the plan queued one session before, cut to the book.
-                    cut = cut_to_book(queued=queue, marks=marks, stale=frozenset(stale),
-                                      account=account, positions=positions, limits=limits,
-                                      sizing=sizing, fee_model=fees, cost_per_side=cost_per_side,
-                                      order_type="market", time_in_force="day",
-                                      cost_multiplier=cost_multiplier)
-                    plan_orders = cut.orders
-                    queue = ()
-                else:
-                    result = size_plan(session_date=e, target_weights=target, marks=marks,
-                                       stale=frozenset(stale), blocked={}, account=account,
-                                       positions=positions, pending=(), limits=limits, sizing=sizing,
-                                       share_mode=sizing.share_mode, cost_per_side=cost_per_side,
-                                       fee_model=fees, order_type="market", time_in_force="day",
-                                       limits_hash="", cost_multiplier=cost_multiplier)
-                    if result.infeasible:
+                active_target = target
+            account = AccountSnapshot(equity_pre, cash, state.prior_close_equity,
+                                      "active", False, _noon(e))
+            pos_models = {s: Position(s, q, marks.get(s, ZERO)) for s, q in positions.items()}
+            if delay == 1:
+                # The due queue takes over its own reservations once: spendable is cash.
+                cut = cut_to_book(queued=queue, marks=marks, stale=frozenset(stale),
+                                  account=account, positions=positions, limits=limits,
+                                  sizing=sizing, fee_model=fees, cost_per_side=cost_per_side,
+                                  order_type="market", time_in_force="day",
+                                  cost_multiplier=cost_multiplier)
+                plan_orders = cut.orders
+                queue = ()
+                if plan_orders:
+                    reserved = {s: m * (ONE + limits.buy_reserve) for s, m in marks.items()}
+                    funding = FundingInputs(cash, reserved, cost_per_side, fees, cost_multiplier)
+                    report = check_plan(plan_orders, account, pos_models, marks, limits, funding)
+                    if not report.passed:
+                        halt_reason = "rejected_plan"
+                        rejected.append({"day": e.isoformat(),
+                                         "breaches": [b.to_data() for b in report.breaches]})
+                        plan_orders = ()
+                if active_target is not None and not halt_reason:
+                    due_pending = tuple(PendingIntent(o.symbol, o.side, o.qty,
+                                                      o.qty * marks[o.symbol] * (ONE + limits.buy_reserve)
+                                                      * (ONE + cost_per_side) if o.side == "buy" else ZERO)
+                                        for o in plan_orders)
+                    nxt = size_plan(session_date=e, target_weights=active_target, marks=marks,
+                                    stale=frozenset(stale), blocked={}, account=account,
+                                    positions=positions, pending=due_pending, limits=limits,
+                                    sizing=sizing, share_mode=sizing.share_mode,
+                                    cost_per_side=cost_per_side, fee_model=fees,
+                                    order_type="market", time_in_force="day",
+                                    limits_hash="", cost_multiplier=cost_multiplier)
+                    if nxt.infeasible:
                         halt_reason = "infeasible_limits"
-                        rejected.append({"day": e.isoformat(), "reason": result.reason})
+                        rejected.append({"day": e.isoformat(), "reason": nxt.reason})
+                        plan_orders = ()
                     else:
-                        plan_orders = result.orders
-                if plan_orders and not halt_reason:
+                        queue = tuple(PendingIntent(
+                            o.symbol, o.side, o.qty,
+                            o.qty * marks[o.symbol] * (ONE + limits.buy_reserve) * (ONE + cost_per_side)
+                            if o.side == "buy" else ZERO) for o in nxt.orders)
+            elif active_target is not None:
+                result = size_plan(session_date=e, target_weights=active_target, marks=marks,
+                                   stale=frozenset(stale), blocked={}, account=account,
+                                   positions=positions, pending=(), limits=limits, sizing=sizing,
+                                   share_mode=sizing.share_mode, cost_per_side=cost_per_side,
+                                   fee_model=fees, order_type="market", time_in_force="day",
+                                   limits_hash="", cost_multiplier=cost_multiplier)
+                if result.infeasible:
+                    halt_reason = "infeasible_limits"
+                    rejected.append({"day": e.isoformat(), "reason": result.reason})
+                else:
+                    plan_orders = result.orders
                     reserved = {s: m * (ONE + limits.buy_reserve) for s, m in marks.items()}
                     funding = FundingInputs(spendable, reserved, cost_per_side, fees, cost_multiplier)
                     report = check_plan(plan_orders, account, pos_models, marks, limits, funding)
@@ -358,20 +456,8 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                         rejected.append({"day": e.isoformat(),
                                          "breaches": [b.to_data() for b in report.breaches]})
                         plan_orders = ()
-                if delay == 1 and not halt_reason:
-                    # Queue the new plan for the next session; reserve the buys.
-                    new_target = _target_for(targets, e)
-                    if new_target is not None:
-                        nxt = size_plan(session_date=e, target_weights=new_target, marks=marks,
-                                        stale=frozenset(stale), blocked={}, account=account,
-                                        positions=positions, pending=(), limits=limits, sizing=sizing,
-                                        share_mode=sizing.share_mode, cost_per_side=cost_per_side,
-                                        fee_model=fees, order_type="market", time_in_force="day",
-                                        limits_hash="", cost_multiplier=cost_multiplier)
-                        queue = tuple(PendingIntent(
-                            o.symbol, o.side, o.qty,
-                            o.qty * marks[o.symbol] * (ONE + limits.buy_reserve) * (ONE + cost_per_side)
-                            if o.side == "buy" else ZERO) for o in nxt.orders)
+        if plan_orders and not halt_reason:
+            plan_notional = sum((o.qty * marks[o.symbol] for o in plan_orders), ZERO)
 
         # 5. Fills at the open of e.
         day_buys: list[tuple[Decimal, Decimal]] = []
@@ -407,15 +493,18 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 still.append(receivable)
         receivables = still
 
-        # 7. Fees and the funding test.
+        # 7. Fees and the funding test. The reconciliation uses the spendable cash
+        # of the submission, with no credit for the sales of e or the release of
+        # step 6 (A.3). The due orders took over their own reservations (R12/S6).
         day_fees = compute_day_fees(day_buys, day_sells, fees, cost_multiplier)
         cash -= day_fees["total"]
         fees_paid += day_fees["total"]
-        funding_failure = state.funding_failure
-        if day_buys and not latched:
+        if day_buys and not latched and funding_failure is None:
             obligations = sum((v for _, v in day_buys), ZERO) + day_fees["total"]
-            if obligations > spendable:
-                funding_failure = FundingRecord(e, obligations, spendable)
+            if obligations > submission_spendable:
+                funding_failure = FundingRecord(e, obligations, submission_spendable)
+                halt_reason = halt_reason or "funding_failure"
+                queue = ()
 
         # 8. Close and account check.
         close_marks: dict[str, Decimal] = {}
@@ -424,17 +513,18 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
             if bar is not None and bar.valid_close:
                 close_marks[symbol] = bar.close
             else:
-                mark = _mark_for(history, symbol, d, e, known_only=False)
+                close_divs = [dv for dv in history.dividends.get(symbol, ())
+                              if posting[symbol][dv] <= e]
+                mark = _mark_for_divs(history, symbol, close_divs, d, e, close_time=close_d)
                 if mark is not None:
                     close_marks[symbol] = mark
-        # Post deferred receivables due at this close, exactly one time. For a
-        # symbol with no valid close on e, the carried mark already reflects the
-        # distribution (known_only=False), so the equity counts it one time.
         remaining_deferred: list[Entitlement] = []
         for ent in deferred:
-            if ent.ex_date <= e:
-                receivables.append(Receivable("dividend", ent.symbol, ent.amount, ent.ex_date,
-                                               _release_session(calendar, ent.pay_date) if ent.pay_date else None))
+            if ent.posting_session <= e:
+                if ent.kind == "cash_in_lieu":
+                    positions[ent.symbol] = floor_step(positions.get(ent.symbol, ZERO), sizing.quantity_step)
+                receivables.append(Receivable(ent.kind, ent.symbol, ent.amount, ent.ex_date,
+                                             _release_session(calendar, ent.pay_date) if ent.pay_date else None))
             else:
                 remaining_deferred.append(ent)
         deferred = remaining_deferred
@@ -442,25 +532,29 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         prior = state.prior_close_equity
         daily_return = equity / prior - ONE if prior > ZERO else ZERO
         peak = max(state.peak_equity, equity)
-        kill = state.kill
         if kill is None:
             account = AccountSnapshot(equity, cash, prior, "active", False, _noon(e))
             report = check_account(account, state.peak_equity, limits)
             if not report.passed:
                 breach = report.breaches[0]
                 kill = KillRecord(e, breach.rule, Decimal(str(breach.observed)) if breach.observed is not None else ZERO)
+                halt_reason = halt_reason or breach.rule
+                queue = ()
         gross = sum((positions.get(s, ZERO) * close_marks.get(s, ZERO) for s in symbols), ZERO)
         gross_ratio = gross / equity if equity > ZERO else ZERO
         cash_weight = cash / equity if equity > ZERO else ONE
         if cash < limits.min_cash_buffer * equity:
             buffer_breaches += 1
+        # R5 turnover: checked notionals at plan marks over pre-submission equity.
+        turnover = plan_notional / equity_pre if equity_pre > ZERO else ZERO
         if halt_reason:
             halted.append({"day": e.isoformat(), "reason": halt_reason})
         days.append(DayRecord(e, equity, cash, daily_return, gross_ratio, cash_weight,
-                              bool(halt_reason), halt_reason, tuple(sorted(stale))))
+                              bool(halt_reason), halt_reason, tuple(sorted(stale)), turnover))
         state = BookState(as_of=e, cash=cash, positions=positions, receivables=tuple(receivables),
                           pending=queue, prior_close_equity=equity, peak_equity=peak,
-                          kill=kill, funding_failure=funding_failure, deferred=tuple(deferred))
+                          kill=kill, funding_failure=funding_failure, deferred=tuple(deferred),
+                          active_target=active_target)
 
     counters = {
         "rejected_plans": len(rejected),
@@ -468,20 +562,29 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         "unfilled_orders": len(unfilled),
         "cash_buffer_breaches": buffer_breaches,
         "trades": len(trades),
-        "kill_halted_sessions": sum(1 for h in halted if h["reason"] == "kill_latched"),
-        "funding_halted_sessions": sum(1 for h in halted if h["reason"] == "funding_latched"),
+        "kill_halted_sessions": sum(1 for h in halted if h["reason"] in KILL_REASONS),
+        "funding_halted_sessions": sum(1 for h in halted if h["reason"] in FUNDING_REASONS),
     }
     return BacktestResult(tuple(days), tuple(trades), tuple(rejected), tuple(halted), tuple(unfilled),
                           state.kill, state.funding_failure, state, counters, fees_paid, costs_paid, {})
 
 
 def _mark_for(history: History, symbol: str, decision: date | None, execution: date,
-              *, known_only: bool) -> Decimal | None:
+              *, known_only: bool, close_time=None) -> Decimal | None:
     if decision is None:
         return None
     return carried_mark(history.bars_of(symbol), history.dividends.get(symbol, ()),
                         history.splits.get(symbol, ()), execution_session=execution,
-                        decision_session=decision, known_only=known_only)
+                        decision_session=decision, known_only=known_only, close_time=close_time)
+
+
+def _mark_for_divs(history: History, symbol: str, divs, decision: date | None, execution: date,
+                   *, close_time=None) -> Decimal | None:
+    if decision is None:
+        return None
+    return carried_mark(history.bars_of(symbol), tuple(divs),
+                        history.splits.get(symbol, ()), execution_session=execution,
+                        decision_session=decision, known_only=False, close_time=close_time)
 
 
 def _noon(day: date):
