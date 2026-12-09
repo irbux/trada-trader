@@ -247,3 +247,96 @@ def test_r12_s10_active_target_carries_across_a_mid_month_restart():
                                   (1, 0), first.final_state))
     # The carried target keeps trading mid-month, not idle until the next month.
     assert any(t.day < date(2005, 3, 1) for t in second.trades)
+
+
+def test_r14_s9_benchmark_greatest_affordable_quantity():
+    from trada.backtest.benchmark import _max_quantity
+    from trada.prereg import load_registration
+    from pathlib import Path
+    p = load_registration(Path(__file__).resolve().parent.parent / "prereg" / "base-trend-001.toml")
+    step = D("0.000001")
+    qty = _max_quantity(D(300), D(20), D("0.001"), step, p.fees, D(1))
+    assert qty == D("14.984515")  # the registered maximum, not zero
+    # The next step is not affordable.
+    from trada.fees import buy_fees
+    bigger = qty + step
+    assert bigger * D(20) * D("1.001") + buy_fees([(bigger, bigger * D(20))], p.fees, D(1)) > D(300)
+    big = _max_quantity(D(300000), D(100), D("0.001"), step, p.fees, D(1))
+    assert big > D(0)  # the fee search no longer gives up after 100 steps
+
+
+def test_s2_constant_returns_undefined_and_cannot_certify():
+    from trada.backtest.metrics import sharpe, UNDEFINED
+    from trada.research.selection import VariantOutcome, select_winner
+    assert sharpe([0.000027] * 1260) == UNDEFINED
+    outcomes = [VariantOutcome(n, [0.000027] * 100, False, False) for n in range(1, 7)]
+    result = select_winner(outcomes)
+    assert result.winner is None and result.cannot_certify
+
+
+def test_r9_s11_report_payload_is_canonical_safe():
+    from trada.canonical import canonical_dumps, hash_canonical
+    FIXED.weights = {"AAA": D("0.4")}
+    hist = flat_history(CAL, ["AAA", "SPY"], date(2005, 1, 3), date(2005, 2, 8), price="100")
+    p = make_prereg(symbols=("AAA",))
+    spec = RunSpec(date(2005, 2, 1), date(2005, 2, 8), SCHED, (1, 0))
+    strategy = run_backtest(hist, p, make_limits(), p.sizing, spec)
+    from trada.backtest.benchmark import run_benchmark
+    from trada.backtest.report import build_report
+    bench = run_benchmark(hist, p, p.sizing, start=date(2005, 2, 1), end=date(2005, 2, 8), pair=(1, 0))
+    report = build_report(strategy, bench, registration=p.id, registration_sha256=p.sha256,
+                          variant=1, pair=(1, 0), source="synthetic", start="2005-02-01",
+                          end="2005-02-08", initial_equity=D(300), costs_per_side_bps=D("10.0"),
+                          synthetic=True)
+    # No float reaches the canonical serializer; the digest is reproducible.
+    text = canonical_dumps(report)
+    assert hash_canonical(report) == hash_canonical(report)
+    assert isinstance(text, str)
+
+
+def test_r21_s16_benchmark_reports_costs_and_turnover():
+    from trada.backtest.benchmark import run_benchmark
+    from trada.backtest.report import benchmark_metrics
+    hist = flat_history(CAL, ["SPY"], date(2005, 1, 3), date(2005, 2, 8), price="100")
+    p = make_prereg(symbols=("SPY",))
+    bench = run_benchmark(hist, p, p.sizing, start=date(2005, 2, 1), end=date(2005, 2, 8), pair=(1, 0))
+    metrics = benchmark_metrics(bench, D(300))
+    assert metrics["costs_paid"] > 0.0
+    assert metrics["turnover_per_year"] > 0.0
+
+
+def test_s10_benchmark_receivables_carry_across_a_fold():
+    from trada.backtest.benchmark import run_benchmark
+    ex = date(2005, 2, 2)
+    pay = date(2005, 2, 4)
+    div = Dividend("SPY", ex, D(1), pay_date=pay, announced_on=date(2005, 1, 10),
+                   evidence_kind="date_only")
+    hist = flat_history(CAL, ["SPY"], date(2005, 1, 3), date(2005, 3, 3), price="100",
+                        dividends={"SPY": (div,)})
+    p = make_prereg(symbols=("SPY",))
+    whole = run_benchmark(hist, p, p.sizing, start=date(2005, 2, 1), end=date(2005, 3, 3), pair=(1, 0))
+    first = run_benchmark(hist, p, p.sizing, start=date(2005, 2, 1), end=date(2005, 2, 3), pair=(1, 0))
+    second = run_benchmark(hist, p, p.sizing, start=date(2005, 2, 4), end=date(2005, 3, 3),
+                           pair=(1, 0), initial_state=first.final_state)
+    assert second.final_state is not None
+    assert abs(second.days[-1].equity - whole.days[-1].equity) < D("0.01")
+
+
+def test_r21_report_text_has_assumptions_and_kill_halt_count():
+    from trada.backtest.report import build_report, render_text
+    from trada.backtest.benchmark import run_benchmark
+    FIXED.weights = {"AAA": D("0.4")}
+    hist = flat_history(CAL, ["AAA", "SPY"], date(2005, 1, 3), date(2005, 2, 8), price="100")
+    p = make_prereg(symbols=("AAA",))
+    strategy = run_backtest(hist, p, make_limits(), p.sizing,
+                            RunSpec(date(2005, 2, 1), date(2005, 2, 8), SCHED, (1, 0)))
+    bench = run_benchmark(hist, p, p.sizing, start=date(2005, 2, 1), end=date(2005, 2, 8), pair=(1, 0))
+    report = build_report(strategy, bench, registration=p.id, registration_sha256=p.sha256,
+                          variant=1, pair=(1, 0), source="synthetic", start="2005-02-01",
+                          end="2005-02-08", initial_equity=D(300), costs_per_side_bps=D("10.0"),
+                          synthetic=True)
+    text = render_text(report)
+    assert "excess_sharpe_shv" in text
+    assert "tradability assumption" in text
+    assert "daily-bar limitations" in text
+    assert "halted by kill" in text

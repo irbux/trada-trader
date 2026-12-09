@@ -26,6 +26,11 @@ def mean(values: Sequence[float]) -> float:
 def sample_std(values: Sequence[float]) -> float:
     if len(values) < 2:
         return 0.0
+    # Exactly-constant inputs have zero variance. Detect them before any rounding
+    # of the mean creates a spurious deviation (SME 2, A.5 rule 5).
+    first = values[0]
+    if all(x == first for x in values):
+        return 0.0
     m = mean(values)
     variance = math.fsum((x - m) ** 2 for x in values) / (len(values) - 1)
     return math.sqrt(variance)
