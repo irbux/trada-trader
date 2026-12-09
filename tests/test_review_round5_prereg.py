@@ -101,3 +101,31 @@ def test_r16_public_synthetic_route_refuses_handcrafted_bars():
     hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2005, 1, 10),
                                    allow_explicit=True)
     assert hist.bars_of("AAA")[0].close == D(100)
+
+
+def test_r18_s14_runner_applies_a_reviewed_resolution():
+    from trada.research.runner import _quality
+    from trada.data.quality import Resolution
+    from trada.backtest.engine import BacktestError
+    from tests.support.backtest import make_prereg
+    p = make_prereg(symbols=("AAA",))
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 10))
+    bars = []
+    price = D(100)
+    for d in days:
+        if d == date(2005, 2, 2):
+            price = D(300)  # one close-to-close return flag (check 3)
+        bars.append(regular_bar(d, price, price, price, price))
+        price += D("0.01")  # a small drift avoids an equal-closes run
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars)})
+    rep = run_quality_checks(hist, p.quality, required_start=days[0], required_end=days[-1],
+                             required_symbols=p.symbols)
+    flags = [i for i in rep.issues if i.is_flag and i.check == 3]
+    assert len(flags) == 1
+    res = Resolution("confirm_reported_value", flags[0].record_digest, "vendor", "qa",
+                     "sha256:rep", "irbux")
+    # Without the resolution the runner refuses the unresolved flag.
+    with pytest.raises(BacktestError):
+        _quality(hist, p, required_start=days[0], required_end=days[-1])
+    # With the reviewed resolution applied, the named flag is cleared.
+    _quality(hist, p, required_start=days[0], required_end=days[-1], resolutions=(res,))

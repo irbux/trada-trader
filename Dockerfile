@@ -10,6 +10,9 @@ ARG TRADA_CODE_COMMIT=unknown
 ENV TRADA_CODE_COMMIT=${TRADA_CODE_COMMIT} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
+# git is needed by the guard tests, which build temporary repositories (R23).
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=build /dist /tmp/dist
 RUN pip install --no-cache-dir "$(ls /tmp/dist/*.whl)[test]" && rm -rf /tmp/dist
 RUN useradd --create-home --shell /usr/sbin/nologin trada
@@ -17,6 +20,7 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY tests ./tests
 COPY prereg ./prereg
+COPY config ./config
 RUN chown -R trada:trada /app
 USER trada
 CMD ["trada", "--help"]

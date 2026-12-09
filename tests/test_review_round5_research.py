@@ -80,6 +80,28 @@ def test_r5_guard_refuses_changed_effective_settings(tmp_path):
     assert not result.ok
 
 
+def test_r18_guard_accepts_a_valid_resolution_addition(tmp_path):
+    from trada.config import SizingConfig, load_limits
+    from trada.research.guard import authorize_real_run
+    import trada
+    repo, research, p = _complete_scenario(tmp_path)
+    # Append a valid resolution entry; the frozen initial bytes stay a prefix (R18).
+    res = repo / "prereg" / "base-trend-001.resolutions.toml"
+    res.write_text(res.read_text() +
+                   '\n[[entry]]\nkind = "confirm_reported_value"\nrecord_digest = "sha256:rec"\n'
+                   'independent_source = "vendor"\nreviewer = "qa"\nreplacement_digest = "sha256:rep"\n'
+                   'author = "irbux"\n', encoding="utf-8")
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
+                          p.sizing.share_mode, p.sizing.quantity_step)
+    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
+                                sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
+                                calendar=CAL, research_dir=research,
+                                package_dir=Path(trada.__file__).resolve().parent,
+                                window="train-1", pair=(1, 0))
+    assert result.ok, result.errors
+
+
 def test_r17_ledger_verify_refuses_empty_and_finds_orphan_reports(tmp_path):
     clock = FixedClock(NOW)
     ledger = Ledger(tmp_path, clock)
@@ -245,3 +267,51 @@ def test_r8_adapter_refuses_a_redirect_to_another_host():
     handler = _CheckedRedirect("eodhd.com")
     with pytest.raises(SourceError):
         handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/api/eod/AAA")
+
+
+class _SpikeSource:
+    """A fake source with one large later return flag (2011-03-01, after the seal)."""
+    name = "eodhd"
+    data_host = "eodhd.com"
+
+    def __init__(self, symbols):
+        self.symbols = symbols
+
+    def fetch_bars(self, symbol, start, end):
+        from trada.data.bars import regular_bar
+        out = []
+        for d in CAL.sessions_between(start, end):
+            price = D(1000) if d == date(2011, 3, 1) else D(100)
+            out.append(regular_bar(d, price, price, price, price, D(1000), D(100)))
+        return tuple(out)
+
+    def fetch_events(self, symbol, start, end):
+        return (), ()
+
+
+def test_r6_s12_t77_planted_later_flag_is_sealed_and_excluded(tmp_path, monkeypatch, capsys):
+    import trada_fetch
+    from trada.canonical import hash_canonical
+    from trada.research.runner import read_snapshot
+    repo, research = _fetch_env(tmp_path, monkeypatch)
+    src = _SpikeSource(["SPY"])
+    assert trada_fetch.main("bars", source_obj=src, start=date(2005, 1, 3), end=date(2011, 6, 1)) == 0
+    assert trada_fetch.main("check", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    capsys.readouterr()
+    ledger = Ledger(research, FixedClock(NOW))
+    types = [r["type"] for r in ledger.records()]
+    # The later detail is a separate sealed artifact with its own ledger receipt.
+    assert "sealed_detail" in types
+    assert list((research / "sealed").iterdir())
+    report = json.loads((research / "acceptance" / "current" / "report.json").read_text())
+    assert report["later_sessions"] == "sealed"
+    assert "sealed_count" not in report and "sealed_detail" not in report
+    assert all(i["day"] is None or i["day"] <= "2011-02-01" for i in report["visible_issues"])
+    sealed_rec = [r for r in ledger.records() if r["type"] == "sealed_detail"][-1]
+    assert sealed_rec["data"]["digest"] == report["sealed_digest"]
+    # The training reader physically excludes the planted later row.
+    snap = next((research / "snapshots").iterdir())
+    hist = read_snapshot(snap, CAL, cutoff=date(2011, 2, 1))
+    assert all(b.day <= date(2011, 2, 1) for b in hist.bars_of("SPY"))
+    assert not any(b.day == date(2011, 3, 1) for b in hist.bars_of("SPY"))

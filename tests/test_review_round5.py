@@ -340,3 +340,62 @@ def test_r21_report_text_has_assumptions_and_kill_halt_count():
     assert "tradability assumption" in text
     assert "daily-bar limitations" in text
     assert "halted by kill" in text
+
+
+def _submitted_orders(result):
+    """Every order that reached the broker: fills plus unfilled submissions (T1)."""
+    rows = [(t.day.isoformat(), t.symbol, t.side, str(t.qty)) for t in result.trades]
+    rows += [(u["day"], u["symbol"], u["side"], u["qty"]) for u in result.unfilled_orders]
+    return sorted(rows)
+
+
+def test_r23_t1_registered_strategy_orders_ignore_future_and_unknown_actions():
+    # T1 with the registered trend_rank strategy at multiple monthly anchors: the
+    # submitted orders up to a cutoff are unchanged by (a) a dividend announced
+    # after the cutoff (an unknown action) and (b) every later bar (R23/R1).
+    from pathlib import Path
+    from trada.prereg import load_registration
+    from trada.data.synthetic import build_synthetic_history
+    prereg = load_registration(Path(__file__).resolve().parent.parent / "prereg" / "base-trend-001.toml")
+    fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": list(prereg.symbols),
+               "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
+    start, end = date(2005, 1, 3), date(2006, 12, 31)
+    base = build_synthetic_history(fixture, CAL, start=start, end=end)
+    limits = make_limits(allowed_symbols=prereg.symbols, max_weight_per_symbol="1.0")
+    params = prereg.variant_params(1)
+    spec = RunSpec(start, end, ((date(2005, 1, 3), params),), (1, 0))
+
+    def run(hist):
+        return run_backtest(hist, prereg, limits, prereg.sizing, spec)
+
+    def with_hist(bars=None, dividends=None):
+        return History(calendar=CAL, start=start, bars=bars if bars is not None else base.bars,
+                       dividends=dividends if dividends is not None else base.dividends,
+                       splits=base.splits, terminations=base.terminations)
+
+    ex = date(2006, 3, 1)  # a month-start execution session
+    known = Dividend("SPY", ex, D(1), pay_date=date(2006, 3, 10),
+                     announced_on=date(2005, 12, 1), evidence_kind="date_only")
+    later = Dividend("SPY", ex, D(1), pay_date=date(2006, 3, 15),
+                     announced_on=date(2006, 3, 3), evidence_kind="date_only")
+    a = run(with_hist(dividends={"SPY": (known,)}))
+    b = run(with_hist(dividends={"SPY": (known, later)}))
+    # Multiple anchors actually traded.
+    assert len({t.day for t in a.trades}) >= 3
+    cutoff = ex.isoformat()
+    oa = [r for r in _submitted_orders(a) if r[0] <= cutoff]
+    ob = [r for r in _submitted_orders(b) if r[0] <= cutoff]
+    assert oa == ob  # the later notice cannot change an earlier submitted order
+
+    # Mutate every bar strictly after a later cutoff anchor.
+    future_cut = date(2006, 6, 1)
+    mutated = {}
+    for symbol, series in base.bars.items():
+        mutated[symbol] = tuple(
+            regular_bar(bar.day, D(999), D(999), D(999), D(999), D(9999))
+            if bar.day > future_cut and bar.bar_class == "regular" else bar
+            for bar in series)
+    c = run(with_hist(bars=mutated, dividends={"SPY": (known,)}))
+    fc = future_cut.isoformat()
+    assert [r for r in _submitted_orders(a) if r[0] <= fc] == \
+           [r for r in _submitted_orders(c) if r[0] <= fc]

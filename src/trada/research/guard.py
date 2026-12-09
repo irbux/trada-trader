@@ -172,9 +172,12 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
             at_commit = sha256_hex(_git_bytes(repo, "show", f"{approval.proposal_commit}:prereg/{name}"))
             if at_commit != expected:
                 errors.append(f"{name} at the proposal commit differs from the approved hash")
-            working = sha256_hex((pdir / name).read_bytes())
-            if working != expected:
-                errors.append(f"{name} differs from the approved hash")
+            # The registration and evidence are frozen. The resolutions file may grow
+            # by valid additions, so only its committed initial bytes are fixed (R18).
+            if name != "base-trend-001.resolutions.toml":
+                working = sha256_hex((pdir / name).read_bytes())
+                if working != expected:
+                    errors.append(f"{name} differs from the approved hash")
         # The resolutions file still starts with its committed initial content.
         initial_at_proposal = _git_bytes(repo, "show",
                                          f"{approval.proposal_commit}:prereg/base-trend-001.resolutions.toml")

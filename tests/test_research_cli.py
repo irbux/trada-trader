@@ -55,6 +55,17 @@ def test_t50_synthetic_all_variants(tmp_path, capsys):
     assert "winner:" in out
 
 
+def test_r20_synthetic_mid_month_start_runs(tmp_path, capsys):
+    # A valid mid-month start uses a month-start parameter schedule, not the start
+    # date itself, so the run completes instead of refusing (R20).
+    fixture = _fixture(tmp_path)
+    code = main(["--config", str(CONFIG), "backtest", "--prereg", str(PREREG),
+                 "--synthetic", str(fixture), "--start", "2005-01-10", "--end", "2006-06-30",
+                 "--variant", "1"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+
+
 def test_t57_real_data_refuses_other_pair(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(tmp_path))
     code = main(["--config", str(CONFIG), "backtest", "--prereg", str(PREREG),
@@ -190,7 +201,8 @@ def _complete_scenario(tmp_path):
     shutil.copytree(gen / "bars", snap / "bars")
     shutil.copytree(gen / "events", snap / "events")
     shutil.copy(gen / "manifest.json", snap / "manifest.json")
-    shutil.copy(REPO / "src" / "trada" / "data" / "calendars" / "xnys-v1.json", snap / "calendar.json")
+    cal_path = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
+    shutil.copy(cal_path, snap / "calendar.json")
     snap_digest = hash_canonical({"generation_digest": manifest["generation_digest"],
                                   "calendar_sha256": CAL.sha256})
     acceptance = {"schema": "trada/acceptance/1", "field_definitions_ok": True,
