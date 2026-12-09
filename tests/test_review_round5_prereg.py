@@ -14,7 +14,7 @@ import pytest
 from trada.data.bars import History, regular_bar
 from trada.data.quality import QualityThresholds, run_quality_checks
 from trada.data.synthetic import SyntheticError, build_synthetic_history
-from trada.prereg import (PreregError, check_limits_and_sizing, load_registration, load_vintages)
+from trada.prereg import (PreregError, check_limits_and_sizing, load_registration)
 from tests.support.backtest import D, calendar, make_limits
 
 REPO = Path(__file__).resolve().parent.parent
@@ -49,31 +49,6 @@ def test_r5_s4_limits_compare_buy_reserve_and_price_deviation():
         check_limits_and_sizing(prereg, deviant, sizing, prereg.symbols)
     # The registered values pass.
     check_limits_and_sizing(prereg, make_limits(**base), sizing, prereg.symbols)
-
-
-def _vintage_text(number=1, predecessor=0):
-    return ('schema = "trada/prereg-vintages/1"\nregistration = "base-trend-001"\n'
-            '[[entry]]\n'
-            f'number = {number}\nsnapshot_digest = "sha256:x"\nsource = "eodhd"\nplan = "p"\n'
-            'schema = "trada/price-cache/1"\nretrieval_time = "2026-12-09T00:00:00Z"\n'
-            'calendar_hash = "sha256:c"\nscope = "train-1"\nledger_identity = "sha256:l"\n'
-            'acceptance_report_digest = "sha256:a"\naccepted_by = "irbux"\n'
-            f'accepted_on = "2026-12-09"\nreason = "r"\npredecessor = {predecessor}\n')
-
-
-def test_r19_vintage_requires_predecessor(tmp_path):
-    text = _vintage_text().replace("predecessor = 0\n", "")
-    path = tmp_path / "v.toml"
-    path.write_text(text)
-    with pytest.raises(PreregError, match="predecessor"):
-        load_vintages(path)
-
-
-def test_r19_vintage_numbers_must_be_sequential(tmp_path):
-    path = tmp_path / "v.toml"
-    path.write_text(_vintage_text(number=2, predecessor=1))  # first entry must be number 1
-    with pytest.raises(PreregError, match="sequential"):
-        load_vintages(path)
 
 
 def test_r13_s14_quality_requires_the_registered_universe():

@@ -1,1 +1,1 @@
-"""Research: the selection rule, the run ledger and the one real-data guard."""
+"""Research: the selection rule and the synthetic backtest runner."""

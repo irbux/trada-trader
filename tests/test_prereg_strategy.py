@@ -11,7 +11,7 @@ import pytest
 
 from trada.data.calendar import load_calendar
 from trada.prereg import (PreregError, check_calendar, check_fold_dates, evidence_sha256,
-                          load_approval, load_registration, load_resolutions)
+                          load_registration, load_resolutions)
 from trada.strategy.base import StrategyError, WarmupError, compute_weights, get_strategy
 from trada.strategy.trend_rank import TrendRank
 from trada.data.bars import HistoryView
@@ -88,22 +88,6 @@ def test_t61_share_mode_list_refused(tmp_path):
     path.write_text(text.replace('share_mode = "fractional"', 'share_mode = ["fractional", "whole"]', 1))
     with pytest.raises(PreregError):
         load_registration(path)
-
-
-def test_approval_loads():
-    approval = load_approval(PREREG / "base-trend-001.approval.toml")
-    assert approval.proposal_commit == "b2c967335509eee835a58d826adf9124d9a61277"
-    assert approval.registration_sha256 == "eeb7792c4fe70fad30edfe644f871fc71299b4a21bb88d317b72c1788b3a74f1"
-    assert approval.evidence_sha256 == "172d2d9200f94c76fd46b193991664f1c99f9d11d73d08d2629772210c60857e"
-    assert approval.approved_by == "irbux"
-
-
-def test_t61_approval_unknown_key(tmp_path):
-    text = (PREREG / "base-trend-001.approval.toml").read_text()
-    path = tmp_path / "bad.toml"
-    path.write_text(text + '\nextra = "x"\n')
-    with pytest.raises(PreregError, match="unknown key"):
-        load_approval(path)
 
 
 def test_resolutions_loads_empty():
