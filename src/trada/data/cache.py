@@ -1,0 +1,254 @@
+"""Generations, manifest, digests and a pinned read-only reader (design C.2).
+
+One generation is one unit: all bars, all events and the manifest are written
+into a new folder, then ``CURRENT`` is replaced with one atomic rename. A reader
+reads ``CURRENT`` one time and then reads only that folder. Only the fetcher
+writes; readers open the cache read-only.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping
+
+from trada.canonical import decimal_str, hash_canonical, sha256_hex
+from trada.data.bars import Bar
+from trada.data.events import Dividend, Split, Termination
+
+CACHE_SCHEMA = "trada/price-cache/1"
+BAR_COLUMNS = ("date", "bar_class", "open", "high", "low", "close", "volume", "vendor_adj_close")
+EVENT_COLUMNS = ("kind", "ex_date", "pay_date", "record_date", "amount",
+                 "split_new", "split_old", "announced_on", "announcement_evidence_kind")
+
+
+class CacheError(ValueError):
+    """The cache generation is missing, corrupt or has an unknown schema."""
+
+
+def _d(value: Decimal | None) -> str:
+    return "" if value is None else decimal_str(value)
+
+
+def _s(value: date | None) -> str:
+    return "" if value is None else value.isoformat()
+
+
+def _parse_d(text: str) -> Decimal | None:
+    return None if text == "" else Decimal(text)
+
+
+def _parse_s(text: str) -> date | None:
+    return None if text == "" else date.fromisoformat(text)
+
+
+def bar_to_row(bar: Bar) -> dict[str, str]:
+    return {"date": bar.day.isoformat(), "bar_class": bar.bar_class,
+            "open": _d(bar.open), "high": _d(bar.high), "low": _d(bar.low),
+            "close": _d(bar.close), "volume": _d(bar.volume),
+            "vendor_adj_close": _d(bar.vendor_adj_close)}
+
+
+def row_to_bar(row: Mapping[str, str]) -> Bar:
+    return Bar(date.fromisoformat(row["date"]), row["bar_class"],
+               _parse_d(row["open"]), _parse_d(row["high"]), _parse_d(row["low"]),
+               _parse_d(row["close"]), _parse_d(row["volume"]), _parse_d(row["vendor_adj_close"]))
+
+
+def events_to_rows(dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
+                   terminations: tuple[Termination, ...]) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for div in dividends:
+        rows.append({"kind": "dividend", "ex_date": _s(div.ex_date), "pay_date": _s(div.pay_date),
+                     "record_date": _s(div.record_date), "amount": _d(div.amount),
+                     "split_new": "", "split_old": "", "announced_on": _s(div.announced_on),
+                     "announcement_evidence_kind": div.evidence_kind or ""})
+    for split in splits:
+        rows.append({"kind": "split", "ex_date": _s(split.ex_date), "pay_date": "", "record_date": "",
+                     "amount": "", "split_new": _d(split.new), "split_old": _d(split.old),
+                     "announced_on": _s(split.announced_on),
+                     "announcement_evidence_kind": split.evidence_kind or ""})
+    for term in terminations:
+        rows.append({"kind": "termination", "ex_date": _s(term.day), "pay_date": "", "record_date": "",
+                     "amount": _d(term.proceeds), "split_new": "", "split_old": "",
+                     "announced_on": "", "announcement_evidence_kind": ""})
+    return rows
+
+
+def rows_to_events(symbol: str, rows: list[dict[str, str]]) -> tuple[
+        tuple[Dividend, ...], tuple[Split, ...], tuple[Termination, ...]]:
+    divs: list[Dividend] = []
+    spl: list[Split] = []
+    terms: list[Termination] = []
+    for row in rows:
+        kind = row["kind"]
+        announced = _parse_s(row["announced_on"])
+        evidence = row["announcement_evidence_kind"] or None
+        if kind == "dividend":
+            divs.append(Dividend(symbol, _parse_s(row["ex_date"]), _parse_d(row["amount"]),
+                                 _parse_s(row["pay_date"]), _parse_s(row["record_date"]),
+                                 announced, evidence))
+        elif kind == "split":
+            spl.append(Split(symbol, _parse_s(row["ex_date"]), _parse_d(row["split_new"]),
+                             _parse_d(row["split_old"]), announced, evidence))
+        elif kind == "termination":
+            terms.append(Termination(symbol, _parse_s(row["ex_date"]), _parse_d(row["amount"])))
+        else:
+            raise CacheError(f"unknown event kind {kind!r}")
+    return tuple(divs), tuple(spl), tuple(terms)
+
+
+def _csv_bytes(columns: tuple[str, ...], rows: list[dict[str, str]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({c: row.get(c, "") for c in columns})
+    return buf.getvalue().encode("utf-8")
+
+
+def _read_csv(path: Path, columns: tuple[str, ...]) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or ()) != columns:
+            raise CacheError(f"{path.name}: wrong columns")
+        return [dict(row) for row in reader]
+
+
+def bar_content_digest(rows: list[dict[str, str]]) -> str:
+    """Covers date, bar class and as-traded OHLC. Leaves out volume and vendor_adj_close."""
+    covered = [{"date": r["date"], "bar_class": r["bar_class"], "open": r["open"],
+                "high": r["high"], "low": r["low"], "close": r["close"]} for r in rows]
+    return hash_canonical(covered)
+
+
+def event_content_digest(rows: list[dict[str, str]]) -> str:
+    covered = [{k: r.get(k, "") for k in EVENT_COLUMNS} for r in rows]
+    return hash_canonical(covered)
+
+
+def _file_entry(symbol: str, kind: str, rows: list[dict[str, str]], raw: bytes,
+                columns: tuple[str, ...]) -> dict[str, Any]:
+    dates = [r.get("date") or r.get("ex_date") for r in rows]
+    dates = [d for d in dates if d]
+    content = bar_content_digest(rows) if kind == "bars" else event_content_digest(rows)
+    return {"symbol": symbol, "kind": kind,
+            "first_date": min(dates) if dates else None,
+            "last_date": max(dates) if dates else None,
+            "row_count": len(rows), "sha256": sha256_hex(raw), "content_digest": content}
+
+
+def generation_digest(manifest: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in manifest.items() if k != "generation_digest"}
+    return hash_canonical(body)
+
+
+@dataclass(frozen=True)
+class GenerationMeta:
+    source: str
+    plan: str
+    terms_version: str
+    retrieval_time: str
+    cutoff_session: str
+    calendar_name: str
+    calendar_version: int
+    calendar_sha256: str
+
+
+def write_generation(cache_dir: str | Path, generation_id: str, meta: GenerationMeta, *,
+                     bars: Mapping[str, tuple[Bar, ...]],
+                     dividends: Mapping[str, tuple[Dividend, ...]] | None = None,
+                     splits: Mapping[str, tuple[Split, ...]] | None = None,
+                     terminations: Mapping[str, Termination] | None = None) -> dict[str, Any]:
+    """Write one generation and switch CURRENT with one atomic rename. Returns the manifest."""
+    base = Path(cache_dir) / "v1" / meta.source
+    gen = base / "generations" / generation_id
+    (gen / "bars").mkdir(parents=True, exist_ok=True)
+    (gen / "events").mkdir(parents=True, exist_ok=True)
+    files: list[dict[str, Any]] = []
+    for symbol in sorted(bars):
+        rows = [bar_to_row(b) for b in bars[symbol]]
+        raw = _csv_bytes(BAR_COLUMNS, rows)
+        (gen / "bars" / f"{symbol}.csv").write_bytes(raw)
+        files.append(_file_entry(symbol, "bars", rows, raw, BAR_COLUMNS))
+    symbols = sorted(set(bars) | set(dividends or {}) | set(splits or {}) | set(terminations or {}))
+    for symbol in symbols:
+        rows = events_to_rows((dividends or {}).get(symbol, ()), (splits or {}).get(symbol, ()),
+                              ((terminations[symbol],) if symbol in (terminations or {}) else ()))
+        raw = _csv_bytes(EVENT_COLUMNS, rows)
+        (gen / "events" / f"{symbol}.csv").write_bytes(raw)
+        files.append(_file_entry(symbol, "events", rows, raw, EVENT_COLUMNS))
+    manifest: dict[str, Any] = {
+        "schema": CACHE_SCHEMA, "source": meta.source, "plan": meta.plan,
+        "terms_version": meta.terms_version, "retrieval_time": meta.retrieval_time,
+        "cutoff_session": meta.cutoff_session, "calendar_name": meta.calendar_name,
+        "calendar_version": meta.calendar_version, "calendar_sha256": meta.calendar_sha256,
+        "generation_id": generation_id, "files": files,
+    }
+    manifest["generation_digest"] = generation_digest(manifest)
+    (gen / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="utf-8")
+    _switch_current(base, generation_id)
+    return manifest
+
+
+def _switch_current(base: Path, generation_id: str) -> None:
+    tmp = base / "CURRENT.tmp"
+    tmp.write_text(generation_id, encoding="utf-8")
+    os.replace(tmp, base / "CURRENT")
+
+
+def read_current(cache_dir: str | Path, source: str) -> str:
+    path = Path(cache_dir) / "v1" / source / "CURRENT"
+    if not path.exists():
+        raise CacheError(f"no current generation for source {source!r}")
+    return path.read_text(encoding="utf-8").strip()
+
+
+class PinnedReader:
+    """Reads one pinned generation, read-only. It verifies every file digest."""
+
+    def __init__(self, cache_dir: str | Path, source: str, generation_id: str | None = None) -> None:
+        self.base = Path(cache_dir) / "v1" / source
+        self.generation_id = generation_id if generation_id is not None else read_current(cache_dir, source)
+        self.gen = self.base / "generations" / self.generation_id
+        manifest_path = self.gen / "manifest.json"
+        if not manifest_path.exists():
+            raise CacheError(f"generation {self.generation_id!r} has no manifest")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("schema") != CACHE_SCHEMA:
+            raise CacheError(f"unknown cache schema {manifest.get('schema')!r}")
+        if generation_digest(manifest) != manifest.get("generation_digest"):
+            raise CacheError("the generation digest does not match the manifest")
+        self.manifest = manifest
+        self._bars: dict[str, tuple[Bar, ...]] = {}
+        self._events: dict[str, tuple[tuple[Dividend, ...], tuple[Split, ...], tuple[Termination, ...]]] = {}
+        for entry in manifest["files"]:
+            symbol, kind = entry["symbol"], entry["kind"]
+            path = self.gen / kind / f"{symbol}.csv"
+            raw = path.read_bytes()
+            if sha256_hex(raw) != entry["sha256"]:
+                raise CacheError(f"{symbol} {kind}: file digest does not match")
+            columns = BAR_COLUMNS if kind == "bars" else EVENT_COLUMNS
+            rows = _read_csv(path, columns)
+            content = bar_content_digest(rows) if kind == "bars" else event_content_digest(rows)
+            if content != entry["content_digest"]:
+                raise CacheError(f"{symbol} {kind}: content digest does not match")
+            if kind == "bars":
+                self._bars[symbol] = tuple(row_to_bar(r) for r in rows)
+            else:
+                self._events[symbol] = rows_to_events(symbol, rows)
+
+    def symbols(self) -> tuple[str, ...]:
+        return tuple(sorted(self._bars))
+
+    def bars(self, symbol: str) -> tuple[Bar, ...]:
+        return self._bars.get(symbol, ())
+
+    def events(self, symbol: str) -> tuple[tuple[Dividend, ...], tuple[Split, ...], tuple[Termination, ...]]:
+        return self._events.get(symbol, ((), (), ()))
