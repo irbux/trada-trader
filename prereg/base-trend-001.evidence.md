@@ -6,6 +6,13 @@ It is public (owner decision Q15, 2026-12-09). It holds no price data and no CUS
 The `implementer_qoder` role collected the issuer documents of A.2 on 2026-12-09.
 The SME checks this evidence after commit 1.
 
+**Correction of 2026-12-09.** The SME checked commit `e667d93` and rejected the evidence
+only (DOMAIN-REJECT, findings 1 to 8). This file is corrected in a new commit. It agrees
+with the "Erratum of 2026-12-09 to A.2" in the design note. The registration, the calendar
+data and all source hashes are unchanged and verified. The 9 funds do not change. No
+parameter, trial count, risk limit, cost or fold changes. The reviewed commit `e667d93`
+stays in the history.
+
 All web documents below were retrieved on 2026-12-09. Each row gives the URL, the
 SHA-256 of the downloaded file, and the exact fact taken from it. The downloaded
 files are kept outside git, in this worktree under `downloads/prereg-evidence/`
@@ -77,7 +84,36 @@ What the lists show and what they do not show:
 - Each list marks a security as ADDED or DELETED against the list before it.
 - The list of 2004-12-15 has 152 live fund rows from 16 issuers and 1 deleted row.
 - Cross-check: the Investment Company Institute counts 151 ETFs at the end of 2004 (2005 Fact Book, page 21, https://www.ici.org/pubfile_pdf/2005_factbook.pdf#page=21 ; the SME verified this source). The 152 rows less the gold trust are 151. The numbers agree. This is not a proof.
-- Between the 2 lists no fund row was deleted. 9 rows were added: one gold trust, one iShares social index fund and 7 PowerShares funds. None can win a mandate. The gold trust is later than GLD.
+- Between the 2 lists no fund row was deleted. **12 fund-share rows were added** (counting fund shares separately from option entries). The December count of 152 live rows is correct, and all 152 live rows carry into March. The 12 additions are listed below with the exclusion of each. None can win a mandate. This corrects the earlier count of 9 (design A.2 erratum item 1).
+
+The 12 fund-share additions between the 2 lists, and why each is excluded:
+
+| Added fund (SEC list description) | Issuer | Exclusion |
+|---|---|---|
+| COMEX Gold Trust | iShares | A second gold trust, later than GLD. Mandate 9 keeps GLD. |
+| KLD Select Social Index | iShares | A social-index screened subset, not a plain broad index. Not the mandate. |
+| WilderHill Clean Energy | PowerShares | A sector/thematic fund, not a broad mandate. |
+| Dynamic Large Cap Growth | PowerShares | A style subset (growth). |
+| Dynamic Large Cap Value | PowerShares | A style subset (value). |
+| Dynamic Mid Cap Growth | PowerShares | Mid-cap, not the large-cap mandate; a growth style subset. |
+| Dynamic Mid Cap Value | PowerShares | Mid-cap, not the large-cap mandate; a value style subset. |
+| Dynamic Small Cap Growth | PowerShares | A style subset (growth). |
+| Dynamic Small Cap Value | PowerShares | A style subset (value). |
+| Emerging Markets VIPERs | Vanguard | ETF share class first issued 2005-03-04, after the 2005-01-03 cutoff; also later than EEM. |
+| European VIPERs | Vanguard | ETF share class first issued 2005-03-04, after the cutoff; also a region within the developed mandate. |
+| Pacific VIPERs | Vanguard | ETF share class first issued 2005-03-04, after the cutoff; also a region within the developed mandate. |
+
+The 3 Vanguard additions are the emerging-markets, European and Pacific VIPER share classes
+of Vanguard International Equity Index Funds. They appear on printed page 392 (PDF page 394)
+of the March list. The Vanguard shareholder report states: "VIPER Shares were first issued on
+March 4, 2005, and offered to the public on March 10, 2005." All three miss the 2005-01-03
+cutoff. Sources: the March SEC list (hash above, PDF page 394) and the Vanguard International
+Equity Index Funds shareholder report for the fiscal year ended 2005-10-31
+(https://www.sec.gov/Archives/edgar/data/857489/000093247106000585/intlequityindexfinal.htm ,
+local `vanguard-intl-shareholder-report.htm`, retrieved 2026-12-09,
+SHA-256 `1f2f20f01cb40ef947ead19cb242bae4272c31ababd2293b0ce97930ff900924`).
+The PowerShares CALL and PUT rows on the March list are option entries on these fund shares,
+not separate funds, and are not counted.
 - The list of 2005-03-15 can support that a fund of the list of 2004-12-15 was still eligible in January 2005. A name screen and 2 quarterly lists cannot prove that the roster of the exact day is complete.
 - The lists hold no ticker, no primary exchange and no inception date. Funds were matched by issuer name and short description. Inception dates come from issuer pages and filings (section 8).
 - The lists carry a copyright notice for CUSIP numbers and descriptions. This file cites the lists by address and hash only. It copies no CUSIP number and no row.
@@ -95,12 +131,16 @@ read (1999 to 2005). The first appearance on a list is not a launch date. It onl
 | Mandate | Fund | Test result | First on the SEC list |
 |---|---|---|---|
 | 1 | SPY (S&P 500) | **chosen**: first US ETF, inception 1993-01-22 | before 1999 |
-| 1 | DIA, IVV, IWB, IWV, IYY, OEF, ISI, RSP, VV, VTI, Fortune 500, NYSE 100, NYSE Composite, Morningstar Large Core | eligible, later than SPY | 1999 to 2004 |
+| 1 | DIA, IVV, IWB, IYY, OEF, ISI, RSP, VV, Fortune 500 | eligible large-cap, later than SPY | DIA: 4th quarter 1998; the others: 1999 to 2004 |
+| 1 | VTI, IWV | whole-market comparators: they hold mid- and small-cap stocks as well; eligible broad US funds, later than SPY | 1999 to 2004 |
+| 1 | NYSE 100, NYSE Composite | **ineligible**: both indexes require an NYSE listing, a listing-venue restriction that the breadth rule excludes (section 3) | 1999 to 2004 |
+| 1 | Morningstar Large Core | **ineligible**: a style subset; the core index holds the stocks left after Morningstar classifies growth and value stocks | 2004 |
 | 1 | large-cap growth and value funds (iShares, streetTRACKS, Vanguard), dividend fund, "Dynamic" funds | style subset or not a plain index | not needed |
 | 1 | QQQQ, ONEQ, mid-cap funds, extended market fund, sector funds | not the mandate | not needed |
 | 2 | IJR (S&P SmallCap 600) | **chosen by the tie rule**, inception 2000-05-22 | 2nd quarter 2000 |
-| 2 | IWM (Russell 2000) | eligible, same inception, second in the alphabet | 2nd quarter 2000 |
-| 2 | Morningstar Small Core (iShares), Vanguard Small-Cap VIPERs (VB) | eligible, later | 2004 |
+| 2 | IWM (Russell 2000) | eligible, same inception 2000-05-22, second in the alphabet | 2nd quarter 2000 |
+| 2 | Vanguard Small-Cap VIPERs (VB) | eligible, later (ETF inception 2004-01-26) | 2004 |
+| 2 | Morningstar Small Core (iShares) | **ineligible**: a style subset; the core index holds the stocks left after Morningstar classifies growth and value stocks | 2004 |
 | 2 | 6 small-cap growth and value funds | style subsets | not needed |
 | 3 | EFA (MSCI EAFE) | **chosen**, inception 2001-08-14 | 3rd quarter 2001 |
 | 3 | Europe 350, euro zone, Pacific without Japan, STOXX 50, EURO STOXX 50, BLDRS Europe 100, BLDRS Asia 50 | rejected: a region within the mandate | not needed |
@@ -120,6 +160,13 @@ read (1999 to 2005). The first appearance on a list is not a launch date. It onl
 | 6, 7 | 4 Treasury FITR funds (ETF Advisors) | on the lists of the 1st and 2nd quarter of 2003 only; not listed on 2005-01-03 | 1st quarter 2003 |
 | 8 | LQD | **chosen**, the only fund | 3rd quarter 2002 |
 | 9 | GLD | **chosen**, the only fund on 2004-12-15 | 4th quarter 2004 |
+
+Notes on the corrected classifications (design erratum items 2, 3, 5; SME findings 2, 3, 5, 6):
+
+- **NYSE 100 and NYSE Composite are ineligible.** Both indexes require an NYSE listing. The 2004 iShares NYSE prospectus states: "The NYSE Indexes track the performance of specified NYSE-listed securities." The NYSE U.S. 100 Index "measures the performance of the 100 largest U.S. companies, based on market capitalization, listed on the NYSE." The NYSE Composite "measures the performance of all common stocks, ADRs, real estate investment trusts ... and tracking stocks listed on the NYSE." A listing-venue restriction is excluded by the breadth rule (section 3). SPY still wins mandate 1. Source: iShares NYSE prospectus, 2004 (https://www.sec.gov/Archives/edgar/data/1100663/000119312504052467/d497.htm , local `ishares-nyse-2004-497.htm`, retrieved 2026-12-09, SHA-256 `797b2c379733571710960a40d100e28c156c250d0b2c8ec07be478fab21eca0e`).
+- **Morningstar Large Core and Small Core are ineligible.** Each core index holds the stocks left after Morningstar classifies growth and value stocks, so each is a style subset. The 2004 iShares Morningstar prospectus states: "Stocks that are not designated as 'growth' or 'value' securities are designated as 'core' securities." Fund rule 2 excludes style subsets. SPY and IJR still win. VB stays in the later eligible group of mandate 2. Source: iShares Morningstar prospectus, 2004 (https://www.sec.gov/Archives/edgar/data/1100663/000119312504204562/d497.htm , local `ishares-morningstar-2004-497.htm`, retrieved 2026-12-09, SHA-256 `a3887f17a55c28f05520e7b27fa2c776a265aafa49b6036bb1ce032c7c79755c`).
+- **DIA's bound is 1998 Q4, separate from the search range.** DIA (DIAMONDS Trust) already appears on the 1998 Q4 SEC list, PDF page 96. That bound is earlier than the 1999-to-2004 search range of the other mandate-1 rows. Source: 1998 Q4 SEC list (https://www.sec.gov/files/divisions/investment/13f/13flist1998q4.pdf#page=96 , local `sec-13flist1998q4.pdf`, retrieved 2026-12-09, SHA-256 `48df8c06226b8465e9c5b71cf3f8580af7d23c34bd6dd1bddcc8ce99ceefd17a`).
+- **VTI and IWV are whole-market comparators.** They hold mid- and small-cap stocks as well as large-cap. The VTI factsheet states the fund holds "Large-, mid-, and small-cap equity diversified across growth and value styles." They are broad US funds, not pure large-cap funds. SPY predates them, so no winner changes. The owner can clarify their treatment without using returns to choose a fund.
 
 ## 7. ADRE and its rationale
 
@@ -160,8 +207,8 @@ could change a winner. The exact fact taken from each is given. All retrieved 20
 | ADRE | Initial Date of Deposit 2002-11-08; Nasdaq trading commenced 2002-11-13; index = 50 most actively traded depositary receipts (section 7) | `adre-2004-prospectus.txt` | `d61ec0b6ab253f69cfc2f0916e5e06a28f388b2e713ceac560b1944c86916487` |
 | VNQ (mandate 5 VIPER) | REIT VIPER Shares inception September 23, 2004; AMEX trading symbol VNQ; the fund's Investor Shares inception is May 13, 1996 (older share class) | `vanguard-2004-497.txt` | `9da2316ae9311a04c84464e17e2d8afed6a55c414ec8b3d876ff546aa7e606c0` |
 | VV (mandate 1 VIPER) | ETF inception January 27, 2004; ticker VV; name Vanguard Large-Cap ETF | `vanguard-vv-factsheet.pdf` | `a64c5325512e7d1022ccb3c9695c92f1af05ecfaa36dcc6ce86861f5836878a1` |
-| VTI (mandate 1 VIPER) | ETF inception 2001-05-24; ticker VTI; name Vanguard Total Stock Market ETF | `vanguard-vti-factsheet.pdf` | `0023c21e81aae5578890497e997e1f1c4bc3362b308567cac56c217c82bfa1f0` |
-| VB (mandate 2 VIPER) | ETF inception 2004-01-26; ticker VB; name Vanguard Small-Cap ETF | `vanguard-vb-factsheet.pdf` | `9893b04817470822621e85bb626d7c52c8b8e558f372c7a9d83796012dc3fc9b` |
+| VTI (mandate 1 VIPER) | ETF inception 2001-05-24; ticker VTI; archived factsheet title "Vanguard Morningstar Total Stock Market ETF" (the shorter "Vanguard Total Stock Market ETF" is an alias) | `vanguard-vti-factsheet.pdf` | `0023c21e81aae5578890497e997e1f1c4bc3362b308567cac56c217c82bfa1f0` |
+| VB (mandate 2 VIPER) | ETF inception 2004-01-26; ticker VB; archived factsheet title "Vanguard Morningstar Small-Cap ETF" (the shorter "Vanguard Small-Cap ETF" is an alias) | `vanguard-vb-factsheet.pdf` | `9893b04817470822621e85bb626d7c52c8b8e558f372c7a9d83796012dc3fc9b` |
 
 URLs:
 
@@ -175,8 +222,8 @@ URLs:
 - ADRE: https://www.sec.gov/Archives/edgar/data/1169717/000120677404000026/d13918.txt (BLDRS Index Funds Trust, prospectus of 2004-01-30, form 497)
 - VNQ: https://www.sec.gov/Archives/edgar/data/734383/000093247104001117/specialized497092004.txt (Vanguard Specialized Funds, REIT VIPER Shares prospectus of 2004-09-23, form 497)
 - VV: https://fund-docs.vanguard.com/FA0961.pdf (Vanguard Large-Cap ETF factsheet, as of 2021-06-30)
-- VTI: https://workplace.vanguard.com/iippdf/pdfs/FS970R.pdf (Vanguard Total Stock Market ETF factsheet, as of 2026-09-30)
-- VB: https://fund-docs.vanguard.com/F0969.pdf (Vanguard Small-Cap ETF factsheet, as of 2026-09-30)
+- VTI: https://workplace.vanguard.com/iippdf/pdfs/FS970R.pdf (archived title "Vanguard Morningstar Total Stock Market ETF" factsheet, as of 2026-09-30)
+- VB: https://fund-docs.vanguard.com/F0969.pdf (archived title "Vanguard Morningstar Small-Cap ETF" factsheet, as of 2026-09-30)
 
 Notes on the documents:
 
@@ -184,8 +231,12 @@ Notes on the documents:
 - ICF is now named "iShares Select U.S. REIT ETF". It was the iShares Cohen & Steers REIT ETF. The ticker ICF and the inception 2001-01-29 are unchanged. The benchmark is the Cohen & Steers Realty Majors Index.
 - RWR is now named "SPDR Dow Jones REIT ETF" (State Street). It was the SPDR Dow Jones Wilshire REIT ETF. The ticker RWR and the inception 2001-04-23 are unchanged.
 - The Vanguard VIPER documents give the inception of the ETF share class, not of the older mutual fund share class. The REIT VIPER prospectus states this directly: the VIPER Shares inception is 2004-09-23, while the fund's Investor Shares inception is 1996-05-13. The VV, VTI and VB factsheets are ETF factsheets and give the ETF inception (2004-01-27, 2001-05-24, 2004-01-26).
+- Fund titles follow the archived documents (SME finding 5). The archived VTI and VB factsheet titles both include "Morningstar" ("Vanguard Morningstar Total Stock Market ETF", "Vanguard Morningstar Small-Cap ETF"); the shorter names without "Morningstar" are aliases. The 2021 VV factsheet says "Vanguard Large-Cap ETF"; its ticker and inception date agree. The "Morningstar" in the current titles reflects a later index change and does not change the ticker or the ETF inception date.
 - A separate Vanguard summary prospectus confirms that VTI is "an exchange-traded share class of Vanguard Total Stock Market Index Fund" (https://www.sec.gov/Archives/edgar/data/36405/000003640526000197/f44849d1.htm , local `vti-prospectus.htm`, SHA-256 `3d5e8470898a4a195f8682ce2b824f7f3dac73f4d98a0da30c6a53b4fe7ce841`). It states the share-class structure but no inception date.
-- Every contender inception is later than the chosen fund of its mandate. The IJR/IWM tie (both 2000-05-22) is confirmed; the alphabetical tie rule selects IJR. No document shows a date or ticker that changes a winner.
+- **Not every contender started later than the chosen fund.** Two verified cases decide by other rules (design erratum item 4; SME finding 4):
+  - **IWM ties IJR on 2000-05-22.** The alphabetical tie rule selects IJR. The 2004 iShares prospectus confirms both tickers as used then (Trading Symbol: IJR for the S&P SmallCap 600 Index Fund; Trading Symbol: IWM for the Russell 2000 Index Fund) and gives both inception dates as 05/22/00. Source: iShares S&P/Russell series prospectus dated 2003-08-01, revised 2004-01-20 (https://www.sec.gov/Archives/edgar/data/1100663/000119312504006258/d497.txt , local `ishares-ijr-iwm-2004-497.txt`, retrieved 2026-12-09, SHA-256 `d9caaad2cf1c933930f09c20f082dd56d5fd384b56e241453fd400f7263fa08e`).
+  - **ADRE started trading on 2002-11-13, before EEM's 2003-04-07 inception.** The breadth test excludes ADRE before the date ranking (section 7), so EEM is chosen. ADRE's initial deposit was 2002-11-08; both dates are kept in section 7.
+  - Every other contender inception is later than the chosen fund of its mandate. No document shows a date or ticker that changes a winner.
 
 ## 9. Terminated and changed funds (rule from the SME)
 
@@ -215,8 +266,13 @@ Notes on the documents:
 - Name: XNYS. Version: 1. File: `src/trada/data/calendars/xnys-v1.json` (design C.2).
 - File SHA-256: `ce1edb44900e482adae86a92acda3bd437912d3810364553411a5108cb5f107d`. This value is pinned in the registration `[calendar] sha256`.
 - The calendar is registration data. The coordinator decided on 2026-12-09 that the implementer builds it in commit 1 and pins its hash, because the registration never changes after commit 1. The calendar loader code comes with build step 1.
-- Coverage: every regular session from 2005-01-03 to 2027-12-31 (5,785 sessions), the exceptional closures and the early closes. Early closes are at 13:00 America/New_York.
-- The implementer built it from the NYSE holiday rules as encoded in `exchange_calendars` 4.13.4 (XNYS), the same library and version the SME used to reproduce the fold dates.
+- Coverage: every regular session from 2005-01-03 to 2027-12-31 (5,785 sessions), the exceptional closures and the **scheduled** early closes. Scheduled early closes are at 13:00 America/New_York.
+- The 48 early-close entries are *scheduled* early closes: 23 Fridays after Thanksgiving, 13 Christmas Eves and 12 July 3 sessions. An intraday venue outage is not a scheduled early close and does not remove a session. For example, the NYSE systems halt at 15:56 on 2005-06-01 (Armstrong record, page 19) left that session in the calendar. An intraday outage belongs in market-event evidence if it affects a particular bar (design erratum item 6; SME finding 8).
+
+**Two build steps (SME finding 7).** The calendar was produced and checked in two independent steps:
+
+1. The saved generator (`downloads/prereg-evidence/build_calendar.py`, outside git) takes its session dates, exceptional closures and early closes from `exchange_calendars` 4.13.4 (XNYS), the same library and version the SME used. This includes the 2027 dates.
+2. An independent reconstruction from the exchange notice gives the same dates. For 2027 the implementer removed the 10 NYSE published holidays from the 2027 weekdays and obtained the same 251 sessions as the calendar. The SME also independently reproduced the dates from the published exchange records. No exceptional closure is assumed for 2027; future emergency closures remain unknown.
 
 Calendar sources (retrieved 2026-12-09):
 
@@ -225,19 +281,55 @@ Calendar sources (retrieved 2026-12-09):
 | exchange_calendars 4.13.4, XNYS definition (holiday rules and exceptional closures) | https://github.com/gerrymanoim/exchange_calendars | `baa39f07163abafcf2800b69edc5d920c3db0a64f8bbb30dc7d522883d0b5bd7` (file `exchange_calendar_xnys.py`) |
 | NYSE holiday calendar (published holidays and early closes, 2026 to 2028) | https://www.nyse.com/trade/hours-calendars | `9cba1733336a48af41077fc80015a7990a1e83103fe8a5439315330634b7dfde` (local `nyse-hours-calendars.html`) |
 
-For 2027 the sessions use only the NYSE published holiday list. The implementer confirmed that all 10 NYSE 2027 holidays equal the library's 2027 holidays. No exceptional closure is assumed for 2027.
+The single NYSE page above covers only 3 of the 48 scheduled early closes across the calendar range 2005–2027 (2026-11-27, 2026-12-24, 2027-11-26) and none of the 5 exceptional closures. The historical exchange records below support the rest (SME finding 8). All 5 exceptional dates and 47 of the 48 scheduled early closes have support from exchange-authored records. For 2011-11-25, two contemporary publications reproduce the date and the 13:00 time; an original NYSE notice for that date could not be retrieved. That source limit is recorded below.
 
-Exceptional closures in the range (from the NYSE notices, as encoded in the XNYS definition):
+Scheduled early closes by year range, with the independent basis for 13:00 New York time:
 
-| Date | Reason |
-|---|---|
-| 2007-01-02 | NYSE closed for the funeral of President Gerald Ford |
-| 2012-10-29 | NYSE closed for Hurricane Sandy |
-| 2012-10-30 | NYSE closed for Hurricane Sandy |
-| 2018-12-05 | NYSE closed for the funeral of President George H. W. Bush |
-| 2025-01-09 | NYSE closed for the funeral of President Jimmy Carter |
+| Years | Scheduled early closes | Independent basis | Local file | SHA-256 |
+|---|---:|---|---|---|
+| 2005–2010 | 12 | NYSE historical special-closings record lists each date and time on pages 19–20. The available copy is hosted outside NYSE. | `nyse-closings-armstrong.pdf` | `cbebd12230d3600a92922a97791d4601c6d6326e1b2b0d9348d1d6b1f22f6f77` |
+| 2011 | 1 | Two publications reproduce the 2011-11-25 date and 13:00 time. The original exchange page could not be retrieved. | `nyse-2011-calendar-streetinsider.html`, `amex-holiday-schedule-investmentu.html` | `1fd4f2b56cbcaf30bfb5a0828e482bcbe781186d743309b8e44fdebedd65ae90`, `d3e6c6504a3307e70f29e09626c8b8435ae9f60f884cf04745bbc3ecf1b95afc` |
+| 2012–2014 | 9 | NYSE rule filing names July 3, the Friday after Thanksgiving and December 24 for each year (page 2). | `nyse-2013-holidays-34-68243.pdf` | `f85c48fdec9f34c71500fe96b06de4dd8cbc7cb12313ee5ae59a24d2b43b2d6f` |
+| 2015–2017 | 5 | NYSE Group notices identify the dates for 2015, 2016 and 2017. | `nyse-2016-holidays-notice.pdf`, `nyse-2017-holidays-notice.pdf` | `27c9870ee1525a221306ce967961fdb6a5f1ff1e2debe80aeca0053be885e357`, `aac47989d38715641d600e40475efdfc3c17859d258adcc0fd8d9ed19632b52b` |
+| 2018–2021 | 9 | The two NYSE Group notices together cover all nine dates. | `nyse-2018-2020-holidays-notice.pdf`, `nyse-2019-2021-holidays-notice.pdf` | `b13c0181091b10164319992cb537e948e2d4ee8ceff71f61fdfe7989ccd89812`, `bfc91ff0fef5ecbdce022898e1ae622579c06257918a0bb9995750dc5bafb58a` |
+| 2022–2027 | 12 | The two NYSE Group notices cover all twelve dates. Future dates reflect the published schedule. | `nyse-2022-2024-holidays-notice.pdf`, `nyse-2025-2027-holidays-notice.pdf` | `b8537e458aa0f7123c014056da9260d08f3e874b32f7f617d99451f36e049e90`, `6d719aaaf827c909f362725293c8e932f1b879687e4705eeb8a16f7201fe3355` |
 
-Verification (throwaway script outside git, `downloads/prereg-evidence/build_calendar.py`):
+URLs for the early-close sources:
+
+- NYSE special closings, archival copy (pages 19–20): https://s3.amazonaws.com/armstrongeconomics-wp/2013/07/NYSE-Closings.pdf#page=19
+- 2011 contemporary report of the NYSE release: https://www.streetinsider.com/Insiders%2BBlog/NYSE%2BReleases%2B2010%2Band%2B2011%2BHoliday%2BCalendar/4915576.html (archived copy via web.archive.org, capture 20161021134200; the live page returned a bot challenge)
+- 2011 reproduced schedule: https://investmentu.com/amex-holiday-schedule/
+- NYSE rule filing (2012–2014 early closes), page 2: https://www.sec.gov/files/rules/sro/nyse/2012/34-68243.pdf
+- 2015–2016 notice: https://ir.theice.com/press/news-details/2014/NYSE-Group-2016-Holiday-Calendar-and-Early-Closings/default.aspx
+- 2016–2017 notice: https://ir.theice.com/press/news-details/2016/NYSE-Group-Announces-2017-Holiday-and-Early-Closings-Calendar/default.aspx
+- 2018–2020 notice: https://ir.theice.com/press/news-details/2017/NYSE-Group-Announces-2018-2019-and-2020-Holiday-and-Early-Closings-Calendar/default.aspx
+- 2019–2021 notice: https://ir.theice.com/press/news-details/2018/NYSE-Group-Announces-2019-2020-and-2021-Holiday-and-Early-Closings-Calendar/default.aspx
+- 2022–2024 notice: https://ir.theice.com/press/news-details/2021/NYSE-Group-Announces-2022-2023-and-2024-Holiday-and-Early-Closings-Calendar/default.aspx
+- 2025–2027 notice: https://ir.theice.com/press/news-details/2024/NYSE-Group-Announces-2025-2026-and-2027-Holiday-and-Early-Closings-Calendar/default.aspx
+
+The six NYSE Group notice files are the press-release PDFs linked from the pages above (hosted on s2.q4cdn.com); the live pages returned a bot challenge to a direct request. The implementer read each page and downloaded its PDF on 2026-12-09.
+
+Exceptional closures in the range, with the exchange-authored source for each:
+
+| Date | Reason | Source (local file, SHA-256) |
+|---|---|---|
+| 2007-01-02 | NYSE closed for the funeral of President Gerald Ford | SEC press release 2006-222 (`ford-sec-press-release.html`, `44e5446000bcdf1aa5a5373c327e86b9ea415063a63eb45f70aeff9c522ee6ed`); NYSE special-closings record page 19 (`nyse-closings-armstrong.pdf`) |
+| 2012-10-29 | NYSE closed for Hurricane Sandy | NYSE filing 34-68137 (`sandy-nyse-filing-34-68137.pdf`, `e2ab90da7404509e521c89822394e9e5238f4414ca12d523ab0fd8ef35cd7e8b`); SEC Regulation SHO FAQ (`sandy-sec-faq.html`, `0a9430166e317fb0627783d9efab7ef5b6a80cc5869035b68ba80b234fe50e96`) |
+| 2012-10-30 | NYSE closed for Hurricane Sandy | Same NYSE filing 34-68137 and SEC FAQ |
+| 2018-12-05 | NYSE closed for the funeral of President George H. W. Bush | NYSE Group notice (`bush-nyse-notice.pdf`, `46e28f7864ed20dac04b3acfc51a4cbea6937f57ba01d427226e6837c8785b7c`) |
+| 2025-01-09 | NYSE closed for the funeral of President Jimmy Carter | NYSE Group notice (`carter-nyse-notice.pdf`, `b83882b2f29554a969c30f5a48c37eff3b6baab449273bfdb3d8c3df62244c69`) |
+
+URLs for the exceptional-closure sources:
+
+- Ford: https://www.sec.gov/newsroom/press-releases/2006-222-sec-supports-decision-securities-markets-observe-national-day-mourning-former-president-gerald-r
+- Sandy (NYSE filing, pages 2–3): https://www.sec.gov/files/rules/sro/nyse/2012/34-68137.pdf
+- Sandy (SEC FAQ): https://www.sec.gov/files/divisions/marketreg/regulation-sho-faq-regarding-hurricane-sandy.htm
+- Bush: https://ir.theice.com/press/news-details/2018/New-York-Stock-Exchange-to-Honor-President-George-H-W-Bush/default.aspx
+- Carter: https://ir.theice.com/press/news-details/2024/The-New-York-Stock-Exchange-Will-Close-Markets-on-January-9-to-Honor-the-Passing-of-Former-President-Jimmy-Carter-on-National-Day-of-Mourning/default.aspx
+
+The Bush and Carter files are the press-release PDFs linked from the pages above. Together these exchange-authored records support all five exceptional closures independently of the library.
+
+Verification (throwaway script outside git, `downloads/prereg-evidence/verify_calendar.py`, reads the committed file):
 
 - The session count of each year from 2005 to 2025 equals the T24 counts: 252, 251, 251, 253, 252, 252, 252, 250, 252, 252, 252, 252, 251, 251, 252, 253, 252, 251, 250, 252, 250. All 21 match.
 - The frozen range 2005-01-03 to 2026-12-04 has 5,516 sessions (design A.2).
@@ -249,7 +341,7 @@ Verification (throwaway script outside git, `downloads/prereg-evidence/build_cal
 
 - Source: EODHD. Plan: "EOD Historical Data: All World".
 - Terms: accepted by the owner at account creation (2026-12-08). The registration needs no vendor reply, no risk-acceptance text and no guard condition for vendor rights.
-- The owner buys one paid month when the implementer reaches the download step (A.11 step 5). No data was downloaded for this registration. No price data is in this file.
+- The owner buys one paid month when the implementer reaches the download step (A.11 step 5). No price-history series was downloaded for this registration. Some archived issuer pages and factsheets carry incidental price or return figures; none was used for fund selection and none is recorded in this file (SME finding 7).
 - Tiingo Power is the conditional fallback. The Tiingo free plan is excluded (no storage allowed).
 - Fields: as-traded OHLC, split-adjusted volume, dividend events (announcement date, ex-date, pay date, amount as paid), split events. Adjustment: forward total-return index.
 
@@ -287,4 +379,4 @@ session; the registration, each report and the certificate state this assumption
 - The fund rows were found with a name screen for the 16 issuers. An ETF of an issuer with another name would be missed. The count of 151 argues against this. It does not prove it.
 - The issuer documents confirm the inception dates and tickers of the contenders. They do not prove the complete 2005 candidate roster.
 - The web pages are current issuer pages. They can change after retrieval. The SHA-256 values bind the exact bytes read on 2026-12-09.
-- No price data was downloaded. No backtest ran. No strategy or fund performance result was read.
+- No price-history series was downloaded. Incidental price or return figures in the archived issuer pages and factsheets played no part in selection. No backtest ran. No strategy or fund performance result was read (SME finding 7).
