@@ -1,0 +1,1 @@
+"""Strategy interface, registry and weight validation (design C.1)."""

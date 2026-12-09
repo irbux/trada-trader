@@ -1,0 +1,428 @@
+"""Strict loaders for the pre-registration files (design A.10, C.2).
+
+An unknown key, a missing key or a wrong type is an error (T61). The loader
+computes the SHA-256 of each file, checks the grid and the fold dates against
+the versioned calendar (T24), and compares the registered limits and sizing to
+the loaded config. It never reads the network.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from trada.canonical import sha256_hex
+from trada.data.calendar import ExchangeCalendar, compute_folds
+from trada.data.quality import QualityThresholds, Resolution
+
+REGISTRATION_SCHEMA = "trada/prereg/7"
+APPROVAL_SCHEMA = "trada/prereg-approval/1"
+RESOLUTIONS_SCHEMA = "trada/prereg-resolutions/1"
+
+
+class PreregError(ValueError):
+    """A registration file is not valid or does not match the calendar/config."""
+
+
+# Type codes: str, int, dec (decimal string), bool, str_list, int_list, pair_list.
+_REG_SCHEMA: dict[str, Any] = {
+    "schema": "str", "id": "str", "created": "str",
+    "lineage": {"predecessors": "str_list", "prior_trials": "int", "dropped_variants": "str_list",
+                "cumulative_trials": "int", "successor_count": "str",
+                "repeat_run_of_identical_variant": "str", "attempts": "str"},
+    "strategy": {"name": "str", "version": "int", "trend_filter": "str", "weighting": "str",
+                 "tie_break": "str", "cash_return": "str"},
+    "universe": {"symbols": "str_list", "as_of": "str", "selection": "str", "breadth": "str",
+                 "missing_fund": "str", "roster": "str", "inception": "str", "later_survival": "str",
+                 "terminated_fund": "str", "benchmark": "str", "risk_free_proxy": "str"},
+    "calendar": {"name": "str", "version": "int", "sha256": "str"},
+    "history": {"start": "str", "end": "str"},
+    "schedule": {k: "str" for k in (
+        "decision", "execution", "submission", "order_type", "time_in_force", "session",
+        "fresh_book", "parameter_change")},
+    "execution": {**{k: "str" for k in (
+        "plan", "order_quantity", "quantity", "plan_check", "plan_identity", "buy_funding",
+        "same_session_sell_proceeds", "spendable_cash", "funding_rule", "funding_rule_sale_credit",
+        "funding_rule_scope", "funding_rule_marks_in_paper", "queued_order_reservation",
+        "funding_reconciliation", "funding_reconciliation_scope", "sell_only_session",
+        "funding_failure_history", "funding_failure_training", "funding_failure_certificate",
+        "funding_failure_paper", "after_the_fact", "cash_buffer_breach", "cash_cut", "failed_check",
+        "mark_before_submission", "valid_close", "stale_mark", "stale_mark_actions", "stale_mark_use",
+        "stale_mark_effect", "fill", "fill_event", "fill_quantity", "no_fill", "unfilled_order",
+        "intraday_timing_evidence", "queued_intent", "paper_start_window", "paper_submission_cutoff",
+        "paper_dispatch", "paper_prices", "paper_preflight", "paper_cutoff_missed",
+        "paper_cutoff_while_sending", "paper_session_not_started", "paper_capability_check",
+        "paper_capability_failed_or_inconclusive", "paper_capability_book", "other_execution_schedule",
+        "closing_check", "clean_credit", "pending_session", "final_step")},
+        "orders_per_symbol": "int", "paper_capability_needs": "str_list"},
+    "sizing": {"headroom": "dec", "rebalance_band": "dec", "share_mode": "str", "quantity_step": "dec",
+               "min_order_notional_usd": "dec", "mandatory": "str_list",
+               **{k: "str" for k in (
+                   "symbol_not_tradable_in_mode", "blocked_symbol_target", "no_redistribution",
+                   "blocked_whole_part_sale", "blocked_sale_credit", "irrelevant_block",
+                   "sub_dollar_flatten", "blocked_symbol_position", "blocked_sale",
+                   "missing_asset_details", "registration_check", "tradable_assumption_in_history",
+                   "min_order_exception", "band_basis", "mandatory_sale_trigger",
+                   "mandatory_sale_size", "order_tie_break")}},
+    "costs": {"half_spread_bps": "dec", "slippage_bps": "dec", "commission_usd": "dec"},
+    "fees": {"schedule": "str", "schedule_revised": "str", "document_sha256": "str",
+             "sec_sell_rate": "dec", "taf_per_share_sell": "dec", "cat_per_share": "dec",
+             "rounding": "str", "stress": "str"},
+    "account": {"broker": "str", "long_only": "bool", "borrowing": "str", "short_positions": "str",
+                "margin_multiplier": "int", "initial_equity_usd": "dec", "other_mode_or_capital": "str"},
+    "limits": {"allowed_order_types": "str_list", "max_order_notional": "dec",
+               "max_orders_per_session": "int", "max_turnover_per_session": "dec",
+               "max_weight_per_symbol": "dec", "max_gross_exposure": "dec", "min_cash_buffer": "dec",
+               "daily_loss_limit": "dec", "max_drawdown_from_peak": "dec",
+               "max_price_deviation": "dec", "buy_reserve": "dec"},
+    "kill": {k: "str" for k in ("latch", "after_latch", "peak_update", "comparison",
+                                "rejected_plan", "training", "certificate", "record")},
+    "corporate_actions": {k: "str" for k in (
+        "dividends", "release", "split_factor", "dividend_unit", "coincident_actions", "unresolved",
+        "release_order", "cash_in_lieu_release", "known_terms",
+        "date_only_notice_on_the_decision_session", "entitlement", "unannounced_split",
+        "unannounced_distribution", "stale_close_at_posting", "latched_book", "position_quantity",
+        "below_step_residual", "cash_amount_rounding")},
+    "data_quality": {"return_flag": "dec", "dividend_flag": "dec", "equal_closes_flag": "int",
+                     "split_factor_min": "dec", "split_factor_max": "dec",
+                     "adjustment_tolerance_event": "dec", "adjustment_tolerance_year": "dec",
+                     "adjustment_tolerance_full": "dec",
+                     "invalid_split_factor": "str", "negative_distribution": "str", "volume_use": "str"},
+    "resolutions": {"allowed": "str_list", "needs": "str_list", "rule_or_threshold_change": "str"},
+    "grid": {"lookback_sessions": "int_list", "top_k": "int_list", "order": "pair_list", "trials": "int"},
+    "selection": {"window": "str", "pair": "int_list", "score": "str", "rounding": "str",
+                  "tie_break": "str", "zero_variance": "str", "no_eligible_variant": "str",
+                  "later_dated_flags": "str"},
+    "paper": {"parameters": "str", "valid_until": "str", "binding": "str",
+              "certificate_expiry_days": "int", "renewal": "str", "renewal_count": "str",
+              "recheck_of_same_unexpired_certificate": "str", "expired_certificate": "str",
+              "identity": "str_list", "identity_pinned": "str", "identity_change": "str",
+              "prefix_check": "str_list", "historical_correction": "str", "deviation_session": "str",
+              "deviation_kill_switch": "str", "deviation_notification": "str",
+              "deviation_alert_on_consecutive_session": "int", "deviation_precedence": "str"},
+    "walk_forward": {"train_sessions": "int", "gap_sessions": "int", "test_sessions": "int",
+                     "step_sessions": "int", "first_train_open": "str", "train_starts": "str_list",
+                     "test_starts": "str_list", "last_test_end": "str", "partial_folds": "bool",
+                     "oos_book": "str", "stress_pairs": "pair_list",
+                     "real_data_before_runner_freeze": "str", "later_folds": "str",
+                     "later_history_end": "str", "later_snapshot": "str"},
+    "benchmark": {"symbol": "str", "convention": "str", "capital_and_share_mode": "str",
+                  "dividends": "str", "limits": "str"},
+    "metrics": {"training_sharpe": "str", "oos_sharpe": "str", "missing_shv": "str"},
+    "data": {"source": "str", "plan": "str", "terms": "str", "fields": "str", "adjustment": "str",
+             "snapshot": "str", "snapshot_loss": "str", "source_switch": "str", "session_source": "str",
+             "sealing": "str", "train_only_run": "str",
+             "field_definitions": {
+                 "open": "str", "close": "str", "close_accepted_forms": "str_list", "close_form": "str",
+                 "close_form_r11_paths": "str", "numeric_agreement": "str", "persisted": "str_list",
+                 "price_fields": "str", "missing_close": "str", "close_rejected_forms": "str_list",
+                 "volume": "str", "volume_scope_note": "str", "bar_classes": "str_list",
+                 "regular_bar": "str", "positive_volume_alone": "str", "close_use": "str_list",
+                 "verification": "str", "unknown_or_incompatible": "str"}},
+}
+
+_APPROVAL_SCHEMA: dict[str, Any] = {
+    "schema": "str", "registration": "str", "proposal_commit": "str",
+    "registration_sha256": "str", "evidence_sha256": "str", "resolutions_initial_sha256": "str",
+    "approved_by": "str", "approved_on": "str", "gate": "str",
+}
+
+_ENTRY_SCHEMA: dict[str, Any] = {
+    "kind": "str", "record_digest": "str", "independent_source": "str",
+    "reviewer": "str", "replacement_digest": "str", "author": "str",
+}
+
+
+def _validate(data: Any, schema: dict[str, Any], where: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise PreregError(f"{where or 'root'}: must be a table")
+    out: dict[str, Any] = {}
+    for key, spec in schema.items():
+        if key not in data:
+            raise PreregError(f"missing key: {where}.{key}" if where else f"missing key: {key}")
+        value = data[key]
+        name = f"{where}.{key}" if where else key
+        if isinstance(spec, dict):
+            out[key] = _validate(value, spec, name)
+        else:
+            out[key] = _value(value, spec, name)
+    extra = set(data) - set(schema)
+    if extra:
+        raise PreregError(f"unknown key: {', '.join(sorted((where + '.' + k) if where else k for k in extra))}")
+    return out
+
+
+def _value(value: Any, spec: str, name: str) -> Any:
+    if spec == "str":
+        if not isinstance(value, str) or not value:
+            raise PreregError(f"{name}: must be a non-empty string")
+        return value
+    if spec == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PreregError(f"{name}: must be an integer")
+        return value
+    if spec == "bool":
+        if not isinstance(value, bool):
+            raise PreregError(f"{name}: must be a boolean")
+        return value
+    if spec == "dec":
+        if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
+            raise PreregError(f"{name}: must be a decimal string")
+        try:
+            result = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise PreregError(f"{name}: not a decimal: {value!r}") from exc
+        if not result.is_finite():
+            raise PreregError(f"{name}: must be finite")
+        return result
+    if spec == "str_list":
+        if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+            raise PreregError(f"{name}: must be a list of non-empty strings")
+        return tuple(value)
+    if spec == "int_list":
+        if not isinstance(value, list) or not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+            raise PreregError(f"{name}: must be a list of integers")
+        return tuple(value)
+    if spec == "pair_list":
+        if not isinstance(value, list):
+            raise PreregError(f"{name}: must be a list of pairs")
+        out = []
+        for pair in value:
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or not all(isinstance(v, int) and not isinstance(v, bool) for v in pair)):
+                raise PreregError(f"{name}: each entry must be a pair of integers")
+            out.append((pair[0], pair[1]))
+        return tuple(out)
+    raise PreregError(f"{name}: unknown type spec {spec!r}")
+
+
+def _read_toml(path: Path) -> tuple[dict[str, Any], str]:
+    raw = path.read_bytes()
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise PreregError(f"{path}: not valid TOML: {exc}") from exc
+    return data, sha256_hex(raw)
+
+
+@dataclass(frozen=True)
+class Sizing:
+    headroom: Decimal
+    rebalance_band: Decimal
+    share_mode: str
+    quantity_step: Decimal
+    min_order_notional_usd: Decimal
+    mandatory: tuple[str, ...]
+
+    @property
+    def step(self) -> Decimal:
+        return self.quantity_step
+
+
+@dataclass(frozen=True)
+class Costs:
+    half_spread_bps: Decimal
+    slippage_bps: Decimal
+    commission_usd: Decimal
+
+    @property
+    def per_side(self) -> Decimal:
+        return (self.half_spread_bps + self.slippage_bps) / Decimal(10000)
+
+
+@dataclass(frozen=True)
+class Fees:
+    sec_sell_rate: Decimal
+    taf_per_share_sell: Decimal
+    cat_per_share: Decimal
+    document_sha256: str
+    schedule_revised: str
+
+
+@dataclass(frozen=True)
+class Prereg:
+    id: str
+    raw: dict[str, Any]
+    sha256: str
+    symbols: tuple[str, ...]
+    benchmark: str
+    risk_free_proxy: str
+    history_start: date
+    history_end: date
+    calendar_name: str
+    calendar_version: int
+    calendar_sha256: str
+    sizing: Sizing
+    costs: Costs
+    fees: Fees
+    initial_equity_usd: Decimal
+    limits: dict[str, Any]
+    grid_order: tuple[tuple[int, int], ...]
+    trials: int
+    cumulative_trials: int
+    quality: QualityThresholds
+    walk_forward: dict[str, Any]
+    data_source: str
+    data_plan: str
+    field_definitions: dict[str, Any]
+
+    def variant_params(self, number: int) -> dict[str, int]:
+        if not 1 <= number <= len(self.grid_order):
+            raise PreregError(f"variant {number} is outside the grid")
+        lookback, top_k = self.grid_order[number - 1]
+        return {"lookback_sessions": lookback, "top_k": top_k}
+
+
+def load_registration(path: str | Path) -> Prereg:
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != REGISTRATION_SCHEMA:
+        raise PreregError(f"registration schema must be {REGISTRATION_SCHEMA!r}")
+    v = _validate(data, _REG_SCHEMA, "")
+    if v["sizing"]["share_mode"] not in ("fractional", "whole"):
+        raise PreregError("sizing.share_mode must be 'fractional' or 'whole' (one value, no list)")
+    grid = v["grid"]
+    order = grid["order"]
+    if grid["trials"] != len(order):
+        raise PreregError("grid.trials must equal the number of grid entries")
+    for lookback, top_k in order:
+        if lookback not in grid["lookback_sessions"] or top_k not in grid["top_k"]:
+            raise PreregError("a grid entry is not in lookback_sessions/top_k")
+    q = v["data_quality"]
+    quality = QualityThresholds(q["return_flag"], q["dividend_flag"], q["equal_closes_flag"],
+                                q["split_factor_min"], q["split_factor_max"],
+                                q["adjustment_tolerance_event"], q["adjustment_tolerance_year"],
+                                q["adjustment_tolerance_full"])
+    s = v["sizing"]
+    sizing = Sizing(s["headroom"], s["rebalance_band"], s["share_mode"], s["quantity_step"],
+                    s["min_order_notional_usd"], s["mandatory"])
+    c = v["costs"]
+    costs = Costs(c["half_spread_bps"], c["slippage_bps"], c["commission_usd"])
+    f = v["fees"]
+    fees = Fees(f["sec_sell_rate"], f["taf_per_share_sell"], f["cat_per_share"],
+                f["document_sha256"], f["schedule_revised"])
+    return Prereg(
+        id=v["id"], raw=v, sha256=digest, symbols=v["universe"]["symbols"],
+        benchmark=v["universe"]["benchmark"], risk_free_proxy=v["universe"]["risk_free_proxy"],
+        history_start=date.fromisoformat(v["history"]["start"]),
+        history_end=date.fromisoformat(v["history"]["end"]),
+        calendar_name=v["calendar"]["name"], calendar_version=v["calendar"]["version"],
+        calendar_sha256=v["calendar"]["sha256"], sizing=sizing, costs=costs, fees=fees,
+        initial_equity_usd=v["account"]["initial_equity_usd"], limits=v["limits"],
+        grid_order=order, trials=grid["trials"], cumulative_trials=v["lineage"]["cumulative_trials"],
+        quality=quality, walk_forward=v["walk_forward"], data_source=v["data"]["source"],
+        data_plan=v["data"]["plan"], field_definitions=v["data"]["field_definitions"])
+
+
+@dataclass(frozen=True)
+class Approval:
+    registration: str
+    proposal_commit: str
+    registration_sha256: str
+    evidence_sha256: str
+    resolutions_initial_sha256: str
+    approved_by: str
+    approved_on: str
+    gate: str
+    sha256: str
+
+
+def load_approval(path: str | Path) -> Approval:
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != APPROVAL_SCHEMA:
+        raise PreregError(f"approval schema must be {APPROVAL_SCHEMA!r}")
+    v = _validate(data, _APPROVAL_SCHEMA, "")
+    return Approval(v["registration"], v["proposal_commit"], v["registration_sha256"],
+                    v["evidence_sha256"], v["resolutions_initial_sha256"], v["approved_by"],
+                    v["approved_on"], v["gate"], digest)
+
+
+@dataclass(frozen=True)
+class ResolutionsFile:
+    registration: str
+    entries: tuple[Resolution, ...]
+    sha256: str
+    initial_bytes: bytes
+
+
+def load_resolutions(path: str | Path) -> ResolutionsFile:
+    raw = Path(path).read_bytes()
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != RESOLUTIONS_SCHEMA:
+        raise PreregError(f"resolutions schema must be {RESOLUTIONS_SCHEMA!r}")
+    registration = data.get("registration")
+    if not isinstance(registration, str) or not registration:
+        raise PreregError("resolutions.registration must be a non-empty string")
+    entries_raw = data.get("entry", [])
+    if not isinstance(entries_raw, list):
+        raise PreregError("resolutions entry must be a list of tables")
+    entries: list[Resolution] = []
+    for item in entries_raw:
+        v = _validate(item, _ENTRY_SCHEMA, "entry")
+        entries.append(Resolution(v["kind"], v["record_digest"], v["independent_source"],
+                                  v["reviewer"], v["replacement_digest"], v["author"]))
+    extra = set(data) - {"schema", "registration", "entry"}
+    if extra:
+        raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
+    # The initial content is everything before the first [[entry]] table header
+    # at the start of a line (a comment that mentions [[entry]] is not a header).
+    text = raw.decode("utf-8")
+    match = re.search(r"^\[\[entry\]\]", text, re.MULTILINE)
+    initial = text[:match.start()].encode("utf-8") if match else raw
+    return ResolutionsFile(registration, tuple(entries), digest, initial)
+
+
+def evidence_sha256(path: str | Path) -> str:
+    return sha256_hex(Path(path).read_bytes())
+
+
+def check_calendar(prereg: Prereg, calendar: ExchangeCalendar) -> None:
+    """The calendar name, version and hash must equal the registration (T24)."""
+    if calendar.name != prereg.calendar_name or calendar.version != prereg.calendar_version:
+        raise PreregError("the calendar name/version differs from the registration")
+    if calendar.sha256 != prereg.calendar_sha256:
+        raise PreregError("the calendar hash differs from the registration")
+
+
+def check_fold_dates(prereg: Prereg, calendar: ExchangeCalendar) -> None:
+    """Compute the fold dates from the calendar and refuse a difference (T24)."""
+    wf = prereg.walk_forward
+    folds = compute_folds(calendar, train_sessions=wf["train_sessions"], gap_sessions=wf["gap_sessions"],
+                          test_sessions=wf["test_sessions"], step_sessions=wf["step_sessions"],
+                          first_train_open=date.fromisoformat(wf["first_train_open"]),
+                          count=len(wf["train_starts"]))
+    train_starts = [f.train_start.isoformat() for f in folds]
+    test_starts = [f.test_start.isoformat() for f in folds]
+    if train_starts != list(wf["train_starts"]):
+        raise PreregError("the computed training starts differ from the registration")
+    if test_starts != list(wf["test_starts"]):
+        raise PreregError("the computed test starts differ from the registration")
+    if folds[-1].test_end.isoformat() != wf["last_test_end"]:
+        raise PreregError("the computed last test end differs from the registration")
+
+
+def check_limits_and_sizing(prereg: Prereg, limits: Any, sizing_config: Any,
+                            allowed_symbols: tuple[str, ...]) -> None:
+    """The registered [limits] and [sizing] must equal the loaded config (C.3, A.12)."""
+    reg = prereg.limits
+    for key in ("max_order_notional", "max_orders_per_session", "max_turnover_per_session",
+                "max_weight_per_symbol", "max_gross_exposure", "min_cash_buffer",
+                "daily_loss_limit", "max_drawdown_from_peak"):
+        if Decimal(str(getattr(limits, key))) != Decimal(str(reg[key])):
+            raise PreregError(f"limits.{key} differs from the registration")
+    if tuple(limits.allowed_order_types) != tuple(reg["allowed_order_types"]):
+        raise PreregError("limits.allowed_order_types differs from the registration")
+    if tuple(allowed_symbols) != tuple(prereg.symbols):
+        raise PreregError("allowed_symbols must equal the universe")
+    for key in ("headroom", "rebalance_band", "share_mode", "quantity_step", "min_order_notional_usd"):
+        reg_value = getattr(prereg.sizing, key)
+        cfg_value = getattr(sizing_config, key)
+        if isinstance(reg_value, Decimal):
+            if Decimal(str(cfg_value)) != reg_value:
+                raise PreregError(f"sizing.{key} differs from the registration")
+        elif cfg_value != reg_value:
+            raise PreregError(f"sizing.{key} differs from the registration")
