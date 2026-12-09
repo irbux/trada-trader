@@ -1,0 +1,322 @@
+schema = "trada/prereg/7"
+id = "base-trend-001"
+created = "2026-12-08"
+
+[lineage]
+predecessors = []                 # SHA-256 of each earlier registration
+prior_trials = 0                  # first registration of this project
+dropped_variants = []             # every variant that was tried and dropped
+cumulative_trials = 6
+successor_count = "inherits_cumulative_registered_count_and_adds_own_grid"
+repeat_run_of_identical_variant = "no_new_trial"
+attempts = "all_reported_separately_from_the_ledger"
+
+[strategy]
+name = "trend_rank"
+version = 1
+trend_filter = "score_above_zero"
+weighting = "equal_floor_6dp"
+tie_break = "ticker_ascending"
+cash_return = "zero"
+
+[universe]
+symbols = ["SPY", "IJR", "EFA", "EEM", "IYR", "IEF", "TLT", "LQD", "GLD"]
+as_of = "2005-01-03"
+selection = "earliest_inception_then_ticker_ascending"
+breadth = "sme_breadth_criterion_2026-12-08"
+missing_fund = "never_replaced"
+roster = "reconstruction_around_2005-01-03_from_sec_13f_lists"
+inception = "listed_etf_share_class"
+later_survival = "never_a_criterion"
+terminated_fund = "proceeds_to_cash_until_next_allocation_no_replacement"
+benchmark = "SPY"
+risk_free_proxy = "SHV"
+
+[calendar]
+name = "XNYS"
+version = 1
+sha256 = "ce1edb44900e482adae86a92acda3bd437912d3810364553411a5108cb5f107d"
+
+[history]
+start = "2005-01-03"
+end = "2026-12-04"
+
+[schedule]
+decision = "last_session_of_month_close"
+execution = "next_regular_session_open"
+submission = "before_the_regular_open_with_closes_up_to_the_decision_session"
+order_type = "market"
+time_in_force = "day"
+session = "regular_hours_only"
+fresh_book = "cash_until_first_monthly_rebalance"
+parameter_change = "at_monthly_decision_only"
+
+[execution]
+plan = "one_checked_plan_per_session_with_sells_and_buys"
+orders_per_symbol = 1
+order_quantity = "share_quantity_not_notional"
+quantity = "sized_from_official_closes_not_changed_after_submission"
+plan_check = "exact_orders_checked_and_journaled_before_submission"
+plan_identity = "idempotent"
+buy_funding = "cash_confirmed_before_submission_only"
+same_session_sell_proceeds = "fund_no_buy"
+spendable_cash = "confirmed_cash_minus_pending_commitments"
+funding_rule = "R12_exact_buys_at_reserved_mark_with_active_costs_and_fees_within_spendable_cash_minus_buffer"
+funding_rule_sale_credit = "none"
+funding_rule_scope = "plans_with_at_least_one_buy"
+funding_rule_marks_in_paper = "converted_broker_marks"
+queued_order_reservation = "transferred_to_that_order_once"
+funding_reconciliation = "actual_buy_obligations_against_spendable_cash_of_the_submission_no_sale_credit"
+funding_reconciliation_scope = "sessions_with_buy_fills_whole_daily_fee_in_the_obligations"
+sell_only_session = "no_buy_obligation_fees_charged_normally"
+funding_failure_history = "latch_no_orders_marks_continue_to_scheduled_end"
+funding_failure_training = "variant_cannot_win"
+funding_failure_certificate = "non_authorizing_in_baseline_or_stress_run"
+funding_failure_paper = "halt_reconcile_clean_count_to_zero"
+after_the_fact = "no_quantity_cut_no_fill_removed_no_automatic_sale_through_a_halt"
+cash_buffer_breach = "session_not_clean_counted_in_history"
+cash_cut = "one_factor_round_down_to_quantity_step_residual_stays_cash"
+failed_check = "submit_nothing_and_halt"
+mark_before_submission = "last_valid_close_on_current_share_basis_less_accrued_known_distributions"
+valid_close = "bar_class_regular"
+stale_mark = "last_valid_mark_less_distributions_on_original_share_basis_then_split_factor"
+stale_mark_actions = "each_action_once_none_that_is_already_in_the_last_mark"
+stale_mark_use = "valuation_for_account_checks_only"
+stale_mark_effect = "no_order_for_the_stale_symbol_no_new_buy"
+fill = "open_of_execution_session_when_bar_class_regular"
+fill_event = "first_eligible_regular_session_trade_after_submission_before_the_open"
+fill_quantity = "full_quantity_is_a_simulation_assumption"
+no_fill = "other_bar_class_is_fill_outcome_for_that_symbol_only"
+unfilled_order = "ends_at_the_close_book_unchanged"
+intraday_timing_evidence = "none_used"
+queued_intent = "quantity_is_ceiling_checked_again_at_submission"   # delay run (1, 1) only
+paper_start_window = "08:00:00-08:59:59 America/New_York"
+paper_submission_cutoff = "09:24:59 America/New_York"
+paper_dispatch = "journaled_before_price_preflight"
+paper_prices = "official_closes_up_to_the_decision_session_only"
+paper_preflight = "regular_session_today_and_closes_of_latest_completed_session"
+paper_cutoff_missed = "submit_nothing_and_halt"
+paper_cutoff_while_sending = "stop_keep_and_reconcile_by_client_id_halted"
+paper_session_not_started = "skip_rule_of_spec"
+paper_capability_check = "fractional_market_day_quantity_order_both_sides_extended_hours_off"
+paper_capability_needs = ["accepted", "held_until_the_regular_open", "executed_in_regular_hours"]
+paper_capability_failed_or_inconclusive = "paper_route_closed"
+paper_capability_book = "exploratory_separate_from_the_counted_book"
+other_execution_schedule = "new_linked_registration_causal_fill_rule_fresh_certificate"
+closing_check = "belongs_to_the_session_that_incurred_it"
+clean_credit = "after_closing_account_check_final_order_states_reconciliation_and_tolerances"
+pending_session = "no_credit_no_next_submission_no_live_unlock"
+final_step = "idempotent_uses_the_closing_book_of_its_own_session"
+
+[sizing]                          # the one authoritative place; must equal trada.toml
+headroom = "0.01"
+rebalance_band = "0.03"
+share_mode = "fractional"            # one value: "fractional" or "whole"; no list, no fallback
+quantity_step = "0.000001"
+symbol_not_tradable_in_mode = "slot_stays_in_cash_no_redistribution"
+blocked_symbol_target = "original_capped_scaled_target_vector_is_kept"
+no_redistribution = "no_other_order_above_its_quantity_in_the_all_tradable_reference_plan"
+blocked_whole_part_sale = "rounded_after_turnover_scaling"
+blocked_sale_credit = "no_proceeds_and_no_exposure_reduction_for_another_buy"
+irrelevant_block = "unheld_zero_target_no_intended_sale_is_no_deviation"
+sub_dollar_flatten = "eligible_request_residual_stays_if_the_broker_rejects_it"
+blocked_symbol_position = "not_sold_by_this_rule_alone"
+blocked_sale = "only_in_a_form_the_asset_details_permit_the_rest_stays_and_is_recorded"
+missing_asset_details = "preflight_fails_and_the_session_halts"
+registration_check = "each_universe_symbol_tradable_in_the_mode_before_commit_1"
+tradable_assumption_in_history = "each_universe_symbol_in_the_registered_mode_on_every_session"
+min_order_notional_usd = "1.00"
+min_order_exception = "sale_that_makes_a_position_flat"
+band_basis = "absolute_weight_vs_capped_scaled_target"
+mandatory_sale_trigger = "hard_limit"
+mandatory_sale_size = "capped_scaled_target"
+mandatory = ["zero_target", "weight_cap", "gross_exposure", "cash_buffer"]
+order_tie_break = "ticker_ascending"
+
+[costs]
+half_spread_bps = "5.0"
+slippage_bps = "5.0"
+commission_usd = "0"
+
+[fees]
+schedule = "Alpaca Brokerage Fee Schedule"
+schedule_revised = "2026-11-17"
+document_sha256 = "21891acdc9146b3475436691d094ee9cd6d452ca6153a1b6343f89bc8f94ee43"
+sec_sell_rate = "0.0000206"
+taf_per_share_sell = "0"
+cat_per_share = "0.000003"
+rounding = "sum_per_fee_type_per_day_then_ceil_cent"
+stress = "two_times_each_rounded_fee"
+
+[account]
+broker = "alpaca_paper"
+long_only = true
+borrowing = "none"
+short_positions = "none"
+margin_multiplier = 1
+initial_equity_usd = "300"
+other_mode_or_capital = "new_linked_registration_never_chosen_by_results"
+
+[limits]                          # must equal the loaded limits.toml
+allowed_order_types = ["market"]
+max_order_notional = "25000.00"
+max_orders_per_session = 10
+max_turnover_per_session = "0.50"
+max_weight_per_symbol = "0.35"
+max_gross_exposure = "1.00"
+min_cash_buffer = "0.02"
+daily_loss_limit = "0.03"
+max_drawdown_from_peak = "0.15"
+max_price_deviation = "0.01"
+buy_reserve = "0.05"
+
+[kill]
+latch = "permanent_in_history"
+after_latch = "no_orders_marks_continue_to_scheduled_end"
+peak_update = "every_account_check_on_official_closes"
+comparison = "a_loss_or_drawdown_at_or_above_the_limit_triggers"
+rejected_plan = "halts_that_session_only"
+training = "latched_variant_cannot_win"
+certificate = "any_kill_in_baseline_or_stress_run_is_non_authorizing"
+record = "complete_dated_record_eight_statistics_first_kill_halted_count"
+
+[corporate_actions]
+dividends = "receivable_on_ex_date_cash_on_verified_payment"
+release = "first_regular_open_after_pay_date"
+split_factor = "new_shares_per_old_share"
+dividend_unit = "per_old_share"
+coincident_actions = "entitlement_from_share_count_before_both"
+unresolved = "stop"
+release_order = "after_the_submission_of_that_session"
+cash_in_lieu_release = "same_rule_as_dividends"
+known_terms = "notice_dated_before_the_decision_session_or_timed_before_its_close"
+date_only_notice_on_the_decision_session = "not_known_deferred"
+entitlement = "frozen_from_holdings_at_the_close_before_also_when_sold_on_the_ex_date"
+unannounced_split = "stop"
+unannounced_distribution = "not_in_mark_and_not_in_equity_before_the_submission_posted_once_at_the_ex_date_close"
+stale_close_at_posting = "carried_mark_reduced_at_the_same_time"
+latched_book = "still_posts_releases_and_values_receivables"
+position_quantity = "exact_decimal_across_fills_splits_and_folds"
+below_step_residual = "asset_until_a_documented_settlement"
+cash_amount_rounding = "nearest_cent_half_up"
+
+[data_quality]
+return_flag = "0.20"              # absolute change, either direction: abs(F x close[t] / close[t-1] - 1)
+dividend_flag = "0.10"            # share of the close before
+equal_closes_flag = 5
+split_factor_min = "0.01"
+split_factor_max = "100"
+invalid_split_factor = "reject"
+negative_distribution = "reject"
+adjustment_tolerance_event = "0.001"
+adjustment_tolerance_year = "0.002"
+adjustment_tolerance_full = "0.005"
+volume_use = "bar_class_only"
+
+[resolutions]
+allowed = ["confirm_reported_value", "supply_missing_fact", "correct_fact", "document_halt", "document_termination"]
+needs = ["affected_record_digest", "independent_source", "reviewer", "replacement_digest"]
+rule_or_threshold_change = "new_linked_registration"
+
+[grid]
+lookback_sessions = [252, 189, 126]
+top_k = [4, 3]
+order = [[252, 4], [252, 3], [189, 4], [189, 3], [126, 4], [126, 3]]
+trials = 6
+
+[selection]
+window = "training_only"
+pair = [1, 0]
+score = "annualized_daily_sample_sharpe_rf0_net"
+rounding = "half_even_6dp"
+tie_break = "grid_order"
+zero_variance = "undefined"
+no_eligible_variant = "fold_cannot_certify"
+later_dated_flags = "never_an_input"
+
+[paper]
+parameters = "training_winner_of_last_complete_fold"
+valid_until = "next_scheduled_certificate"
+binding = "certificate_names_the_pair"
+certificate_expiry_days = 90
+renewal = "same_history_end_same_vintage_same_rules"
+renewal_count = "archive_old_count_pin_renewed_certificate_and_acceptance_start_at_zero"
+recheck_of_same_unexpired_certificate = "keeps_count"
+expired_certificate = "authorizes_no_session"
+identity = ["research_certificate_hash", "daily_source", "feed", "adapter", "overlap_protocol", "acceptance_digest",
+            "r11_broker_path", "r11_independent_path", "field_definitions_digest", "share_mode", "initial_equity_usd"]
+identity_pinned = "before_first_counted_session"
+identity_change = "clean_session_count_restarts_at_zero"
+prefix_check = ["frozen_overlap", "prior_accepted_daily_generation"]
+historical_correction = "explicit_revalidation"
+deviation_session = "halted_with_deviation_reason_no_clean_credit_count_restarts_at_zero"
+deviation_kill_switch = "not_engaged_next_session_runs_normally"
+deviation_notification = "existing_halt_notification"
+deviation_alert_on_consecutive_session = 5   # cash slots and blocked sales
+deviation_precedence = "a_real_halt_or_kill_comes_first"
+
+[walk_forward]
+train_sessions = 1260
+gap_sessions = 5
+test_sessions = 252
+step_sessions = 252
+first_train_open = "2006-02-01"
+train_starts = ["2006-02-01", "2007-02-02", "2008-02-04", "2009-02-03", "2010-02-03",
+                "2011-02-02", "2012-02-02", "2013-02-05", "2014-02-05", "2015-02-05",
+                "2016-02-05", "2017-02-06", "2018-02-06", "2019-02-07", "2020-02-07"]
+test_starts = ["2011-02-09", "2012-02-09", "2013-02-12", "2014-02-12", "2015-02-12",
+               "2016-02-12", "2017-02-13", "2018-02-13", "2019-02-14", "2020-02-14",
+               "2021-02-16", "2022-02-14", "2023-02-15", "2024-02-16", "2025-02-20"]
+last_test_end = "2026-02-20"
+partial_folds = false
+oos_book = "continuous"
+stress_pairs = [[1, 0], [2, 0], [1, 1]]   # cost multiplier, extra opens of delay
+real_data_before_runner_freeze = "first_training_window_only"
+later_folds = "after_final_close_finalized_inputs_252_sessions_same_anchor"
+later_history_end = "last_test_session_of_newest_complete_fold"
+later_snapshot = "first_generation_on_or_after_second_session_after_history_end"
+
+[benchmark]
+symbol = "SPY"
+convention = "cash_budget_at_first_open"
+capital_and_share_mode = "same_as_strategy_book"
+dividends = "reinvest_available_cash_first_regular_open_of_month"
+limits = "none"
+
+[metrics]
+training_sharpe = "rf0"
+oos_sharpe = "excess_over_shv_total_return"
+missing_shv = "run_invalid"
+
+[data]
+source = "eodhd"
+plan = "EOD Historical Data: All World"
+terms = "accepted_by_the_owner_at_account_creation"
+fields = "as-traded OHLC, split-adjusted volume, dividend events (announcement date, ex-date, pay date, amount as paid), split events"
+adjustment = "forward_total_return_index"
+snapshot = "one_owner_accepted_digest_per_vintage"
+snapshot_loss = "certificate_no_longer_authorizes"
+source_switch = "new_linked_registration_and_fresh_certificate"
+session_source = "the_one_daily_source_of_the_pinned_paper_identity"
+sealing = "later_dated_detail_and_counts_sealed_until_runner_frozen"
+train_only_run = "window_and_warm_up_rows_only"
+
+[data.field_definitions]
+open = "first_eligible_regular_session_trade_on_the_consolidated_tape"
+close = "regular_session_close_on_the_consolidated_tape"
+close_accepted_forms = ["published_consolidated_close", "last_eligible_regular_session_trade_with_the_closing_trade_of_the_listing_exchange"]
+close_form = "exactly_one_form_pinned_for_the_vintage_at_its_acceptance"
+close_form_r11_paths = "same_form_or_documented_equivalence_with_trade_conditions_and_closing_correction_priority"
+numeric_agreement = "never_establishes_equivalence"
+persisted = ["bar_class", "announced_on", "announcement_evidence_kind"]
+price_fields = "checked_by_bar_class_an_unexplained_missing_field_is_a_data_error"
+missing_close = "never_cancels_an_established_opening_trade"
+close_rejected_forms = ["single_venue", "with_extended_hours_trades", "quote_midpoint", "adjusted_price", "unknown"]
+volume = "regular_session_consolidated_volume"
+volume_scope_note = "a_source_can_count_trades_that_set_no_price"
+bar_classes = ["regular", "no_trade", "no_eligible_price"]
+regular_bar = "open_and_close_present_under_these_definitions"
+positive_volume_alone = "establishes_no_open_and_no_close"
+close_use = ["marks", "r11_planner_path", "r11_broker_path", "r11_independent_path"]
+verification = "dated_documentation_at_vintage_or_feed_acceptance_for_the_whole_history_range"
+unknown_or_incompatible = "reject"

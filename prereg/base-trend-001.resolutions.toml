@@ -1,0 +1,9 @@
+# base-trend-001.resolutions.toml
+# Factual resolutions of data flags and events (design A.10 and C.2).
+# This is the initial empty content, frozen at commit 1. The guard checks that
+# this file still starts with these bytes. Append each new [[entry]] at the end
+# only, in its own commit. Do not change the lines above the first entry.
+# A resolution cannot change a rule, a threshold or a check; such a change needs
+# a new linked registration with trial accounting.
+schema = "trada/prereg-resolutions/1"
+registration = "base-trend-001"
