@@ -348,8 +348,8 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 f"the scored window starts before the common warm-up ends: start {spec.start}, "
                 f"first eligible session {first_eligible} (T14)")
     targets = _decision_targets(history, prereg, spec, max_lookback)
-    if spec.initial_state is None and not targets:
-        raise BacktestError("insufficient history: no decision session after the common warm-up (T14)")
+    # After the eligibility check passes, an empty target schedule is a valid window
+    # that ends before its first monthly rebalance: the book stays in cash (T15, X1).
 
     if spec.initial_state is not None:
         state = spec.initial_state
