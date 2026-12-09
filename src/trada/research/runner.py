@@ -78,3 +78,59 @@ def run_synthetic_all(prereg: Prereg, limits: Limits, sizing, calendar: Exchange
                                        result.first_funding_failure is not None))
     selection = select_winner(outcomes)
     return {"reports": reports, "selection": selection}
+
+def read_snapshot(snapshot_dir: Path, calendar: ExchangeCalendar, *, cutoff: date) -> "History":
+    """Read a frozen research snapshot into a History, restricted to rows up to
+    ``cutoff`` (the train-only restriction of A.11 / T77)."""
+    import csv
+    from trada.data.bars import Bar, History
+    from trada.data.cache import BAR_COLUMNS, EVENT_COLUMNS, row_to_bar, rows_to_events
+    bars: dict[str, tuple[Bar, ...]] = {}
+    dividends: dict[str, tuple] = {}
+    splits: dict[str, tuple] = {}
+    terminations: dict[str, Any] = {}
+    bars_dir = snapshot_dir / "bars"
+    for path in sorted(bars_dir.glob("*.csv")):
+        symbol = path.stem
+        with path.open(newline="", encoding="utf-8") as handle:
+            rows = [dict(r) for r in csv.DictReader(handle)]
+        kept = [row_to_bar(r) for r in rows if r["date"] <= cutoff.isoformat()]
+        bars[symbol] = tuple(kept)
+    events_dir = snapshot_dir / "events"
+    for path in sorted(events_dir.glob("*.csv")):
+        symbol = path.stem
+        with path.open(newline="", encoding="utf-8") as handle:
+            rows = [dict(r) for r in csv.DictReader(handle)]
+        kept = [r for r in rows if r["ex_date"] <= cutoff.isoformat()]
+        divs, spl, terms = rows_to_events(symbol, kept)
+        dividends[symbol] = divs
+        splits[symbol] = spl
+        if terms:
+            terminations[symbol] = terms[0]
+    start = min((b[0].day for b in bars.values() if b), default=cutoff)
+    return History(calendar=calendar, start=start, bars=bars, dividends=dividends,
+                   splits=splits, terminations=terminations)
+
+
+def run_real_window(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
+                    snapshot_dir: Path, *, variant: int = 1) -> dict[str, Any]:
+    """The first training window only, the pair (1, 0), rows up to 2011-02-01."""
+    from datetime import date as _date
+    cutoff = _date(2011, 2, 1)
+    history = read_snapshot(snapshot_dir, calendar, cutoff=cutoff)
+    report = run_quality_checks(history, prereg.quality, required_start=history.start,
+                                required_end=cutoff)
+    if not report.ok:
+        from trada.backtest.engine import BacktestError
+        raise BacktestError(f"snapshot quality: {[i.detail for i in report.issues]}")
+    start = _date(2006, 2, 1)
+    params = prereg.variant_params(variant)
+    spec = RunSpec(start, cutoff, _param_schedule(prereg, start, params), (1, 0))
+    result = run_backtest(history, prereg, limits, sizing, spec)
+    bench = run_benchmark(history, prereg, sizing, start=start, end=cutoff, pair=(1, 0))
+    return build_report(result, bench, registration=prereg.id, registration_sha256=prereg.sha256,
+                        variant=variant, pair=(1, 0), source=prereg.data_source,
+                        start=start.isoformat(), end=cutoff.isoformat(),
+                        initial_equity=prereg.initial_equity_usd,
+                        costs_per_side_bps=prereg.costs.per_side * Decimal(10000),
+                        synthetic=False)

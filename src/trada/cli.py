@@ -353,7 +353,31 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         for error in result.errors:
             _err(f"guard: {error}")
         return ExitCode.USAGE
-    _err("real-data run authorized; the snapshot runner is wired in trada-0005")
+    # The guard authorized the run. Write run_started before the engine computes,
+    # and run_completed before the output (A.11).
+    from trada.clock import SystemClock
+    from trada.research.ledger import Ledger
+    from trada.canonical import hash_canonical
+    ledger = Ledger(research_dir, SystemClock())
+    started = ledger.append("run_started", {"registration": prereg.id, "window": args.window,
+                                            "pair": list(pair), "variant": args.variant})
+    try:
+        report = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir)
+    except Exception as exc:
+        ledger.append("run_failed", {"error": str(exc)})
+        _err(f"data error: {exc}")
+        return ExitCode.DATA
+    report["ledger"] = {"sequence": started["seq"], "head": started["hash"]}
+    completed = ledger.append("run_completed", {"report_digest": hash_canonical(report)})
+    report["ledger"]["head"] = completed["hash"]
+    reports_dir = Path(research_dir) / "reports" / str(started["seq"])
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / "report.json").write_text(canonical_dumps(report), encoding="utf-8")
+    if args.json:
+        _out(canonical_dumps(report))
+    else:
+        from trada.backtest.report import render_text
+        _out(render_text(report))
     return ExitCode.OK
 
 

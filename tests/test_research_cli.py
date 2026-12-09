@@ -117,3 +117,104 @@ def test_t52_guard_refuses_without_build_and_vintage(tmp_path):
                                 window="train-1", pair=(1, 0))
     assert not result.ok
     assert result.errors
+
+def _complete_scenario(tmp_path):
+    """A temp git repo with a consistent approval, build, vintage, snapshot, ledger."""
+    import hashlib
+    from trada.canonical import hash_canonical
+    from trada.data.cache import GenerationMeta, write_generation
+    from trada.research.guard import settings_digest, source_tree_digest
+    from trada.research.ledger import init_ledger
+    from trada.prereg import load_registration
+    import trada
+    repo = tmp_path / "repo"
+    (repo / "prereg").mkdir(parents=True)
+    for name in ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml"):
+        (repo / "prereg" / name).write_bytes((REPO / "prereg" / name).read_bytes())
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "proposal"], cwd=repo, check=True)
+    proposal = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                              text=True, check=True).stdout.strip()
+    def sha(name):
+        return hashlib.sha256((repo / "prereg" / name).read_bytes()).hexdigest()
+    approval = (repo / "prereg" / "base-trend-001.approval.toml")
+    approval.write_text(
+        'schema = "trada/prereg-approval/1"\nregistration = "base-trend-001"\n'
+        f'proposal_commit = "{proposal}"\n'
+        f'registration_sha256 = "{sha("base-trend-001.toml")}"\n'
+        f'evidence_sha256 = "{sha("base-trend-001.evidence.md")}"\n'
+        f'resolutions_initial_sha256 = "{sha("base-trend-001.resolutions.toml")}"\n'
+        'approved_by = "irbux"\napproved_on = "2026-12-09"\ngate = "test"\n')
+    p = load_registration(repo / "prereg" / "base-trend-001.toml")
+    package_dir = Path(trada.__file__).resolve().parent
+    # Build a snapshot from synthetic data.
+    research = tmp_path / "research"
+    symbols = list(p.symbols)
+    fixture = {"schema": "trada/synthetic/1", "seed": 3, "symbols": symbols,
+               "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
+    from trada.data.synthetic import build_synthetic_history
+    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2011, 2, 1))
+    cache = tmp_path / "cache"
+    meta = GenerationMeta("eodhd", p.data_plan, "2026-12-08", "2026-12-09T00:00:00Z",
+                          "2011-02-01", "XNYS", 1, CAL.sha256)
+    manifest = write_generation(cache, "g1", meta, bars=hist.bars)
+    snap = research / "snapshots" / "vintage-1"
+    snap.mkdir(parents=True)
+    gen = cache / "v1" / "eodhd" / "generations" / "g1"
+    import shutil
+    shutil.copytree(gen / "bars", snap / "bars")
+    shutil.copytree(gen / "events", snap / "events")
+    shutil.copy(gen / "manifest.json", snap / "manifest.json")
+    shutil.copy(REPO / "src" / "trada" / "data" / "calendars" / "xnys-v1.json", snap / "calendar.json")
+    snap_digest = hash_canonical({"generation_digest": manifest["generation_digest"],
+                                  "calendar_sha256": CAL.sha256})
+    clock = FixedClock(NOW)
+    genesis = init_ledger(research, clock, p.id, p.sha256)
+    build = (repo / "prereg" / "base-trend-001.build.toml")
+    build.write_text(
+        'schema = "trada/prereg-build/1"\nregistration = "base-trend-001"\n'
+        f'code_commit = "{proposal}"\n'
+        f'source_tree_digest = "{source_tree_digest(package_dir)}"\n'
+        f'settings_digest = "{settings_digest(p)}"\n'
+        'review_references = ["qa"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-09"\n')
+    vintages = (repo / "prereg" / "base-trend-001.vintages.toml")
+    vintages.write_text(
+        'schema = "trada/prereg-vintages/1"\nregistration = "base-trend-001"\n'
+        '[[entry]]\nnumber = 1\n'
+        f'snapshot_digest = "{snap_digest}"\nsource = "eodhd"\nplan = "{p.data_plan}"\n'
+        'schema = "trada/price-cache/1"\nretrieval_time = "2026-12-09T00:00:00Z"\n'
+        f'calendar_hash = "{CAL.sha256}"\nscope = "train-1"\n'
+        f'ledger_identity = "{genesis["hash"]}"\nacceptance_report_digest = "sha256:acc"\n'
+        'accepted_by = "irbux"\naccepted_on = "2026-12-09"\nreason = "first vintage"\n')
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "approval build vintage"], cwd=repo, check=True)
+    return repo, research, p
+
+
+def test_t52_guard_passes_complete_scenario(tmp_path):
+    from trada.config import load_limits
+    from trada.research.guard import authorize_real_run
+    import trada
+    repo, research, p = _complete_scenario(tmp_path)
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    from trada.config import SizingConfig
+    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
+                          p.sizing.share_mode, p.sizing.quantity_step)
+    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
+                                sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
+                                calendar=CAL, research_dir=research,
+                                package_dir=Path(trada.__file__).resolve().parent,
+                                window="train-1", pair=(1, 0))
+    assert result.ok, result.errors
+
+
+def test_t77_real_window_has_no_later_rows(tmp_path):
+    from trada.research.runner import read_snapshot
+    repo, research, p = _complete_scenario(tmp_path)
+    snap = research / "snapshots" / "vintage-1"
+    hist = read_snapshot(snap, CAL, cutoff=date(2011, 2, 1))
+    for symbol in hist.symbols:
+        assert all(b.day <= date(2011, 2, 1) for b in hist.bars_of(symbol))
