@@ -3,7 +3,6 @@
 .venv
 .tmp
 .env*
-config/
 var/
 **/__pycache__
 **/*.pyc

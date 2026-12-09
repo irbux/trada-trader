@@ -1,4 +1,5 @@
-# Image with code and tests only. Config, state and keys come in at `docker run`.
+# Image with code, tests and the shipped paper-mode config. Runtime state and keys
+# come in at `docker run`; no secret is baked in.
 FROM python:3.12-slim-bookworm AS build
 WORKDIR /build
 COPY pyproject.toml README.md ./
