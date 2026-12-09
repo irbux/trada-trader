@@ -54,23 +54,25 @@ def verify_field_definitions(doc: FieldDoc, field_definitions: dict[str, Any]) -
 def run_acceptance(history: History, thresholds: QualityThresholds, *,
                    required_start: date, required_end: date,
                    field_doc: FieldDoc, field_definitions: dict[str, Any],
-                   seal_after: date = SEAL_AFTER) -> dict[str, Any]:
+                   seal_after: date = SEAL_AFTER) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return (visible report, sealed detail). The visible report holds no count,
+    date, symbol or diagnostic for a session after the seal; the later detail is a
+    separate artifact whose digest the ledger records (A.11, R6/S12)."""
     verify_field_definitions(field_doc, field_definitions)
     report = run_quality_checks(history, thresholds, required_start=required_start,
                                 required_end=required_end)
     visible = [i.to_data() for i in report.issues if i.day is None or i.day <= seal_after]
     sealed = [i.to_data() for i in report.issues if i.day is not None and i.day > seal_after]
     sealed_digest = hash_canonical(sealed)
-    return {
+    visible_report = {
         "schema": "trada/acceptance/1",
         "field_definitions_ok": report.field_definitions_ok,
         "field_document": {"sha256": field_doc.document_sha256, "date": field_doc.document_date,
                            "close_form": field_doc.close_form},
         "visible_issues": visible,
         "visible_count": len(visible),
-        "sealed_count": len(sealed),
-        "sealed_digest": sealed_digest,
-        "sealed_detail": sealed,
         "later_sessions": "sealed",
+        "sealed_digest": sealed_digest,
         "unknown_distribution_count": report.unknown_distribution_count,
     }
+    return visible_report, sealed

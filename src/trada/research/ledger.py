@@ -69,35 +69,42 @@ class Ledger:
         return records[0]["hash"] if records else None
 
     def append(self, record_type: str, data: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock():
+            return self._append_locked(record_type, data)
+
+    def _append_locked(self, record_type: str, data: Mapping[str, Any]) -> dict[str, Any]:
         if record_type not in RECORD_TYPES:
             raise LedgerError(f"unknown ledger record type {record_type!r}")
         payload = to_jsonable(dict(data))
-        with self._lock():
-            records = self.records()
-            if records:
-                last = records[-1]
-                seq, prev_hash, last_ts = last["seq"] + 1, last["hash"], last["ts"]
-            else:
-                seq, prev_hash, last_ts = 1, GENESIS_HASH, None
-            now = self.clock.now()
-            if last_ts is not None and now < parse_ts(last_ts):
-                now = parse_ts(last_ts)
-            record = {"v": LEDGER_VERSION, "seq": seq, "ts": format_ts(now),
-                      "type": record_type, "data": payload, "prev_hash": prev_hash}
-            record["hash"] = record_hash(record)
-            line = (canonical_dumps(record) + "\n").encode("utf-8")
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-            try:
-                view = memoryview(line)
-                while view:
-                    view = view[os.write(fd, view):]
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        records = self.records()
+        if records:
+            last = records[-1]
+            seq, prev_hash, last_ts = last["seq"] + 1, last["hash"], last["ts"]
+        else:
+            seq, prev_hash, last_ts = 1, GENESIS_HASH, None
+        now = self.clock.now()
+        if last_ts is not None and now < parse_ts(last_ts):
+            now = parse_ts(last_ts)
+        record = {"v": LEDGER_VERSION, "seq": seq, "ts": format_ts(now),
+                  "type": record_type, "data": payload, "prev_hash": prev_hash}
+        record["hash"] = record_hash(record)
+        line = (canonical_dumps(record) + "\n").encode("utf-8")
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            view = memoryview(line)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         return record
 
     def verify(self) -> tuple[bool, str]:
         records = self.records()
+        if not records:
+            return False, "the ledger is empty (no genesis record)"
+        if records[0]["type"] != "genesis":
+            return False, "the first ledger record is not genesis"
         prev_hash = GENESIS_HASH
         prev_seq = 0
         for record in records:
@@ -112,12 +119,44 @@ class Ledger:
             prev_hash, prev_seq = record["hash"], record["seq"]
         return True, ""
 
+    def verify_reports(self, reports_dir: str | Path) -> tuple[bool, str]:
+        """Compare the reports on disk with the run_completed records (R17, T56).
+
+        Every run_completed needs a report whose digest matches; a report with no
+        run_completed record is an orphan and fails the check."""
+        reports = Path(reports_dir)
+        completed: dict[int, str] = {}
+        started: set[int] = set()
+        for record in self.records():
+            if record["type"] == "run_started":
+                started.add(record["seq"])
+            elif record["type"] == "run_completed":
+                seq = record["data"].get("sequence")
+                digest = record["data"].get("report_digest")
+                if seq is None or digest is None:
+                    return False, f"seq {record['seq']}: run_completed lacks sequence or digest"
+                completed[int(seq)] = digest
+        for seq, digest in completed.items():
+            path = reports / str(seq) / "report.json"
+            if not path.is_file():
+                return False, f"run {seq} completed but its report is missing"
+            actual = hash_canonical(json.loads(path.read_text("utf-8")))
+            if actual != digest:
+                return False, f"run {seq}: the report digest differs from the ledger"
+        if reports.is_dir():
+            for child in reports.iterdir():
+                if child.is_dir() and child.name.isdigit() and int(child.name) not in completed:
+                    if (child / "report.json").is_file():
+                        return False, f"orphan report {child.name} has no run_completed record"
+        return True, ""
+
 
 def init_ledger(research_dir: str | Path, clock: Clock, registration: str,
                 registration_sha256: str) -> dict[str, Any]:
-    """Start the run ledger one time (the owner). The genesis hash is the identity."""
+    """Start the run ledger one time (the owner), under one lock (R17)."""
     ledger = Ledger(research_dir, clock)
-    if ledger.records():
-        raise LedgerError("the ledger already exists")
-    return ledger.append("genesis", {"registration": registration,
-                                     "registration_sha256": registration_sha256})
+    with ledger._lock():
+        if ledger.records():
+            raise LedgerError("the ledger already exists")
+        return ledger._append_locked("genesis", {"registration": registration,
+                                                 "registration_sha256": registration_sha256})

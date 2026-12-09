@@ -111,12 +111,14 @@ def test_t58_sealing_hides_later_detail():
             price = D(160)  # later flag (sealed)
         bars.append(regular_bar(day, price, price, price, price))
     hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars)})
-    report = run_acceptance(hist, p.quality, required_start=days[0], required_end=days[-1],
-                            field_doc=_field_doc(), field_definitions=p.field_definitions)
+    report, sealed = run_acceptance(hist, p.quality, required_start=days[0], required_end=days[-1],
+                                    field_doc=_field_doc(), field_definitions=p.field_definitions)
     assert all(i["day"] is None or i["day"] <= "2011-02-01" for i in report["visible_issues"])
-    assert report["sealed_count"] >= 1
+    # The visible report holds no later count, date or detail (R6/S12).
+    assert "sealed_count" not in report and "sealed_detail" not in report
     assert report["later_sessions"] == "sealed"
-    assert any(i["day"] > "2011-02-01" for i in report["sealed_detail"])
+    assert any(i["day"] > "2011-02-01" for i in sealed)
+    assert report["sealed_digest"]
 
 
 def test_t94_unknown_close_form_rejected():

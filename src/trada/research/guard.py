@@ -1,12 +1,15 @@
 """The one real-data guard (design C.8, A.11).
 
 Only this function authorizes a real-data run and opens a research snapshot.
-It checks the 8 conditions of C.8. If any is false, the command exits with code
-64 and prints no result. Synthetic runs never call the guard.
+It checks the 8 conditions of C.8 and binds the run to one immutable input: the
+authorized registration, the reviewed code and effective settings, the
+checksummed snapshot files, the accepted report and the ordered ledger records.
+If any condition is false, the command exits with code 64 and prints no result.
 """
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,10 +17,12 @@ from typing import Any
 
 from trada.canonical import hash_canonical, sha256_hex
 from trada.config import Limits, SizingConfig
+from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_content_digest,
+                              event_content_digest, generation_digest, _read_csv)
 from trada.data.calendar import ExchangeCalendar
 from trada.prereg import (Approval, Prereg, VintagesFile, check_fold_dates, check_limits_and_sizing,
                           load_approval, load_build, load_registration, load_resolutions,
-                          load_vintages, evidence_sha256)
+                          load_vintages)
 
 
 class GuardError(ValueError):
@@ -30,6 +35,9 @@ class GuardResult:
     errors: tuple[str, ...]
     vintage: Any = None
     snapshot_dir: Path | None = None
+    registration: Prereg | None = None
+    files: tuple[dict, ...] = ()
+    acceptance_report_digest: str | None = None
 
 
 def _git(repo_dir: Path, *args: str) -> str:
@@ -53,34 +61,90 @@ def _is_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
     return result.returncode == 0
 
 
+def _added_commit(repo_dir: Path, rel_path: str) -> str:
+    out = _git(repo_dir, "log", "--diff-filter=A", "--format=%H", "--", rel_path)
+    lines = [l for l in out.splitlines() if l]
+    if not lines:
+        raise GuardError(f"{rel_path} is not committed")
+    return lines[-1]
+
+
 def source_tree_digest(package_dir: str | Path) -> str:
-    """The digest of the running source tree (the package .py files)."""
+    """The digest of the running source tree, including the data adapter (S3)."""
     base = Path(package_dir)
     entries = []
     for path in sorted(base.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
         entries.append({"path": str(path.relative_to(base)), "sha256": sha256_hex(path.read_bytes())})
+    fetch_dir = base.parent / "trada_fetch"
+    if fetch_dir.is_dir():
+        for path in sorted(fetch_dir.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            entries.append({"path": "trada_fetch/" + str(path.relative_to(fetch_dir)),
+                            "sha256": sha256_hex(path.read_bytes())})
     return hash_canonical(entries)
 
 
-def settings_digest(prereg: Prereg) -> str:
-    """The digest of the effective execution settings (design A.10 run identity)."""
+def settings_digest(prereg: Prereg, limits: Limits | None = None,
+                    sizing_config: SizingConfig | None = None) -> str:
+    """The digest of the effective execution settings the engine uses (A.10, S4)."""
     raw = prereg.raw
-    return hash_canonical({k: raw[k] for k in ("limits", "sizing", "costs", "fees",
-                                               "account", "schedule", "execution")})
+    limits_section: dict[str, Any] = dict(raw["limits"])
+    if limits is not None:
+        for key in limits_section:
+            if hasattr(limits, key):
+                value = getattr(limits, key)
+                limits_section[key] = str(value) if not isinstance(value, (tuple, list, int)) else value
+    sizing_section: dict[str, Any] = dict(raw["sizing"])
+    if sizing_config is not None:
+        for key in ("headroom", "rebalance_band", "min_order_notional_usd", "share_mode", "quantity_step"):
+            value = getattr(sizing_config, key)
+            sizing_section[key] = str(value) if not isinstance(value, str) else value
+    return hash_canonical({"limits": limits_section, "sizing": sizing_section,
+                           "costs": raw["costs"], "fees": raw["fees"], "account": raw["account"],
+                           "schedule": raw["schedule"], "execution": raw["execution"]})
 
 
-def _snapshot_digest(snapshot_dir: Path) -> str:
-    import json
+def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalendar
+                     ) -> tuple[list[dict], str]:
+    """Recompute the manifest, calendar, file set and every file digest (R4/S3)."""
     manifest = json.loads((snapshot_dir / "manifest.json").read_text("utf-8"))
+    if generation_digest(manifest) != manifest.get("generation_digest"):
+        raise GuardError("the snapshot generation digest does not match the manifest")
     calendar_hash = sha256_hex((snapshot_dir / "calendar.json").read_bytes())
-    return hash_canonical({"generation_digest": manifest["generation_digest"],
-                           "calendar_sha256": calendar_hash})
+    if calendar_hash != vintage.calendar_hash or calendar_hash != calendar.sha256:
+        raise GuardError("the snapshot calendar hash differs from the vintage")
+    listed = {(e["symbol"], e["kind"]) for e in manifest["files"]}
+    present = set()
+    for kind in ("bars", "events"):
+        for path in (snapshot_dir / kind).glob("*.csv"):
+            present.add((path.stem, kind))
+    if present != listed:
+        raise GuardError("the snapshot file set differs from the manifest")
+    for entry in manifest["files"]:
+        symbol, kind = entry["symbol"], entry["kind"]
+        path = snapshot_dir / kind / f"{symbol}.csv"
+        raw = path.read_bytes()
+        if sha256_hex(raw) != entry["sha256"]:
+            raise GuardError(f"{symbol} {kind}: file digest does not match the manifest")
+        columns = BAR_COLUMNS if kind == "bars" else EVENT_COLUMNS
+        rows = _read_csv(path, columns)
+        content = bar_content_digest(rows) if kind == "bars" else event_content_digest(rows)
+        if content != entry["content_digest"]:
+            raise GuardError(f"{symbol} {kind}: content digest does not match the manifest")
+        if len(rows) != entry["row_count"]:
+            raise GuardError(f"{symbol} {kind}: row count differs from the manifest")
+    snap_digest = hash_canonical({"generation_digest": manifest["generation_digest"],
+                                  "calendar_sha256": calendar_hash})
+    if snap_digest != vintage.snapshot_digest:
+        raise GuardError("the snapshot digest differs from the vintage entry")
+    return manifest["files"], snap_digest
 
 
 def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
-                       limits: Limits, sizing_config: SizingConfig,
+                       limits: Limits, sizing_config: SizingConfig | None,
                        allowed_symbols: tuple[str, ...], calendar: ExchangeCalendar,
                        research_dir: str | Path, package_dir: str | Path,
                        window: str, pair: tuple[int, int]) -> GuardResult:
@@ -94,7 +158,8 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
     resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
 
     # 1. The 3 files are committed and unchanged; the approval names their hashes
-    #    and comes after the proposal commit.
+    #    and comes after the proposal commit. The approval, build and vintage are
+    #    committed authorizations in the required order (R5/S3).
     head = ""
     try:
         head = _git(repo, "rev-parse", "HEAD")
@@ -110,34 +175,47 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
             working = sha256_hex((pdir / name).read_bytes())
             if working != expected:
                 errors.append(f"{name} differs from the approved hash")
-        initial_path = pdir / "base-trend-001.resolutions.toml"
-        if not initial_path.read_bytes().startswith(resolutions.initial_bytes):
+        # The resolutions file still starts with its committed initial content.
+        initial_at_proposal = _git_bytes(repo, "show",
+                                         f"{approval.proposal_commit}:prereg/base-trend-001.resolutions.toml")
+        if not (pdir / "base-trend-001.resolutions.toml").read_bytes().startswith(initial_at_proposal):
             errors.append("the resolutions file no longer starts with its initial content")
+        approval_commit = _added_commit(repo, "prereg/base-trend-001.approval.toml")
+        if not _is_ancestor(repo, approval.proposal_commit, approval_commit):
+            errors.append("the approval commit does not follow the proposal commit")
     except GuardError as exc:
         errors.append(str(exc))
+        approval_commit = None
 
     # 2. Each later resolution entry meets the rules of C.2.
     for entry in resolutions.entries:
         if not entry.valid():
             errors.append(f"resolution {entry.record_digest} is not valid")
 
-    # 3. The running source tree and settings digest equal the newest build entry.
+    # 3. The running source tree and effective settings equal the newest build entry.
+    build_commit = None
     try:
         build = load_build(pdir / "base-trend-001.build.toml")
         if source_tree_digest(package_dir) != build.source_tree_digest:
             errors.append("the running source tree differs from the reviewed build")
-        if settings_digest(prereg) != build.settings_digest:
+        if settings_digest(prereg, limits, sizing_config) != build.settings_digest:
             errors.append("the effective settings differ from the reviewed build")
         if not _is_ancestor(repo, build.code_commit, head):
             errors.append("the reviewed code commit is not in the history")
+        build_commit = _added_commit(repo, "prereg/base-trend-001.build.toml")
+        if approval_commit and not _is_ancestor(repo, approval_commit, build_commit):
+            errors.append("the build authorization does not follow the approval commit")
     except (GuardError, FileNotFoundError, OSError) as exc:
         errors.append(f"build authorization missing or invalid: {exc}")
 
     # 4. The registered limits and sizing equal the loaded config.
-    try:
-        check_limits_and_sizing(prereg, limits, sizing_config, allowed_symbols)
-    except Exception as exc:
-        errors.append(str(exc))
+    if sizing_config is None:
+        errors.append("the config supplies no [sizing] table; the registered sizing is required")
+    else:
+        try:
+            check_limits_and_sizing(prereg, limits, sizing_config, allowed_symbols)
+        except Exception as exc:
+            errors.append(str(exc))
 
     # 5. The fold dates equal the calendar dates.
     try:
@@ -145,10 +223,12 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
     except Exception as exc:
         errors.append(str(exc))
 
-    # 6. The snapshot has the digest of the newest vintage entry; its scope permits
-    #    the window; all file digests are correct.
+    # 6. The snapshot has the digest of the newest vintage entry, its scope permits
+    #    the window, all file digests are correct, and the acceptance report matches.
     vintage = None
     snapshot_dir = None
+    files: tuple[dict, ...] = ()
+    acceptance_digest = None
     try:
         vintages = load_vintages(pdir / "base-trend-001.vintages.toml")
         vintage = vintages.newest
@@ -161,16 +241,25 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
             if not snapshot_dir.is_dir():
                 errors.append("the research snapshot is missing")
             else:
-                if _snapshot_digest(snapshot_dir) != vintage.snapshot_digest:
-                    errors.append("the snapshot digest differs from the vintage entry")
-                if vintage.calendar_hash != calendar.sha256:
-                    errors.append("the vintage calendar hash differs")
+                verified_files, _ = _verify_snapshot(snapshot_dir, vintage, calendar)
+                files = tuple(verified_files)
+                acceptance_path = research / "acceptance" / f"vintage-{vintage.number}" / "report.json"
+                if not acceptance_path.is_file():
+                    errors.append("the acceptance report is missing")
+                else:
+                    acceptance_digest = hash_canonical(json.loads(acceptance_path.read_text("utf-8")))
+                    if acceptance_digest != vintage.acceptance_report_digest:
+                        errors.append("the acceptance report digest differs from the vintage entry")
+            vintage_commit = _added_commit(repo, "prereg/base-trend-001.vintages.toml")
+            if build_commit and not _is_ancestor(repo, build_commit, vintage_commit):
+                errors.append("the vintage acceptance does not follow the build authorization")
     except (GuardError, FileNotFoundError, OSError) as exc:
         errors.append(f"vintage check failed: {exc}")
 
     # 7. Quality checks for the window are run by the caller on the snapshot rows.
 
-    # 8. The ledger chain is intact and its identity equals the vintage entry.
+    # 8. The ledger chain is intact, its identity equals the vintage entry, and the
+    #    vintage acceptance is recorded (R17/S3).
     try:
         from trada.research.ledger import Ledger
         from trada.clock import SystemClock
@@ -180,7 +269,12 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
             errors.append(f"the ledger chain is broken: {detail}")
         if vintage is not None and ledger.identity() != vintage.ledger_identity:
             errors.append("the ledger identity differs from the vintage entry")
+        if vintage is not None and not any(
+                r["type"] == "vintage_accepted" and r["data"].get("number") == vintage.number
+                for r in ledger.records()):
+            errors.append("the ledger has no vintage_accepted record for this vintage")
     except Exception as exc:
         errors.append(f"ledger check failed: {exc}")
 
-    return GuardResult(not errors, tuple(errors), vintage, snapshot_dir)
+    return GuardResult(not errors, tuple(errors), vintage, snapshot_dir, prereg, files,
+                       acceptance_digest)

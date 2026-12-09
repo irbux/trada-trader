@@ -11,6 +11,7 @@ from typing import Any, NoReturn, Sequence
 
 from trada import __version__
 from trada.alerts import LogAlertSink
+from trada.backtest.engine import BacktestError
 from trada.broker import make_broker
 from trada.canonical import canonical_dumps
 from trada.certificate import basic_certificate_check
@@ -19,6 +20,7 @@ from trada.config import ConfigError, TradaConfig, load_config, load_limits
 from trada.journal import Journal, verify
 from trada.killswitch import KillSwitchError, engage, is_engaged, release
 from trada.models import ExitCode, Mode
+from trada.prereg import PreregError
 from trada.session import SessionResult, SessionRunner
 from trada.signals import FileSignalSource, NullOverlay, SessionInputsFile, StaticMarketData
 from trada.state import StateDir, StateDirMissing, StateLocked
@@ -294,10 +296,43 @@ def _parse_pair(text: str) -> tuple[int, int]:
         raise UsageError("--pair must be two integers") from exc
 
 
+def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_config,
+                  package_dir, window, pair, snapshot_digest) -> dict:
+    from trada.research.guard import settings_digest, source_tree_digest
+    from trada.canonical import hash_canonical
+    body = {
+        "registration": prereg.id,
+        "registration_sha256": prereg.sha256,
+        "approval_sha256": approval.sha256,
+        "build_sha256": build.sha256,
+        "registration_commit": approval.proposal_commit,
+        "code_commit": build.code_commit,
+        "strategy": dict(prereg.raw["strategy"]),
+        "grid_order": [list(g) for g in prereg.grid_order],
+        "window": window,
+        "pair": list(pair),
+        "settings_digest": settings_digest(prereg, limits, sizing_config),
+        "share_mode": prereg.sizing.share_mode,
+        "quantity_step": str(prereg.sizing.quantity_step),
+        "field_definitions_digest": hash_canonical(prereg.field_definitions),
+        "universe": list(prereg.symbols),
+        "benchmark": prereg.benchmark,
+        "risk_free_proxy": prereg.risk_free_proxy,
+        "calendar": {"name": calendar.name, "version": calendar.version, "sha256": calendar.sha256},
+        "vintage": vintage.number,
+        "snapshot_digest": snapshot_digest,
+        "source": prereg.data_source,
+        "source_tree_digest": source_tree_digest(package_dir),
+    }
+    body["hash"] = hash_canonical(body)
+    return body
+
+
 def cmd_backtest(args: argparse.Namespace) -> int:
     from datetime import date as _date
-    from trada.prereg import load_registration, check_calendar
+    from trada.prereg import load_registration, load_resolutions, check_calendar
     from trada.research import runner
+    from trada.backtest.engine import BacktestError
 
     config = _config(args)
     limits, _ = load_limits(config.limits_path)
@@ -333,18 +368,23 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             _out(render_text(report))
         return ExitCode.OK
 
-    # Real data: only train-1 and the pair (1, 0), through the guard.
+    # Real data: only train-1 and the pair (1, 0), through the guard. No date overrides.
     if pair != (1, 0):
         _err("refused: real data allows only the pair (1, 0)")
+        return ExitCode.USAGE
+    if args.start or args.end:
+        _err("refused: real data takes no date options; the window is registered")
         return ExitCode.USAGE
     research_dir = os.environ.get("TRADA_RESEARCH_DIR")
     if not research_dir:
         _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
         return ExitCode.USAGE
     from trada.research.guard import authorize_real_run
+    from trada.prereg import load_approval, load_build
     import trada as _trada
     package_dir = Path(_trada.__file__).resolve().parent
-    result = authorize_real_run(repo_dir=Path.cwd(), prereg_dir=Path(args.prereg).parent,
+    prereg_dir = Path(args.prereg).parent
+    result = authorize_real_run(repo_dir=Path.cwd(), prereg_dir=prereg_dir,
                                 limits=limits, sizing_config=config.sizing,
                                 allowed_symbols=limits.allowed_symbols, calendar=calendar,
                                 research_dir=research_dir, package_dir=package_dir,
@@ -353,31 +393,51 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         for error in result.errors:
             _err(f"guard: {error}")
         return ExitCode.USAGE
-    # The guard authorized the run. Write run_started before the engine computes,
-    # and run_completed before the output (A.11).
+    # The guard authorized the run: use the registration it verified throughout (R3).
+    prereg = result.registration
+    vintage = result.vintage
+    approval = load_approval(prereg_dir / "base-trend-001.approval.toml")
+    build = load_build(prereg_dir / "base-trend-001.build.toml")
+    resolutions = load_resolutions(prereg_dir / "base-trend-001.resolutions.toml").entries
+    identity = _run_identity(prereg, approval, build, vintage, calendar, limits, config.sizing,
+                             package_dir, args.window, pair, vintage.snapshot_digest)
     from trada.clock import SystemClock
     from trada.research.ledger import Ledger
     from trada.canonical import hash_canonical
     ledger = Ledger(research_dir, SystemClock())
-    started = ledger.append("run_started", {"registration": prereg.id, "window": args.window,
-                                            "pair": list(pair), "variant": args.variant})
-    try:
-        report = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir)
-    except Exception as exc:
-        ledger.append("run_failed", {"error": str(exc)})
-        _err(f"data error: {exc}")
-        return ExitCode.DATA
-    report["ledger"] = {"sequence": started["seq"], "head": started["hash"]}
-    completed = ledger.append("run_completed", {"report_digest": hash_canonical(report)})
-    report["ledger"]["head"] = completed["hash"]
-    reports_dir = Path(research_dir) / "reports" / str(started["seq"])
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    (reports_dir / "report.json").write_text(canonical_dumps(report), encoding="utf-8")
-    if args.json:
-        _out(canonical_dumps(report))
-    else:
-        from trada.backtest.report import render_text
-        _out(render_text(report))
+    variants = list(range(1, prereg.trials + 1)) if args.variant == "all" else [int(args.variant)]
+    from trada.backtest.report import render_text
+    for variant in variants:
+        run_identity = {**identity, "variant": variant}
+        run_identity["hash"] = hash_canonical({k: v for k, v in run_identity.items() if k != "hash"})
+        started = ledger.append("run_started", {"identity": run_identity, "variant": variant,
+                                                "window": args.window, "pair": list(pair)})
+        seq = started["seq"]
+        reports_dir = Path(research_dir) / "reports" / str(seq)
+        try:
+            report = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir,
+                                            variant=variant, resolutions=resolutions,
+                                            files=list(result.files))
+            report["identity"] = run_identity
+            report["vintage"] = vintage.number
+            report["snapshot_digest"] = vintage.snapshot_digest
+            report["retrieval_time"] = vintage.retrieval_time
+            # Digest the exact immutable report; the completion receipt is separate (R9/S11).
+            report_digest = hash_canonical(report)
+            if reports_dir.exists():
+                raise RuntimeError(f"report directory {reports_dir} already exists; no overwrite")
+            reports_dir.mkdir(parents=True)
+            (reports_dir / "report.json").write_text(canonical_dumps(report), encoding="utf-8")
+            completed = ledger.append("run_completed", {"sequence": seq, "report_digest": report_digest})
+        except Exception as exc:
+            ledger.append("run_failed", {"sequence": seq, "error": str(exc)})
+            _err(f"run failed: {exc}")
+            return ExitCode.DATA if isinstance(exc, BacktestError) else ExitCode.INTERNAL
+        display = {**report, "ledger": {"sequence": seq, "head": completed["hash"]}}
+        if args.json:
+            _out(canonical_dumps(display))
+        else:
+            _out(render_text(display))
     return ExitCode.OK
 
 
@@ -400,6 +460,10 @@ def cmd_research(args: argparse.Namespace) -> int:
     ok, detail = ledger.verify()
     if not ok:
         _err(f"ledger FAILED: {detail}")
+        return ExitCode.JOURNAL_INVALID
+    reports_ok, reports_detail = ledger.verify_reports(Path(research_dir) / "reports")
+    if not reports_ok:
+        _err(f"ledger reports FAILED: {reports_detail}")
         return ExitCode.JOURNAL_INVALID
     head = ledger.head()
     _out(f"ok: {len(ledger.records())} records, head {head['hash'] if head else None}")
@@ -436,6 +500,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (UsageError, ConfigError) as exc:
         _err(f"error: {exc}")
         return int(ExitCode.USAGE)
+    except PreregError as exc:
+        _err(f"registration error: {exc}")
+        return int(ExitCode.USAGE)
+    except BacktestError as exc:
+        _err(f"data error: {exc}")
+        return int(ExitCode.DATA)
     except StateDirMissing as exc:
         _err(f"error: {exc}")
         return int(ExitCode.STATE_DIR)
