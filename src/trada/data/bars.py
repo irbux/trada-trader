@@ -81,14 +81,22 @@ def total_return_series(bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
 
 
 class HistoryView:
-    """Bars and the index up to ``decision_session`` only. No volume (C.1, D.1)."""
+    """Bars and the index up to ``decision_session`` only. No volume (C.1, D.1).
+
+    ``anchor`` is the calendar month-end before the execution month (A.1, D.6);
+    ``terminated`` holds the symbols with a documented termination known by the
+    decision session. Both come from the shared calendar rule, not the strategy.
+    """
 
     def __init__(self, *, decision_session: date, symbols: tuple[str, ...],
                  axis: tuple[date, ...], dates_by_symbol: Mapping[str, tuple[date, ...]],
                  closes: Mapping[str, tuple[Decimal, ...]],
-                 returns: Mapping[str, tuple[Decimal, ...]]) -> None:
+                 returns: Mapping[str, tuple[Decimal, ...]],
+                 anchor: date | None, terminated: frozenset[str]) -> None:
         self.decision_session = decision_session
         self.symbols = symbols
+        self.anchor = anchor
+        self.terminated = terminated
         self._axis = axis
         self._dates = dict(dates_by_symbol)
         self._closes = dict(closes)
@@ -142,10 +150,21 @@ class History:
                 break
         return None
 
-    def as_of(self, decision_session: date, symbols: tuple[str, ...] | None = None) -> HistoryView:
-        """Build a view with bars and events up to ``decision_session`` only (D.1)."""
+    def as_of(self, decision_session: date, symbols: tuple[str, ...] | None = None,
+              for_session: date | None = None) -> HistoryView:
+        """Build a view with bars and events up to ``decision_session`` only (D.1).
+
+        The anchor is the calendar month-end before the month of ``for_session``
+        (the execution session, defaulting to the session after the decision). A
+        symbol with a documented termination on or before the decision is marked
+        terminated so the strategy gives it weight 0 (A.1, D.6).
+        """
         chosen = symbols if symbols is not None else self.symbols
         axis = self.calendar.sessions_between(self.start, decision_session)
+        execution = for_session if for_session is not None else self.calendar.session_after(decision_session)
+        anchor = self.calendar.anchor_session(execution) if execution is not None else None
+        terminated = frozenset(s for s in chosen
+                               if s in self.terminations and self.terminations[s].day <= decision_session)
         dates_by: dict[str, tuple[date, ...]] = {}
         closes: dict[str, tuple[Decimal, ...]] = {}
         returns: dict[str, tuple[Decimal, ...]] = {}
@@ -157,7 +176,8 @@ class History:
             closes[symbol] = tuple((b.close if b.close is not None else ZERO) for b in bars)
             returns[symbol] = total_return_series(bars, divs, spl)
         return HistoryView(decision_session=decision_session, symbols=tuple(chosen), axis=axis,
-                           dates_by_symbol=dates_by, closes=closes, returns=returns)
+                           dates_by_symbol=dates_by, closes=closes, returns=returns,
+                           anchor=anchor, terminated=terminated)
 
 
 def last_valid_close(bars: tuple[Bar, ...], on_or_before: date) -> Bar | None:

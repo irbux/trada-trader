@@ -301,3 +301,121 @@ def test_r20_t1_registered_weights_ignore_the_execution_bar_and_later_bars():
     hist_mut = History(calendar=CAL, start=start, bars=mutated,
                        dividends=base.dividends, splits=base.splits, terminations=base.terminations)
     assert weights(hist_mut) == w_base
+
+
+def test_s14_mid_month_view_uses_the_month_end_anchor():
+    # A mid-month decision uses the same calendar anchor (the last session of the
+    # prior month) as the month-end decision, so the weights match. The view date is
+    # not the anchor (S14, A.1, D.6). The old code used the view date and reversed.
+    from trada.strategy.base import compute_weights, get_strategy
+    strat = get_strategy("trend_rank")
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 28))
+    anchor = date(2005, 1, 31)
+    bars_a, bars_b = [], []
+    for i, d in enumerate(days):
+        if d <= anchor:
+            a, b = D(100) + D(i), D(120) - D(i)      # AAA up, BBB down in January
+        else:
+            a, b = D(120) - D(2) * i, D(100) + D(2) * i  # reverse in February
+        bars_a.append(regular_bar(d, a, a, a, a))
+        bars_b.append(regular_bar(d, b, b, b, b))
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars_a), "BBB": tuple(bars_b)})
+    params = {"lookback_sessions": 15, "top_k": 1}
+    month_end = hist.as_of(anchor, ("AAA", "BBB"))
+    mid = hist.as_of(date(2005, 2, 15), ("AAA", "BBB"))
+    w_end = compute_weights(strat, month_end, CAL.session_after(anchor), params)
+    w_mid = compute_weights(strat, mid, CAL.session_after(date(2005, 2, 15)), params)
+    assert w_end["AAA"] == D(1) and w_end["BBB"] == D(0)
+    assert dict(w_mid) == dict(w_end)
+
+
+def test_s14_missing_active_anchor_bar_stops_the_run():
+    # An active symbol with no bar at the calendar anchor stops the run; the code
+    # never substitutes an earlier session (S14, A.1, D.6). The old code gave weight 0.
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 28))
+    anchor = date(2005, 1, 31)
+    bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days if d != anchor)
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": bars})
+    p = make_prereg(strategy="trend_rank")
+    sched = ((date(2005, 2, 1), {"lookback_sessions": 5, "top_k": 1}),)
+    with pytest.raises(BacktestError):
+        run_backtest(hist, p, make_limits(allowed_symbols=("AAA",)), p.sizing,
+                     RunSpec(date(2005, 2, 1), date(2005, 2, 28), sched, (1, 0)))
+
+
+def test_s14_terminated_fund_gets_weight_zero():
+    # A fund with a documented termination known by the decision gets weight 0 even
+    # when its last bar is at the anchor and its trend is the strongest (S14). The old
+    # code ranked it and bought it.
+    from trada.data.events import Termination
+    from trada.strategy.base import compute_weights, get_strategy
+    strat = get_strategy("trend_rank")
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 28))
+    anchor = date(2005, 1, 31)
+    bars_a, bars_b = [], []
+    for i, d in enumerate(days):
+        bars_a.append(regular_bar(d, D(100) + D(i), D(100) + D(i), D(100) + D(i), D(100) + D(i)))
+        if d <= anchor:
+            b = D(100) + D(3) * i
+            bars_b.append(regular_bar(d, b, b, b, b))
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars_a), "BBB": tuple(bars_b)},
+                   terminations={"BBB": Termination("BBB", anchor)})
+    view = hist.as_of(anchor, ("AAA", "BBB"))
+    weights = compute_weights(strat, view, CAL.session_after(anchor),
+                              {"lookback_sessions": 15, "top_k": 1})
+    assert weights["BBB"] == D(0)
+    assert weights["AAA"] == D(1)
+
+
+def test_s3_later_split_does_not_restate_an_earlier_dividend():
+    # The dividend amount is the cash as paid on the ex-date basis. A later 4-for-1
+    # split changes neither the booked cash nor the ex-date total-return step (S3, A.8).
+    from trada.data.bars import total_return_series
+    FIXED.weights = {"AAA": D("1.0")}
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 10))
+    ex, split_day = date(2005, 2, 2), date(2005, 2, 4)
+    bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
+    div = Dividend("AAA", ex, D(1), pay_date=date(2005, 2, 10),
+                   announced_on=date(2005, 1, 10), evidence_kind="date_only")
+    split = Split("AAA", split_day, D(4), D(1), announced_on=date(2005, 1, 10),
+                  evidence_kind="date_only")
+    tr = total_return_series(bars, (div,), (split,))
+    i, j = days.index(ex), days.index(split_day)
+    assert tr[i] / tr[i - 1] == (D(100) + D(1)) / D(100)  # F is 1 on the ex-date
+    assert tr[j] / tr[j - 1] == D(4)                      # the split step carries no dividend
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": bars},
+                   dividends={"AAA": (div,)}, splits={"AAA": (split,)})
+    p = make_prereg()
+    initial = BookState(as_of=date(2005, 2, 1), cash=D(0), positions={"AAA": D(3)},
+                        prior_close_equity=D(300), peak_equity=D(300))
+    result = run_backtest(hist, p, make_limits(), p.sizing,
+                          RunSpec(ex, date(2005, 2, 8), SCHED, (1, 0), initial))
+    assert result.final_state.positions["AAA"] == D(12)
+    assert [r.amount for r in result.final_state.receivables if r.kind == "dividend"] == [D(3)]
+
+
+def test_s3_same_ex_date_dividend_and_split_convert_once():
+    # A 4-for-1 split and a 1 USD per-new-share dividend on the same ex-date: the
+    # distribution per old share is amount * F = 4, booked on the shares before both
+    # actions (3 * 4 = 12); the TR step is (F*close + D)/close (S3, A.8).
+    from trada.data.bars import total_return_series
+    FIXED.weights = {"AAA": D("1.0")}
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 10))
+    ex = date(2005, 2, 2)
+    bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
+    div = Dividend("AAA", ex, D(1), pay_date=date(2005, 2, 10),
+                   announced_on=date(2005, 1, 10), evidence_kind="date_only")
+    split = Split("AAA", ex, D(4), D(1), announced_on=date(2005, 1, 10),
+                  evidence_kind="date_only")
+    tr = total_return_series(bars, (div,), (split,))
+    i = days.index(ex)
+    assert tr[i] / tr[i - 1] == (D(4) * D(100) + D(4)) / D(100)
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": bars},
+                   dividends={"AAA": (div,)}, splits={"AAA": (split,)})
+    p = make_prereg()
+    initial = BookState(as_of=date(2005, 2, 1), cash=D(0), positions={"AAA": D(3)},
+                        prior_close_equity=D(300), peak_equity=D(300))
+    result = run_backtest(hist, p, make_limits(), p.sizing,
+                          RunSpec(ex, date(2005, 2, 8), SCHED, (1, 0), initial))
+    assert result.final_state.positions["AAA"] == D(12)
+    assert [r.amount for r in result.final_state.receivables if r.kind == "dividend"] == [D(12)]

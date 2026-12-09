@@ -23,7 +23,7 @@ from trada.models import AccountSnapshot, Position
 from trada.prereg import Fees, Prereg, Sizing
 from trada.rules import FundingInputs, check_account, check_plan
 from trada.sizing import PendingIntent, SizingResult, cut_to_book, floor_step, size_plan
-from trada.strategy.base import compute_weights, get_strategy
+from trada.strategy.base import MissingAnchorError, compute_weights, get_strategy
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
@@ -206,8 +206,11 @@ def _decision_targets(history: History, prereg: Prereg, spec: RunSpec,
         params = _active_params(spec.param_schedule, next_session)
         if len(calendar.sessions_between(history.start, day)) < int(params["lookback_sessions"]) + 1:
             continue
-        view = history.as_of(day, prereg.symbols)
-        weights = compute_weights(strategy, view, next_session, params)
+        view = history.as_of(day, prereg.symbols, for_session=next_session)
+        try:
+            weights = compute_weights(strategy, view, next_session, params)
+        except MissingAnchorError as exc:
+            raise BacktestError(str(exc)) from exc
         targets.append((next_session, weights))
     return tuple(targets)
 

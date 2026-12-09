@@ -152,6 +152,13 @@ class ExchangeCalendar:
         day = self.sessions[i]
         return day if (day.year, day.month) == (year, month) else None
 
+    def anchor_session(self, for_session: date) -> date | None:
+        """The last session of the calendar month before the month of ``for_session``
+        (A.1, D.6). The strategy anchor; no other session can replace it."""
+        year, month = for_session.year, for_session.month
+        prev_year, prev_month = (year - 1, 12) if month == 1 else (year, month - 1)
+        return self.last_session_of_month(prev_year, prev_month)
+
     def is_month_start(self, day: date) -> bool:
         return self.first_session_of_month(day.year, day.month) == day
 

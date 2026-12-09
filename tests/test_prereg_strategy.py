@@ -103,12 +103,13 @@ def test_evidence_hash():
 
 
 def _view(returns, anchor=date(2006, 1, 31), n=300):
-    days = tuple(date(2005, 1, 3) + __import__("datetime").timedelta(days=i) for i in range(n))
+    days = tuple(anchor - __import__("datetime").timedelta(days=i) for i in range(n - 1, -1, -1))
     symbols = tuple(sorted(returns))
     return HistoryView(decision_session=days[-1], symbols=symbols, axis=days,
                        dates_by_symbol={s: days for s in symbols},
                        closes={s: tuple(D(100) for _ in days) for s in symbols},
-                       returns={s: tuple(returns[s]) for s in symbols})
+                       returns={s: tuple(returns[s]) for s in symbols},
+                       anchor=anchor, terminated=frozenset())
 
 
 def test_trend_rank_weights_and_floor():

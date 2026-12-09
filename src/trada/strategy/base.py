@@ -22,6 +22,10 @@ class WarmupError(ValueError):
     """The history is too short for the strategy parameters."""
 
 
+class MissingAnchorError(ValueError):
+    """An active symbol has no bar at the calendar anchor; the run stops (A.1, D.6)."""
+
+
 class StrategyError(ValueError):
     """A strategy returned invalid weights."""
 

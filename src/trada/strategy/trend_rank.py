@@ -1,10 +1,12 @@
 """The base rule ``trend_rank``, version 1 (design A.1).
 
 Score = TR[a] / TR[a - L] - 1, where a is the anchor (the last session of the
-month before the execution month) and the index counts sessions. A symbol
-qualifies only if its score is above 0. The first K qualifying symbols each get
-floor(1 / K, 6 decimal places); a tie goes to the ticker first in alphabetical
-order. Unused slots stay in cash. The rule has no state.
+month before the execution month, from the calendar via the view) and the index
+counts sessions. A symbol qualifies only if its score is above 0. The first K
+qualifying symbols each get floor(1 / K, 6 decimal places); a tie goes to the
+ticker first in alphabetical order. Unused slots stay in cash. A documented
+terminated fund gets weight 0; a missing anchor bar for an active symbol stops
+the run. The rule has no state.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from decimal import Decimal, ROUND_FLOOR
 from typing import Mapping
 
 from trada.data.bars import HistoryView
-from trada.strategy.base import WarmupError, register
+from trada.strategy.base import MissingAnchorError, WarmupError, register
 
 SIX_DP = Decimal("0.000001")
 ZERO = Decimal(0)
@@ -31,19 +33,24 @@ class TrendRank:
                        params: Mapping[str, int]) -> Mapping[str, Decimal]:
         lookback = int(params["lookback_sessions"])
         top_k = int(params["top_k"])
-        anchor = view.decision_session
+        anchor = view.anchor
+        if anchor is None:
+            raise MissingAnchorError("the calendar gives no anchor before the execution month")
         scores: list[tuple[Decimal, str]] = []
         for symbol in view.symbols:
+            if symbol in view.terminated:
+                continue  # a documented termination known by the decision: weight 0
             days = view.symbol_dates(symbol)
-            if not days or days[-1] != anchor:
-                continue  # no bar at the anchor (terminated or not yet listed): weight 0
+            if anchor not in days:
+                raise MissingAnchorError(f"{symbol}: no bar at the anchor {anchor.isoformat()}")
+            i = days.index(anchor)
             series = view.total_return(symbol)
-            if len(series) < lookback + 1:
-                raise WarmupError(f"{symbol}: {len(series)} observations, need {lookback + 1}")
-            base = series[-1 - lookback]
+            if i < lookback:
+                raise WarmupError(f"{symbol}: {i + 1} observations at the anchor, need {lookback + 1}")
+            base = series[i - lookback]
             if base <= ZERO:
                 continue
-            score = series[-1] / base - Decimal(1)
+            score = series[i] / base - Decimal(1)
             if score > ZERO:
                 scores.append((score, symbol))
         scores.sort(key=lambda item: (-item[0], item[1]))
