@@ -101,7 +101,9 @@ def build_synthetic_history(fixture: dict[str, Any], calendar: ExchangeCalendar,
     The public synthetic route generates every bar from the seed (A.11, R16). A
     handcrafted price history (``bars``) is refused unless ``allow_explicit`` is
     set, which only isolated unit tests do; arbitrary external histories cannot
-    enter the synthetic route without the real-data guard.
+    enter the synthetic route without the real-data guard (deferred to PR B). A
+    documented termination ends the generated bars of its fund on the termination
+    day; the code never creates later bars for a closed fund (A.2, Q-C).
     """
     sessions = calendar.sessions_between(start, end)
     if not sessions:
@@ -114,14 +116,6 @@ def build_synthetic_history(fixture: dict[str, Any], calendar: ExchangeCalendar,
     base = _dec(fixture.get("base_price", "100"), "base_price")
     drift = _dec(fixture.get("drift_bps", "2"), "drift_bps") / Decimal(10000)
     vol = _dec(fixture.get("vol_bps", "50"), "vol_bps") / Decimal(10000)
-    bars: dict[str, tuple[Bar, ...]] = {}
-    for offset, symbol in enumerate(fixture["symbols"]):
-        if symbol in explicit:
-            bars[symbol] = _explicit_bars(symbol, explicit[symbol])
-        else:
-            rng = random.Random(seed + offset)
-            symbol_base = _dec(fixture.get("base_prices", {}).get(symbol, base), f"base_prices.{symbol}")
-            bars[symbol] = _walk(rng, sessions, symbol_base, drift, vol)
     dividends: dict[str, tuple[Dividend, ...]] = {}
     splits: dict[str, tuple[Split, ...]] = {}
     terminations: dict[str, Termination] = {}
@@ -154,6 +148,16 @@ def build_synthetic_history(fixture: dict[str, Any], calendar: ExchangeCalendar,
                 _dec(event["proceeds"], "proceeds") if event.get("proceeds") else None)
         else:
             raise SyntheticError(f"unknown event kind {kind!r}")
+    bars: dict[str, tuple[Bar, ...]] = {}
+    for offset, symbol in enumerate(fixture["symbols"]):
+        if symbol in explicit:
+            bars[symbol] = _explicit_bars(symbol, explicit[symbol])
+        else:
+            rng = random.Random(seed + offset)
+            symbol_base = _dec(fixture.get("base_prices", {}).get(symbol, base), f"base_prices.{symbol}")
+            term = terminations.get(symbol)
+            sym_sessions = sessions if term is None else tuple(d for d in sessions if d <= term.day)
+            bars[symbol] = _walk(rng, sym_sessions, symbol_base, drift, vol)
     return History(calendar=calendar, start=start, bars=bars,
                    dividends={s: tuple(v) for s, v in dividends.items()},
                    splits={s: tuple(v) for s, v in splits.items()}, terminations=terminations)

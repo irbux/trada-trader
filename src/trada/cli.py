@@ -306,6 +306,24 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,
                                            start=start, end=end, pair=pair)
         selection = outcome["selection"]
+        stress = outcome["stress_report"]
+        if args.json:
+            # One machine-readable object: the baseline selection over all six
+            # variants and any requested stress result (finding 8, SME should-fix 9).
+            payload = {
+                "source": "synthetic",
+                "selection": {
+                    "baseline_pair": list(runner.BASELINE_PAIR),
+                    "variants": [{"variant": number, "score": str(selection.scores[number]),
+                                  "eligible": selection.eligible[number]}
+                                 for number in range(1, prereg.trials + 1)],
+                    "winner": selection.winner,
+                },
+                "requested_pair": list(pair),
+                "stress": stress,
+            }
+            _out(canonical_dumps(payload))
+            return ExitCode.OK
         _out("SYNTHETIC DATA")
         _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
         for number in range(1, prereg.trials + 1):
@@ -314,14 +332,10 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             _out(f"variant {number}: score {score} ({mark})")
         _out(f"winner: {selection.winner}" if selection.winner is not None
              else "winner: none (cannot certify)")
-        stress = outcome["stress_report"]
         if stress is not None:
             _out(f"stress pair {pair[0]},{pair[1]}: baseline winner {selection.winner}")
-            if args.json:
-                _out(canonical_dumps(stress))
-            else:
-                from trada.backtest.report import render_text
-                _out(render_text(stress))
+            from trada.backtest.report import render_text
+            _out(render_text(stress))
         return ExitCode.OK
 
     report = runner.run_synthetic_variant(prereg, limits, sizing, calendar, fixture,

@@ -35,7 +35,7 @@ class BenchmarkState:
     cash: Decimal
     positions: Mapping[str, Decimal]
     receivables: tuple[tuple[date | None, Decimal], ...] = ()
-    deferred: tuple[tuple[date, Decimal, date | None, str, Decimal], ...] = ()
+    deferred: tuple[tuple[date | None, Decimal, date | None, str, Decimal], ...] = ()
     invested: bool = False
 
 
@@ -81,8 +81,8 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                   initial_cash: Decimal | None = None,
                   initial_positions: Mapping[str, Decimal] | None = None,
                   initial_state: BenchmarkState | None = None) -> BenchmarkResult:
-    from trada.backtest.engine import (_posting_session, _release_session, _round_cent,
-                                       _settlement_posting_session)
+    from trada.backtest.engine import (BacktestError, _posting_session, _release_session,
+                                       _round_cent, _settlement_posting_session)
     calendar = history.calendar
     symbol = prereg.benchmark
     multiplier = Decimal(pair[0])
@@ -121,21 +121,27 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                 continue
             new_qty = positions.get(symbol, ZERO) * split.factor
             positions[symbol] = new_qty
+            # A later split carries a frozen settlement residual; the claim is fixed (Q-B).
+            deferred = [(ps, amt, pay, kind, res * split.factor if kind == "cash_in_lieu" else res)
+                        for ps, amt, pay, kind, res in deferred]
             if split.has_documented_settlement:
+                if split.cash_in_lieu_announced_on is None:
+                    raise BacktestError(
+                        f"{symbol}: cash-in-lieu settlement on {e} has no notice date (Q-A)")
                 rounded = floor_step(new_qty, step)
                 residual = new_qty - rounded
                 if residual > ZERO:
-                    amount = split.cash_in_lieu_amount
+                    claim = _round_cent(residual * split.cash_in_lieu_amount)
                     release = _release_session(calendar, split.cash_in_lieu_pay_date)
                     settle_known = is_known_before_open(split.cash_in_lieu_announced_on,
                                                         split.cash_in_lieu_evidence_kind, d,
                                                         split.cash_in_lieu_announced_at, close_d)
                     if settle_known:
                         positions[symbol] = rounded
-                        receivables.append((release, amount))
+                        receivables.append((release, claim))
                     else:
                         settle_ps = _settlement_posting_session(calendar, split, e)
-                        deferred.append((settle_ps, amount, split.cash_in_lieu_pay_date,
+                        deferred.append((settle_ps, claim, split.cash_in_lieu_pay_date,
                                          "cash_in_lieu", residual))
         for div in divs:
             if div.ex_date != e:
@@ -146,7 +152,7 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                 continue
             ps = posting[div]
             release = _release_session(calendar, div.pay_date) if div.pay_date else None
-            if ps <= e and is_known_before_open(div.announced_on, div.evidence_kind, d,
+            if ps is not None and ps <= e and is_known_before_open(div.announced_on, div.evidence_kind, d,
                                                 div.announced_at, close_d):
                 receivables.append((release, amount))
             else:
@@ -190,18 +196,30 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
         # Post deferred at their own posting session close.
         remaining = []
         for ps, amount, pay, kind, residual in deferred:
-            if ps <= e:
+            if ps is not None and ps <= e:
                 if kind == "cash_in_lieu":
-                    positions[symbol] = floor_step(positions.get(symbol, ZERO), step)
+                    # Remove exactly the carried residual, never a floor of the whole
+                    # position (Q-B).
+                    positions[symbol] = positions.get(symbol, ZERO) - residual
                 receivables.append((_release_session(calendar, pay) if pay else None, amount))
             else:
                 remaining.append((ps, amount, pay, kind, residual))
         deferred = remaining
+        # A documented termination retires the position at the close of its last bar
+        # and posts the proceeds rate as a receivable (Q-C, A.2), same as the engine.
+        term = history.terminations.get(symbol)
+        if term is not None and term.day == e:
+            if term.proceeds is None:
+                raise BacktestError(
+                    f"{symbol}: termination on {e} has unresolved consideration (no proceeds)")
+            value = _round_cent(positions.get(symbol, ZERO) * term.proceeds)
+            positions[symbol] = ZERO
+            receivables.append((_release_session(calendar, e), value))
         # Mark at the close.
         if bar is not None and bar.valid_close:
             mark = bar.close
         else:
-            close_divs = [dv for dv in divs if posting[dv] <= e]
+            close_divs = [dv for dv in divs if posting[dv] is not None and posting[dv] <= e]
             mark = carried_mark(history.bars_of(symbol), close_divs, splits, execution_session=e,
                                 decision_session=d, known_only=False, close_time=close_d) if d else None
         equity = cash + positions.get(symbol, ZERO) * (mark or ZERO) + sum((a for _, a in receivables), ZERO)

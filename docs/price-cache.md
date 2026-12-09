@@ -25,7 +25,9 @@ The fetcher writes all bars, all events and the manifest into a new generation
 folder. Then it replaces `CURRENT` with one atomic rename. A reader reads
 `CURRENT` one time and then reads only that folder. So a reader can never combine
 a new bar file with an old split file. The fetcher keeps old generations for 7
-days. Readers open the cache read-only; only `trada fetch` writes.
+days. Readers open the cache read-only; only the fetcher writes. The `trada fetch`
+command that writes a generation is a deferred PR B component, not available in
+this synthetic-only build.
 
 ## Bar rows
 

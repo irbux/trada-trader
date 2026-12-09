@@ -34,7 +34,13 @@ EVENT_COLUMNS = ("kind", "ex_date", "pay_date", "record_date", "amount",
 # writer still reads: the added fields default to empty (finding 16).
 LEGACY_EVENT_COLUMNS = ("kind", "ex_date", "pay_date", "record_date", "amount",
                         "split_new", "split_old", "announced_on", "announcement_evidence_kind")
-EVENT_HEADER_FORMS = (EVENT_COLUMNS, LEGACY_EVENT_COLUMNS)
+# The intermediate v1 event header (thirteen columns), written before the settlement
+# notice fields existed. Missing settlement evidence reads as unknown (R16).
+INTERMEDIATE_EVENT_COLUMNS = ("kind", "ex_date", "pay_date", "record_date", "amount",
+                              "split_new", "split_old", "announced_on", "announcement_evidence_kind",
+                              "announcement_time", "cash_in_lieu", "cash_in_lieu_pay_date",
+                              "cash_in_lieu_amount")
+EVENT_HEADER_FORMS = (EVENT_COLUMNS, INTERMEDIATE_EVENT_COLUMNS, LEGACY_EVENT_COLUMNS)
 
 
 class CacheError(ValueError):
@@ -165,7 +171,8 @@ def _read_csv(path: Path, columns: tuple[str, ...]) -> list[dict[str, str]]:
 
 
 def _event_columns_for(path: Path) -> tuple[str, ...]:
-    """Accept the current event header or the original v1 nine-column header (16)."""
+    """Accept the current, intermediate (13-column) or original nine-column v1 event
+    header (finding 16, R16). The matching form drives the content digest."""
     with path.open(newline="", encoding="utf-8") as handle:
         header = tuple(csv.DictReader(handle).fieldnames or ())
     for form in EVENT_HEADER_FORMS:

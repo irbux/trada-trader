@@ -9,7 +9,7 @@ decimals; money values are Decimal. Both share modes use the same code path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Mapping
@@ -52,7 +52,7 @@ class Entitlement:
     amount: Decimal
     ex_date: date
     pay_date: date | None
-    posting_session: date
+    posting_session: date | None
     kind: str = "dividend"
     residual_qty: Decimal = ZERO
 
@@ -243,13 +243,14 @@ def _notice_close_session(calendar: ExchangeCalendar, announced_on: date,
     return calendar.session_after(announced_on)
 
 
-def _posting_session(calendar: ExchangeCalendar, div: Dividend) -> date:
-    """The session at whose close a distribution is posted (A.8, R1, R6/S4).
+def _posting_session(calendar: ExchangeCalendar, div: Dividend) -> date | None:
+    """The session at whose close a distribution is posted (A.8, R1, R6/S4, Q-A).
 
     A distribution known before the open of its ex-date is posted before that
     session's submission (posting = ex-date). An unannounced one is posted at the
     close of its ex-date. A later notice posts at the first close at which it was
-    available, never at a session before the notice.
+    available, never at a session before the notice. A notice beyond the calendar
+    gives no posting session: the claim never posts within the run.
     """
     d = calendar.session_before(div.ex_date)
     if d is not None and is_known_before_open(div.announced_on, div.evidence_kind, d,
@@ -260,26 +261,31 @@ def _posting_session(calendar: ExchangeCalendar, div: Dividend) -> date:
     notice_close = _notice_close_session(calendar, div.announced_on, div.evidence_kind,
                                          div.announced_at)
     if notice_close is None:
-        return div.ex_date
+        return None
     return max(notice_close, div.ex_date)
 
 
-def _settlement_posting_session(calendar: ExchangeCalendar, split, ex_date: date) -> date:
-    """The first close at which a cash-in-lieu settlement notice was available (R7/S5)."""
+def _settlement_posting_session(calendar: ExchangeCalendar, split, ex_date: date) -> date | None:
+    """The first close at which a cash-in-lieu settlement notice was available (R7/S5,
+    Q-A). No notice date, or a notice beyond the calendar, gives no posting session:
+    the claim never posts in the run and the residual stays an asset at its mark.
+    There is no fallback to the ex-date."""
     if split.cash_in_lieu_announced_on is None:
-        return ex_date
+        return None
     notice_close = _notice_close_session(calendar, split.cash_in_lieu_announced_on,
                                          split.cash_in_lieu_evidence_kind,
                                          split.cash_in_lieu_announced_at)
-    return max(notice_close, ex_date) if notice_close is not None else ex_date
+    return max(notice_close, ex_date) if notice_close is not None else None
 
 
 def _pending_with_fees(orders, marks, limits, cost_per_side, fees, multiplier) -> tuple:
     """Pending intents whose reserved cost includes the applicable buy fees, so a
-    later plan cannot spend cash the due plan has committed to fees (R8/S8)."""
+    later plan cannot spend cash the due plan has committed to fees (R8/S8). The fee
+    is allocated over the actual dollar notionals, so the reservations sum to the
+    reserved principals plus the exact rounded buy fee (SME blocker 3)."""
     buys = [(o.qty, o.qty * marks[o.symbol]) for o in orders if o.side == "buy"]
     total_fee = buy_fees(buys, fees, multiplier)
-    notional = sum((q * m for q, m in buys), ZERO)
+    notional = sum((value for _, value in buys), ZERO)
     out = []
     for o in orders:
         if o.side != "buy":
@@ -314,10 +320,13 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     symbols = prereg.symbols
     max_lookback = _run_spec_lookback(prereg)
     if spec.initial_state is None:
-        available = len(calendar.sessions_between(history.start, spec.end))
-        if available < max_lookback + 1:
+        # T14 applies before scoring: the common warm-up must fit before the scored
+        # window where the calendar permits prior bars. When the history starts at the
+        # calendar start no earlier bars exist, so the warm-up may run into the window.
+        available = len(calendar.sessions_between(history.start, spec.start))
+        if available < max_lookback + 1 and history.start != calendar.start:
             raise BacktestError(
-                f"insufficient history for the common warm-up: {available} sessions, "
+                f"insufficient warm-up before the scored window: {available} sessions, "
                 f"need {max_lookback + 1} (T14)")
     targets = _decision_targets(history, prereg, spec, max_lookback)
     if spec.initial_state is None and not targets:
@@ -373,25 +382,35 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 positions[symbol] = new_qty
                 queue = tuple(PendingIntent(p.symbol, p.side, p.qty * factor, p.reserved_cost)
                               if p.symbol == symbol else p for p in queue)
+                # A later split carries a frozen settlement residual on the new share
+                # basis like any shares; the claim amount stays fixed (Q-B).
+                deferred = [replace(ent, residual_qty=ent.residual_qty * factor)
+                            if ent.symbol == symbol and ent.kind == "cash_in_lieu" else ent
+                            for ent in deferred]
                 if split.has_documented_settlement:
+                    if split.cash_in_lieu_announced_on is None:
+                        raise BacktestError(
+                            f"{symbol}: cash-in-lieu settlement on {e} has no notice date; "
+                            "missing terms block the run (Q-A)")
                     rounded = floor_step(new_qty, sizing.quantity_step)
                     residual = new_qty - rounded
                     if residual > ZERO:
-                        # The documented amount is the actual proceeds, not an estimate
-                        # from a mark. The settlement has its own evidence time (R7/S5).
-                        amount = split.cash_in_lieu_amount
+                        # cash_in_lieu_amount is a rate: USD per new share of this event.
+                        # The claim is the frozen residual times the rate, half up to the
+                        # cent; a later split never changes the claim (Q-B).
+                        claim = _round_cent(residual * split.cash_in_lieu_amount)
                         settle_known = is_known_before_open(split.cash_in_lieu_announced_on,
                                                             split.cash_in_lieu_evidence_kind, d,
                                                             split.cash_in_lieu_announced_at, close_d)
                         if settle_known:
                             positions[symbol] = rounded
-                            receivables.append(Receivable("cash_in_lieu", symbol, amount, e,
+                            receivables.append(Receivable("cash_in_lieu", symbol, claim, e,
                                                           _release_session(calendar, split.cash_in_lieu_pay_date)))
                         else:
-                            # The residual stays an exact-decimal asset until the settlement
-                            # notice is public; the claim posts at its first available close.
+                            # The residual stays in the position as shares until the
+                            # posting; a notice beyond the calendar never posts (Q-A).
                             settle_ps = _settlement_posting_session(calendar, split, e)
-                            deferred.append(Entitlement(symbol, amount, e, split.cash_in_lieu_pay_date,
+                            deferred.append(Entitlement(symbol, claim, e, split.cash_in_lieu_pay_date,
                                                         settle_ps, kind="cash_in_lieu", residual_qty=residual))
             for div in history.dividends.get(symbol, ()):
                 if div.ex_date != e:
@@ -401,7 +420,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 if amount <= ZERO:
                     continue
                 ps = posting[symbol][div]
-                if ps <= e and is_known_before_open(div.announced_on, div.evidence_kind, d,
+                if ps is not None and ps <= e and is_known_before_open(div.announced_on, div.evidence_kind, d,
                                                     div.announced_at, close_d):
                     receivables.append(Receivable("dividend", symbol, amount, e,
                                                  _release_session(calendar, div.pay_date) if div.pay_date else None))
@@ -413,7 +432,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         stale: set[str] = set()
         for symbol in symbols:
             plan_divs = [dv for dv in history.dividends.get(symbol, ())
-                         if posting[symbol][dv] <= (d or e)
+                         if (posting[symbol][dv] is not None and posting[symbol][dv] <= (d or e))
                          or (dv.ex_date == e and is_known_before_open(dv.announced_on, dv.evidence_kind,
                                                                       d, dv.announced_at, close_d))]
             mark = _mark_for_divs(history, symbol, plan_divs, d, e, close_time=close_d)
@@ -570,20 +589,38 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 close_marks[symbol] = bar.close
             else:
                 close_divs = [dv for dv in history.dividends.get(symbol, ())
-                              if posting[symbol][dv] <= e]
+                              if posting[symbol][dv] is not None and posting[symbol][dv] <= e]
                 mark = _mark_for_divs(history, symbol, close_divs, d, e, close_time=close_d)
                 if mark is not None:
                     close_marks[symbol] = mark
         remaining_deferred: list[Entitlement] = []
         for ent in deferred:
-            if ent.posting_session <= e:
+            if ent.posting_session is not None and ent.posting_session <= e:
                 if ent.kind == "cash_in_lieu":
-                    positions[ent.symbol] = floor_step(positions.get(ent.symbol, ZERO), sizing.quantity_step)
+                    # Remove exactly the carried residual, never a floor of the whole
+                    # position; shares and cash are never both in equity (Q-B).
+                    positions[ent.symbol] = positions.get(ent.symbol, ZERO) - ent.residual_qty
                 receivables.append(Receivable(ent.kind, ent.symbol, ent.amount, ent.ex_date,
                                              _release_session(calendar, ent.pay_date) if ent.pay_date else None))
             else:
                 remaining_deferred.append(ent)
         deferred = remaining_deferred
+        # A documented termination retires the position at the close of its last bar
+        # and posts the proceeds (a per-share rate) as a receivable in equity at that
+        # close; it becomes cash at the next regular open (Q-C, A.2). A latched book
+        # still posts and values it. Unresolved consideration stops the run.
+        for symbol in symbols:
+            term = history.terminations.get(symbol)
+            if term is None or term.day != e:
+                continue
+            if term.proceeds is None:
+                raise BacktestError(
+                    f"{symbol}: termination on {e} has unresolved consideration (no proceeds)")
+            value = _round_cent(positions.get(symbol, ZERO) * term.proceeds)
+            positions[symbol] = ZERO
+            close_marks.pop(symbol, None)
+            receivables.append(Receivable("termination", symbol, value, e,
+                                         _release_session(calendar, e)))
         equity = _equity(cash, positions, close_marks, tuple(receivables))
         prior = state.prior_close_equity
         daily_return = equity / prior - ONE if prior > ZERO else ZERO

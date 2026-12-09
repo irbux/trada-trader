@@ -70,13 +70,16 @@ class QualityIssue:
                 "record_digest": self.record_digest}
 
 
-def _digest(check: int, symbol: str, day: date | None, detail: str) -> str:
+def _digest(check: int, symbol: str, day: date | None, detail: str, inputs: object = None) -> str:
     return hash_canonical({"check": check, "symbol": symbol,
-                           "day": day.isoformat() if day else None, "detail": detail})
+                           "day": day.isoformat() if day else None, "detail": detail,
+                           "inputs": inputs})
 
 
-def _issue(check: int, symbol: str, day: date | None, detail: str, *, is_flag: bool) -> QualityIssue:
-    return QualityIssue(check, symbol, day, detail, is_flag, _digest(check, symbol, day, detail))
+def _issue(check: int, symbol: str, day: date | None, detail: str, *, is_flag: bool,
+           inputs: object = None) -> QualityIssue:
+    return QualityIssue(check, symbol, day, detail, is_flag,
+                        _digest(check, symbol, day, detail, inputs))
 
 
 @dataclass
@@ -154,7 +157,8 @@ def _check_bar_fields(symbol: str, bars: tuple[Bar, ...], issues: list[QualityIs
         if bar.bar_class == "no_eligible_price":
             # Volume with no eligible open is a quality flag (C.2, T39, R9/S10).
             issues.append(_issue(3, symbol, bar.day,
-                                 "no eligible price with positive volume", is_flag=True))
+                                 "no eligible price with positive volume", is_flag=True,
+                                 inputs={"volume": str(bar.volume)}))
 
 
 def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
@@ -173,19 +177,22 @@ def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, 
             change = abs(factor * close / prev_close - ONE)
             if change > th.return_flag:
                 issues.append(_issue(3, symbol, bar.day,
-                                     f"close-to-close change {change} above {th.return_flag}", is_flag=True))
+                                     f"close-to-close change {change} above {th.return_flag}", is_flag=True,
+                                     inputs={"prev_close": str(prev_close), "close": str(close)}))
         if prev_close is not None and close == prev_close:
             equal_run += 1
             if equal_run >= th.equal_closes_flag:
                 issues.append(_issue(3, symbol, bar.day,
-                                     f"{equal_run} equal closes in a row", is_flag=True))
+                                     f"{equal_run} equal closes in a row", is_flag=True,
+                                     inputs={"close": str(close), "run": equal_run}))
         else:
             equal_run = 1
         for div in dividends:
             if div.ex_date == bar.day and prev_close is not None and prev_close > ZERO:
                 if div.amount > th.dividend_flag * prev_close:
                     issues.append(_issue(3, symbol, bar.day,
-                                         f"dividend above {th.dividend_flag} of the close before", is_flag=True))
+                                         f"dividend above {th.dividend_flag} of the close before", is_flag=True,
+                                         inputs={"amount": str(div.amount), "prev_close": str(prev_close)}))
         closes.append(close)
         prev_close = close
 
@@ -213,6 +220,18 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
                       issues: list[QualityIssue]) -> None:
     """Checks 6 and 7: our event handling agrees with the vendor's adjusted series."""
     from trada.data.events import distribution_per_old_share, split_factor_on
+    event_days = {d.ex_date for d in dividends} | {s.ex_date for s in splits}
+    # Each event comparison needs the event-day bar and its prior valid close, both
+    # with a vendor adjusted close. Dropping the affected bar must not let the event
+    # pass unchecked (R12, re-review blocker 4).
+    valid = [b for b in bars if b.close is not None]
+    for i, bar in enumerate(valid):
+        if bar.day in event_days:
+            prior = valid[i - 1] if i > 0 else None
+            if bar.vendor_adj_close is None or prior is None or prior.vendor_adj_close is None:
+                issues.append(_issue(6, symbol, bar.day,
+                                     "missing vendor adjusted close for the event comparison",
+                                     is_flag=False))
     regular = [b for b in bars if b.close is not None and b.vendor_adj_close is not None]
     if len(regular) < 2:
         # The required adjusted series is absent: with events present the check
@@ -227,7 +246,6 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
         factor = split_factor_on(splits, bar.day)
         dist = distribution_per_old_share(dividends, splits, bar.day)
         adj.append(adj[-1] * (factor * bar.close + dist) / prev.close)
-    event_days = {d.ex_date for d in dividends} | {s.ex_date for s in splits}
     for i in range(1, len(regular)):
         bar = regular[i]
         if bar.day in event_days:

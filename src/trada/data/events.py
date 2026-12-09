@@ -93,6 +93,12 @@ class Termination:
     day: date
     proceeds: Decimal | None = None
 
+    def __post_init__(self) -> None:
+        # proceeds is a rate: USD for each share on the share basis of the termination
+        # day (Q-C). A negative rate is rejected; None is unresolved consideration.
+        if self.proceeds is not None and self.proceeds < ZERO:
+            raise EventError(f"{self.symbol}: a negative liquidation rate is rejected")
+
 
 def is_known_before_open(announced_on: date | None, evidence_kind: str | None,
                          decision_session: date, announced_at: time | None = None,

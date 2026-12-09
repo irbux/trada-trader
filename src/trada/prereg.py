@@ -406,4 +406,3 @@ def check_limits_and_sizing(prereg: Prereg, limits: Any, sizing_config: Any,
                 raise PreregError(f"sizing.{key} differs from the registration")
         elif cfg_value != reg_value:
             raise PreregError(f"sizing.{key} differs from the registration")
-

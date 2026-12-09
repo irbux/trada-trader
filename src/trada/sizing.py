@@ -90,6 +90,17 @@ def _notional(orders: tuple[OrderIntent, ...], marks: Mapping[str, Decimal]) -> 
     return sum((o.qty * marks[o.symbol] for o in orders), ZERO)
 
 
+def _cash_after(spendable: Decimal, orders: list[OrderIntent],
+                marks: Mapping[str, Decimal]) -> Decimal:
+    """The confirmed cash after the permitted orders at their marks (sells add, buys
+    subtract). The cash-buffer feasibility is evaluated on this final book."""
+    cash = spendable
+    for order in orders:
+        value = order.qty * marks[order.symbol]
+        cash += value if order.side == "sell" else -value
+    return cash
+
+
 def _round_drop(orders: list[OrderIntent], marks: Mapping[str, Decimal],
                 positions: Mapping[str, Decimal], sizing: Sizing,
                 adjustments: list[Adjustment]) -> list[OrderIntent]:
@@ -289,7 +300,8 @@ def _reference_plan(target: Mapping[str, Decimal], marks: Mapping[str, Decimal],
     orders = _round_drop(orders, marks, positions, sizing, adjustments)
 
     sized_weights = _book_weights(capped, held, marks, orders, equity)
-    infeasible, reason = _infeasible(capped, sized_weights, marks, held, stale, limits, equity)
+    infeasible, reason = _infeasible(capped, sized_weights, marks, held, stale, limits, equity,
+                                     cash_after=_cash_after(spendable, orders, marks))
     return SizingResult(tuple(orders), sized_weights, tuple(adjustments), infeasible, reason)
 
 
@@ -309,12 +321,15 @@ def _book_weights(target: Mapping[str, Decimal], held: Mapping[str, Decimal],
 def _infeasible(target: Mapping[str, Decimal], sized_weights: Mapping[str, Decimal],
                 marks: Mapping[str, Decimal], held: Mapping[str, Decimal],
                 stale: frozenset[str], limits: Limits, equity: Decimal,
-                blocked: Mapping[str, str] | None = None) -> tuple[bool, str]:
+                blocked: Mapping[str, str] | None = None,
+                cash_after: Decimal | None = None) -> tuple[bool, str]:
     """A hard limit is breached and the breaching holding cannot be sold (C.3 step 12).
 
     A holding above the cap is unsellable when it is stale, has no mark, or is
     blocked by order form: a blocked sale at a valid mark still leaves the book
-    above the cap, so the plan is infeasible (R13/S9)."""
+    above the cap, so the plan is infeasible (R13/S9). The cash buffer is evaluated
+    on the final permitted book: a holding above its target that cannot be sold
+    leaves the required buffer impossible (SME blocker 5)."""
     if equity <= ZERO:
         return False, ""
     blocked = blocked or {}
@@ -326,6 +341,11 @@ def _infeasible(target: Mapping[str, Decimal], sized_weights: Mapping[str, Decim
     if gross > limits.max_gross_exposure:
         if any(s in stale for s in sized_weights if sized_weights[s] > target.get(s, ZERO)):
             return True, "gross_exposure_stale_holding"
+    if cash_after is not None and cash_after < limits.min_cash_buffer * equity:
+        for symbol, weight in sized_weights.items():
+            if weight > target.get(symbol, ZERO) and (
+                    symbol in stale or marks.get(symbol) is None or symbol in blocked):
+                return True, "cash_buffer_unsellable_holding"
     return False, ""
 
 
@@ -378,9 +398,20 @@ def size_plan(*, session_date: date, target_weights: Mapping[str, Decimal],
                      fee_model, cost_multiplier, positions, adjustments)
     kept = _round_drop(kept, marks, positions, sizing, adjustments)
     capped = capped_scaled_target(target_weights, limits, sizing.headroom)
+    # C.3 step 7: the trace holds the foregone target weight, the confirmed cash and
+    # the marked residual holding as separate values (SME blocker 5).
+    adjustments.append(Adjustment("confirmed_cash", None, spendable, spendable, "confirmed_cash"))
+    for symbol in blocked:
+        if capped.get(symbol, ZERO) > ZERO:
+            adjustments.append(Adjustment("cash_slot", symbol, capped[symbol], ZERO,
+                                          "foregone_target_weight"))
+        residual_value = held.get(symbol, ZERO) * marks.get(symbol, ZERO)
+        if residual_value > ZERO:
+            adjustments.append(Adjustment("marked_residual", symbol, residual_value, residual_value,
+                                          "marked_residual_holding"))
     sized_weights = _book_weights(capped, held, marks, kept, account.equity)
     infeasible, reason = _infeasible(capped, sized_weights, marks, held, stale, limits,
-                                     account.equity, blocked)
+                                     account.equity, blocked, _cash_after(spendable, kept, marks))
     return SizingResult(tuple(kept), sized_weights, tuple(adjustments), infeasible, reason)
 
 
@@ -400,9 +431,16 @@ def cut_to_book(*, queued: tuple[PendingIntent, ...], marks: Mapping[str, Decima
         if mark is None or mark <= ZERO:
             continue
         qty = intent.qty
+        full_close = False
         if intent.side == "sell":
-            qty = min(qty, positions.get(intent.symbol, ZERO))
-        qty = floor_step(qty, sizing.quantity_step)
+            held = positions.get(intent.symbol, ZERO)
+            qty = min(qty, held)
+            # The exact full-close exception survives the delay: a queued intent that
+            # covers the whole holding sells the exact decimal quantity, also below
+            # the step, subject to the current holding (C.3 step 11, SME blocker 6).
+            full_close = intent.qty >= held and held > ZERO
+        if not full_close:
+            qty = floor_step(qty, sizing.quantity_step)
         if qty <= ZERO:
             continue
         if qty != intent.qty:

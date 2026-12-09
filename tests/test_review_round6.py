@@ -67,8 +67,10 @@ def test_r7_s5_settlement_requires_an_explicit_amount():
 
 def test_r7_s5_settlement_uses_its_own_notice_and_actual_amount():
     # A 1-for-4 reverse split leaves a 0.75-share residual. The settlement has its
-    # own later notice and an explicit 4 USD amount. The residual stays an asset
-    # until the notice is public, then becomes a 4 USD claim (R7/S5).
+    # own later notice and a rate of 4 USD per new share. The residual stays in the
+    # position until the notice is public, then exactly 0.75 share is removed and the
+    # claim is the frozen residual times the rate (0.75 * 4 = 3 USD), not an estimate
+    # and not a floor of the whole position (R7/S5, Q-B).
     FIXED.weights = {"AAA": D("1.0")}
     ex = date(2005, 2, 2)
     settle_notice = date(2005, 2, 4)
@@ -86,13 +88,13 @@ def test_r7_s5_settlement_uses_its_own_notice_and_actual_amount():
                         prior_close_equity=D(300), peak_equity=D(300))
     result = run_backtest(hist, p, make_limits(), whole,
                           RunSpec(ex, date(2005, 2, 10), SCHED, (1, 0), initial))
-    # Before the settlement notice the residual stays an asset (3 * 0.25 = 0.75).
+    # Before the settlement notice the residual stays in the position (3 * 0.25 = 0.75).
     ex_day = next(d for d in result.days if d.day == ex)
     assert result.final_state.positions["AAA"] == D("0.75") or ex_day.equity > D(0)
-    # The claim, once posted, is the documented 4 USD, not an estimate.
-    assert any(r.kind == "cash_in_lieu" and r.amount == D(4) for r in result.final_state.receivables) \
-        or any(r.kind == "cash_in_lieu" and r.amount == D(4) for r in result.final_state.deferred) \
-        or result.final_state.cash >= D(4)
+    # The claim, once posted, is the frozen residual times the rate (3 USD).
+    assert any(r.kind == "cash_in_lieu" and r.amount == D(3) for r in result.final_state.receivables) \
+        or any(r.kind == "cash_in_lieu" and r.amount == D(3) for r in result.final_state.deferred) \
+        or result.final_state.cash >= D(3)
 
 
 def test_r8_s8_stale_queued_buy_blocks_every_buy():

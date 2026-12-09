@@ -15,7 +15,7 @@ from typing import Any
 
 import trada.data
 from trada.backtest.benchmark import run_benchmark
-from trada.backtest.engine import BacktestError, RunSpec, run_backtest
+from trada.backtest.engine import VALID_PAIRS, BacktestError, RunSpec, run_backtest
 from trada.backtest.report import build_report
 from trada.config import Limits, TradaConfig
 from trada.data.bars import History, total_return_series
@@ -31,6 +31,25 @@ BASELINE_PAIR = (1, 0)
 
 def load_default_calendar() -> ExchangeCalendar:
     return load_calendar(CALENDAR_PATH)
+
+
+def _validate_pair(prereg: Prereg, pair: tuple[int, int]) -> None:
+    """Validate the requested cost/delay pair before any run or selection (R10)."""
+    if pair not in VALID_PAIRS:
+        raise BacktestError(f"pair {pair} is not registered")
+    if tuple(pair) not in prereg.walk_forward["stress_pairs"]:
+        raise BacktestError(f"pair {pair} is not in the registration")
+
+
+def _warmup_start(prereg: Prereg, calendar: ExchangeCalendar, start: date) -> date:
+    """The history start that gives the common warm-up before the scored window: the
+    longest registered lookback plus one session, where the calendar permits (R19,
+    T14). The scored period then begins at the first month-start, not after a cash
+    warm-up inside the window."""
+    max_lookback = max(int(l) for l, _ in prereg.grid_order)
+    anchor = calendar.session_on_or_before(start) or calendar.start
+    idx = calendar.index_of(anchor)
+    return calendar.session_at(max(0, idx - (max_lookback + 1)))
 
 
 def _sizing_from_config(config: TradaConfig, prereg: Prereg):
@@ -83,6 +102,11 @@ def _shv_returns(history: History, prereg: Prereg, calendar: ExchangeCalendar,
         d = calendar.session_before(e)
         if d is None or e not in tr_by_day or d not in tr_by_day or tr_by_day[d] <= 0:
             return None
+        # The preceding close must be a verifiable mark, not the index seed of an
+        # unpriced opening observation (SME should-fix 7).
+        bar_d = history.bar_on(shv, d)
+        if bar_d is None or not bar_d.valid_close:
+            return None
         out.append(float(tr_by_day[e] / tr_by_day[d] - Decimal(1)))
     return out
 
@@ -90,9 +114,10 @@ def _shv_returns(history: History, prereg: Prereg, calendar: ExchangeCalendar,
 def run_synthetic_variant(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
                           fixture: dict, *, start: date, end: date, variant: int,
                           pair: tuple[int, int]) -> dict[str, Any]:
-    # Build from the session before the window so the risk-free proxy has its
-    # preceding close for the first aligned daily return (R18/S13).
-    hist_start = calendar.session_before(start) or start
+    # Build from the common warm-up before the window so the scored period begins at
+    # the first month-start and the risk-free proxy has its preceding close (R19, R18).
+    _validate_pair(prereg, pair)
+    hist_start = _warmup_start(prereg, calendar, start)
     history = build_synthetic_history(fixture, calendar, start=hist_start, end=end)
     _quality(history, prereg, required_start=hist_start, required_end=end)
     result = _run_variant(history, prereg, limits, sizing, calendar,
@@ -112,7 +137,8 @@ def run_synthetic_all(prereg: Prereg, limits: Limits, sizing, calendar: Exchange
     """Run all six variants. Selection always uses the baseline (1, 0) training
     returns; the requested stress pair is evaluated with that same winner (A.5, A.6,
     R10/S1). Returns the selection and, for a stress pair, the winner's stress report."""
-    hist_start = calendar.session_before(start) or start
+    _validate_pair(prereg, pair)
+    hist_start = _warmup_start(prereg, calendar, start)
     history = build_synthetic_history(fixture, calendar, start=hist_start, end=end)
     _quality(history, prereg, required_start=hist_start, required_end=end)
     baseline: list[VariantOutcome] = []

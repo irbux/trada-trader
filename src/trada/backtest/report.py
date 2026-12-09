@@ -137,6 +137,9 @@ def render_text(report: dict[str, Any]) -> str:
     lines.append(f"initial equity {report['initial_equity_usd']} USD")
     if report.get("identity"):
         lines.append(f"run identity {report['identity'].get('hash', '')}")
+    # Vintage, snapshot and ledger are real-data fields supplied only by the guarded
+    # research path (deferred to PR B). The synthetic runner never sets them, so these
+    # lines stay empty here; they are kept for the future real-data format.
     if report.get("vintage") is not None:
         lines.append(f"vintage {report['vintage']} snapshot {report.get('snapshot_digest', '')} "
                      f"retrieved {report.get('retrieval_time', '')}")

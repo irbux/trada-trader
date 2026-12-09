@@ -186,7 +186,8 @@ def test_q4_s8_documented_cash_in_lieu_settlement_releases_after_pay_date():
     ex = date(2005, 2, 2)
     pay = date(2005, 2, 4)
     spl = Split("AAA", ex, D(3), D(1), announced_on=date(2005, 1, 10), evidence_kind="date_only",
-                cash_in_lieu=True, cash_in_lieu_pay_date=pay, cash_in_lieu_amount=D("0.50"))
+                cash_in_lieu=True, cash_in_lieu_pay_date=pay, cash_in_lieu_amount=D("0.50"),
+                cash_in_lieu_announced_on=date(2005, 1, 10), cash_in_lieu_evidence_kind="date_only")
     days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 10))
     bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
     hist = History(calendar=CAL, start=date(2005, 1, 3), bars={"AAA": bars}, splits={"AAA": (spl,)})
@@ -199,11 +200,11 @@ def test_q4_s8_documented_cash_in_lieu_settlement_releases_after_pay_date():
                         prior_close_equity=D(150), peak_equity=D(150))
     result = run_backtest(hist, p, make_limits(), whole,
                           RunSpec(ex, date(2005, 2, 10), SCHED, (1, 0), initial))
-    # 1.5 * 3 = 4.5 -> 4 whole, 0.5 residual becomes a documented claim of 0.50.
+    # 1.5 * 3 = 4.5 -> 4 whole, 0.5 residual; the claim is 0.5 * the 0.50 rate = 0.25.
     assert result.final_state.positions["AAA"] == D(4)
     release = CAL.session_after(pay)
     rel_day = next(d for d in result.days if d.day == release)
-    assert any(r.kind == "cash_in_lieu" for r in result.final_state.receivables) or rel_day.cash >= D("0.50")
+    assert any(r.kind == "cash_in_lieu" for r in result.final_state.receivables) or rel_day.cash >= D("0.25")
 
 
 def test_r20_s1_common_first_execution_for_all_variants():
