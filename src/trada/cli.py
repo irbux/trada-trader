@@ -74,6 +74,29 @@ def build_parser() -> argparse.ArgumentParser:
     jsub.required = True
     jverify = jsub.add_parser("verify", help="verify the hash chain (read-only)")
     jverify.add_argument("--json", action="store_true")
+
+    backtest = sub.add_parser("backtest", help="run a cost-aware backtest (synthetic or guarded real)")
+    backtest.add_argument("--prereg", metavar="FILE", required=True, help="registration TOML")
+    bsource = backtest.add_mutually_exclusive_group(required=True)
+    bsource.add_argument("--synthetic", metavar="FILE", help="seeded synthetic fixture")
+    bsource.add_argument("--window", choices=["train-1"], help="real-data window (guarded)")
+    backtest.add_argument("--start", metavar="YYYY-MM-DD", help="synthetic start")
+    backtest.add_argument("--end", metavar="YYYY-MM-DD", help="synthetic end")
+    backtest.add_argument("--variant", default="all", help="grid order number or 'all'")
+    backtest.add_argument("--pair", default="1,0", help="cost,delay pair: 1,0 | 2,0 | 1,1")
+    backtest.add_argument("--json", action="store_true")
+
+    research = sub.add_parser("research", help="research ledger commands")
+    research.add_argument("--prereg", metavar="FILE", help="registration TOML (for init)")
+    rsub = research.add_subparsers(dest="research_command", metavar="<research command>",
+                                   parser_class=_Parser)
+    rsub.required = True
+    rsub.add_parser("init", help="start the run ledger (one time, by the owner)")
+    rsub.add_parser("verify", help="check the ledger chain and compare it with the reports")
+
+    fetch = sub.add_parser("fetch", help="download real data (refused before the build authorization)")
+    fetch.add_argument("fetch_command", nargs="?", default="bars", choices=["bars", "check", "snapshot"])
+    fetch.add_argument("--source", default="eodhd")
     return parser
 
 
@@ -261,11 +284,118 @@ def cmd_journal_verify(args: argparse.Namespace) -> int:
     return ExitCode.OK if result.ok else ExitCode.JOURNAL_INVALID
 
 
+def _parse_pair(text: str) -> tuple[int, int]:
+    parts = text.split(",")
+    if len(parts) != 2:
+        raise UsageError("--pair must be cost,delay (1,0 | 2,0 | 1,1)")
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except ValueError as exc:
+        raise UsageError("--pair must be two integers") from exc
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    from datetime import date as _date
+    from trada.prereg import load_registration, check_calendar
+    from trada.research import runner
+
+    config = _config(args)
+    limits, _ = load_limits(config.limits_path)
+    prereg = load_registration(args.prereg)
+    calendar = runner.load_default_calendar()
+    check_calendar(prereg, calendar)
+    sizing = runner._sizing_from_config(config, prereg)
+    pair = _parse_pair(args.pair)
+
+    if args.synthetic:
+        if not args.start or not args.end:
+            raise UsageError("--synthetic needs --start and --end")
+        fixture = runner.load_fixture(args.synthetic)
+        start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
+        if args.variant == "all":
+            outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,
+                                               start=start, end=end, pair=pair)
+            selection = outcome["selection"]
+            _out("SYNTHETIC DATA")
+            for number in range(1, prereg.trials + 1):
+                score = selection.scores[number]
+                mark = "eligible" if selection.eligible[number] else "cannot win"
+                _out(f"variant {number}: score {score} ({mark})")
+            _out(f"winner: {selection.winner}" if selection.winner is not None
+                 else "winner: none (cannot certify)")
+            return ExitCode.OK
+        report = runner.run_synthetic_variant(prereg, limits, sizing, calendar, fixture,
+                                              start=start, end=end, variant=int(args.variant), pair=pair)
+        if args.json:
+            _out(canonical_dumps(report))
+        else:
+            from trada.backtest.report import render_text
+            _out(render_text(report))
+        return ExitCode.OK
+
+    # Real data: only train-1 and the pair (1, 0), through the guard.
+    if pair != (1, 0):
+        _err("refused: real data allows only the pair (1, 0)")
+        return ExitCode.USAGE
+    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
+    if not research_dir:
+        _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
+        return ExitCode.USAGE
+    from trada.research.guard import authorize_real_run
+    import trada as _trada
+    package_dir = Path(_trada.__file__).resolve().parent
+    result = authorize_real_run(repo_dir=Path.cwd(), prereg_dir=Path(args.prereg).parent,
+                                limits=limits, sizing_config=config.sizing,
+                                allowed_symbols=limits.allowed_symbols, calendar=calendar,
+                                research_dir=research_dir, package_dir=package_dir,
+                                window=args.window, pair=pair)
+    if not result.ok:
+        for error in result.errors:
+            _err(f"guard: {error}")
+        return ExitCode.USAGE
+    _err("real-data run authorized; the snapshot runner is wired in trada-0005")
+    return ExitCode.OK
+
+
+def cmd_research(args: argparse.Namespace) -> int:
+    from trada.clock import SystemClock
+    from trada.research.ledger import Ledger, init_ledger
+    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
+    if not research_dir:
+        raise UsageError("TRADA_RESEARCH_DIR is required")
+    if args.research_command == "init":
+        from trada.prereg import load_registration
+        prereg_path = Path(args.prereg) if getattr(args, "prereg", None) else None
+        if prereg_path is None:
+            raise UsageError("research init needs --prereg")
+        prereg = load_registration(prereg_path)
+        record = init_ledger(research_dir, SystemClock(), prereg.id, prereg.sha256)
+        _out(f"ledger started: identity {record['hash']}")
+        return ExitCode.OK
+    ledger = Ledger(research_dir, SystemClock())
+    ok, detail = ledger.verify()
+    if not ok:
+        _err(f"ledger FAILED: {detail}")
+        return ExitCode.JOURNAL_INVALID
+    head = ledger.head()
+    _out(f"ok: {len(ledger.records())} records, head {head['hash'] if head else None}")
+    return ExitCode.OK
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    # Only this handler imports trada_fetch, and only when the command runs (C.2, T47).
+    import trada_fetch
+    return int(trada_fetch.main(args.fetch_command, source=args.source))
+
+
 COMMANDS: dict[str, Any] = {
     "run": cmd_run,
     "status": cmd_status,
     "kill": cmd_kill,
     "release": cmd_release,
+    "backtest": lambda args: cmd_backtest(args),
+    "research": lambda args: cmd_research(args),
+    "fetch": lambda args: cmd_fetch(args),
 }
 
 

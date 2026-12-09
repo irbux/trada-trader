@@ -182,3 +182,17 @@ def test_registry():
     assert get_strategy("trend_rank").name == "trend_rank"
     with pytest.raises(StrategyError):
         get_strategy("nope")
+
+def test_t75_trial_count_invariant(tmp_path):
+    text = (PREREG / "base-trend-001.toml").read_text()
+    # A successor with 6 prior trials and 6 variants needs cumulative_trials = 12.
+    bad = text.replace("prior_trials = 0", "prior_trials = 6", 1)
+    path = tmp_path / "bad.toml"
+    path.write_text(bad)  # cumulative_trials stays 6 -> refused
+    with pytest.raises(PreregError, match="cumulative_trials"):
+        load_registration(path)
+    good = bad.replace("cumulative_trials = 6", "cumulative_trials = 12", 1)
+    path2 = tmp_path / "good.toml"
+    path2.write_text(good)
+    p = load_registration(path2)
+    assert p.cumulative_trials == 12

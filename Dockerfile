@@ -16,6 +16,7 @@ RUN useradd --create-home --shell /usr/sbin/nologin trada
 WORKDIR /app
 COPY pyproject.toml ./
 COPY tests ./tests
+COPY prereg ./prereg
 RUN chown -R trada:trada /app
 USER trada
 CMD ["trada", "--help"]

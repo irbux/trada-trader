@@ -289,6 +289,8 @@ def load_registration(path: str | Path) -> Prereg:
     order = grid["order"]
     if grid["trials"] != len(order):
         raise PreregError("grid.trials must equal the number of grid entries")
+    if v["lineage"]["cumulative_trials"] != v["lineage"]["prior_trials"] + grid["trials"]:
+        raise PreregError("cumulative_trials must equal prior_trials + grid.trials (T75)")
     for lookback, top_k in order:
         if lookback not in grid["lookback_sessions"] or top_k not in grid["top_k"]:
             raise PreregError("a grid entry is not in lookback_sessions/top_k")
@@ -426,3 +428,94 @@ def check_limits_and_sizing(prereg: Prereg, limits: Any, sizing_config: Any,
                 raise PreregError(f"sizing.{key} differs from the registration")
         elif cfg_value != reg_value:
             raise PreregError(f"sizing.{key} differs from the registration")
+
+BUILD_SCHEMA = "trada/prereg-build/1"
+VINTAGES_SCHEMA = "trada/prereg-vintages/1"
+
+_BUILD_SCHEMA: dict[str, Any] = {
+    "schema": "str", "registration": "str", "code_commit": "str",
+    "source_tree_digest": "str", "settings_digest": "str",
+    "review_references": "str_list", "authorized_by": "str", "authorized_on": "str",
+}
+
+_VINTAGE_ENTRY_SCHEMA: dict[str, Any] = {
+    "number": "int", "snapshot_digest": "str", "source": "str", "plan": "str",
+    "schema": "str", "retrieval_time": "str", "calendar_hash": "str", "scope": "str",
+    "ledger_identity": "str", "acceptance_report_digest": "str",
+    "accepted_by": "str", "accepted_on": "str", "reason": "str",
+}
+
+
+@dataclass(frozen=True)
+class Build:
+    registration: str
+    code_commit: str
+    source_tree_digest: str
+    settings_digest: str
+    review_references: tuple[str, ...]
+    authorized_by: str
+    authorized_on: str
+    sha256: str
+
+
+def load_build(path: str | Path) -> Build:
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != BUILD_SCHEMA:
+        raise PreregError(f"build schema must be {BUILD_SCHEMA!r}")
+    v = _validate(data, _BUILD_SCHEMA, "")
+    return Build(v["registration"], v["code_commit"], v["source_tree_digest"],
+                 v["settings_digest"], v["review_references"], v["authorized_by"],
+                 v["authorized_on"], digest)
+
+
+@dataclass(frozen=True)
+class Vintage:
+    number: int
+    snapshot_digest: str
+    source: str
+    plan: str
+    schema: str
+    retrieval_time: str
+    calendar_hash: str
+    scope: str
+    ledger_identity: str
+    acceptance_report_digest: str
+    accepted_by: str
+    accepted_on: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class VintagesFile:
+    registration: str
+    entries: tuple[Vintage, ...]
+    sha256: str
+
+    @property
+    def newest(self) -> Vintage | None:
+        return max(self.entries, key=lambda v: v.number) if self.entries else None
+
+
+def load_vintages(path: str | Path) -> VintagesFile:
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != VINTAGES_SCHEMA:
+        raise PreregError(f"vintages schema must be {VINTAGES_SCHEMA!r}")
+    registration = data.get("registration")
+    if not isinstance(registration, str) or not registration:
+        raise PreregError("vintages.registration must be a non-empty string")
+    entries_raw = data.get("entry", [])
+    if not isinstance(entries_raw, list):
+        raise PreregError("vintages entry must be a list of tables")
+    entries: list[Vintage] = []
+    for item in entries_raw:
+        v = _validate(item, _VINTAGE_ENTRY_SCHEMA, "entry")
+        if v["scope"] not in ("train-1", "full"):
+            raise PreregError("vintage scope must be 'train-1' or 'full'")
+        entries.append(Vintage(v["number"], v["snapshot_digest"], v["source"], v["plan"],
+                               v["schema"], v["retrieval_time"], v["calendar_hash"], v["scope"],
+                               v["ledger_identity"], v["acceptance_report_digest"],
+                               v["accepted_by"], v["accepted_on"], v["reason"]))
+    extra = set(data) - {"schema", "registration", "entry"}
+    if extra:
+        raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
+    return VintagesFile(registration, tuple(entries), digest)
