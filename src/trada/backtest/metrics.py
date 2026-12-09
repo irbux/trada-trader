@@ -8,6 +8,7 @@ gives "undefined", not 0. A missing SHV window gives "not_available".
 from __future__ import annotations
 
 import math
+import statistics
 from typing import Sequence
 
 SESSIONS_PER_YEAR = 252
@@ -31,9 +32,15 @@ def sample_std(values: Sequence[float]) -> float:
     first = values[0]
     if all(x == first for x in values):
         return 0.0
-    m = mean(values)
-    variance = math.fsum((x - m) ** 2 for x in values) / (len(values) - 1)
-    return math.sqrt(variance)
+    scale = max(abs(x) for x in values)
+    if scale == 0.0:
+        return 0.0
+    # Scale by a power of two (exact) so close values do not lose precision and
+    # tiny distinct values do not underflow to zero variance (R21/S15). The
+    # standard-library stable deviation is scale-invariant under a power of two.
+    factor = 2.0 ** math.floor(math.log2(scale))
+    scaled = [x / factor for x in values]
+    return statistics.stdev(scaled) * factor
 
 
 def sharpe(returns: Sequence[float]) -> float | str:

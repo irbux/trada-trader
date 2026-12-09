@@ -27,7 +27,14 @@ CACHE_SCHEMA = "trada/price-cache/1"
 BAR_COLUMNS = ("date", "bar_class", "open", "high", "low", "close", "volume", "vendor_adj_close")
 EVENT_COLUMNS = ("kind", "ex_date", "pay_date", "record_date", "amount",
                  "split_new", "split_old", "announced_on", "announcement_evidence_kind",
-                 "announcement_time", "cash_in_lieu", "cash_in_lieu_pay_date", "cash_in_lieu_amount")
+                 "announcement_time", "cash_in_lieu", "cash_in_lieu_pay_date", "cash_in_lieu_amount",
+                 "cash_in_lieu_announced_on", "cash_in_lieu_evidence_kind",
+                 "cash_in_lieu_announcement_time")
+# The original v1 event header (nine columns). A generation written by the old
+# writer still reads: the added fields default to empty (finding 16).
+LEGACY_EVENT_COLUMNS = ("kind", "ex_date", "pay_date", "record_date", "amount",
+                        "split_new", "split_old", "announced_on", "announcement_evidence_kind")
+EVENT_HEADER_FORMS = (EVENT_COLUMNS, LEGACY_EVENT_COLUMNS)
 
 
 class CacheError(ValueError):
@@ -84,7 +91,9 @@ def events_to_rows(dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
                      "split_new": "", "split_old": "", "announced_on": _s(div.announced_on),
                      "announcement_evidence_kind": div.evidence_kind or "",
                      "announcement_time": _t(div.announced_at),
-                     "cash_in_lieu": "", "cash_in_lieu_pay_date": "", "cash_in_lieu_amount": ""})
+                     "cash_in_lieu": "", "cash_in_lieu_pay_date": "", "cash_in_lieu_amount": "",
+                     "cash_in_lieu_announced_on": "", "cash_in_lieu_evidence_kind": "",
+                     "cash_in_lieu_announcement_time": ""})
     for split in splits:
         rows.append({"kind": "split", "ex_date": _s(split.ex_date), "pay_date": "", "record_date": "",
                      "amount": "", "split_new": _d(split.new), "split_old": _d(split.old),
@@ -93,13 +102,18 @@ def events_to_rows(dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
                      "announcement_time": _t(split.announced_at),
                      "cash_in_lieu": _b(split.cash_in_lieu),
                      "cash_in_lieu_pay_date": _s(split.cash_in_lieu_pay_date),
-                     "cash_in_lieu_amount": _d(split.cash_in_lieu_amount)})
+                     "cash_in_lieu_amount": _d(split.cash_in_lieu_amount),
+                     "cash_in_lieu_announced_on": _s(split.cash_in_lieu_announced_on),
+                     "cash_in_lieu_evidence_kind": split.cash_in_lieu_evidence_kind or "",
+                     "cash_in_lieu_announcement_time": _t(split.cash_in_lieu_announced_at)})
     for term in terminations:
         rows.append({"kind": "termination", "ex_date": _s(term.day), "pay_date": "", "record_date": "",
                      "amount": _d(term.proceeds), "split_new": "", "split_old": "",
                      "announced_on": "", "announcement_evidence_kind": "",
                      "announcement_time": "", "cash_in_lieu": "",
-                     "cash_in_lieu_pay_date": "", "cash_in_lieu_amount": ""})
+                     "cash_in_lieu_pay_date": "", "cash_in_lieu_amount": "",
+                     "cash_in_lieu_announced_on": "", "cash_in_lieu_evidence_kind": "",
+                     "cash_in_lieu_announcement_time": ""})
     return rows
 
 
@@ -122,7 +136,10 @@ def rows_to_events(symbol: str, rows: list[dict[str, str]]) -> tuple[
                              _parse_d(row["split_old"]), announced, evidence, announced_at,
                              cash_in_lieu=row.get("cash_in_lieu", "") == "true",
                              cash_in_lieu_pay_date=_parse_s(row.get("cash_in_lieu_pay_date", "")),
-                             cash_in_lieu_amount=_parse_d(row.get("cash_in_lieu_amount", ""))))
+                             cash_in_lieu_amount=_parse_d(row.get("cash_in_lieu_amount", "")),
+                             cash_in_lieu_announced_on=_parse_s(row.get("cash_in_lieu_announced_on", "")),
+                             cash_in_lieu_evidence_kind=row.get("cash_in_lieu_evidence_kind", "") or None,
+                             cash_in_lieu_announced_at=_parse_t(row.get("cash_in_lieu_announcement_time", ""))))
         elif kind == "termination":
             terms.append(Termination(symbol, _parse_s(row["ex_date"]), _parse_d(row["amount"])))
         else:
@@ -147,6 +164,16 @@ def _read_csv(path: Path, columns: tuple[str, ...]) -> list[dict[str, str]]:
         return [dict(row) for row in reader]
 
 
+def _event_columns_for(path: Path) -> tuple[str, ...]:
+    """Accept the current event header or the original v1 nine-column header (16)."""
+    with path.open(newline="", encoding="utf-8") as handle:
+        header = tuple(csv.DictReader(handle).fieldnames or ())
+    for form in EVENT_HEADER_FORMS:
+        if header == form:
+            return form
+    raise CacheError(f"{path.name}: wrong columns")
+
+
 def bar_content_digest(rows: list[dict[str, str]]) -> str:
     """Covers date, bar class and as-traded OHLC. Leaves out volume and vendor_adj_close."""
     covered = [{"date": r["date"], "bar_class": r["bar_class"], "open": r["open"],
@@ -154,8 +181,8 @@ def bar_content_digest(rows: list[dict[str, str]]) -> str:
     return hash_canonical(covered)
 
 
-def event_content_digest(rows: list[dict[str, str]]) -> str:
-    covered = [{k: r.get(k, "") for k in EVENT_COLUMNS} for r in rows]
+def event_content_digest(rows: list[dict[str, str]], columns: tuple[str, ...] = EVENT_COLUMNS) -> str:
+    covered = [{k: r.get(k, "") for k in columns} for r in rows]
     return hash_canonical(covered)
 
 
@@ -292,9 +319,14 @@ class PinnedReader:
             raw = path.read_bytes()
             if sha256_hex(raw) != entry["sha256"]:
                 raise CacheError(f"{symbol} {kind}: file digest does not match")
-            columns = BAR_COLUMNS if kind == "bars" else EVENT_COLUMNS
-            rows = _read_csv(path, columns)
-            content = bar_content_digest(rows) if kind == "bars" else event_content_digest(rows)
+            if kind == "bars":
+                columns = BAR_COLUMNS
+                rows = _read_csv(path, columns)
+                content = bar_content_digest(rows)
+            else:
+                columns = _event_columns_for(path)
+                rows = _read_csv(path, columns)
+                content = event_content_digest(rows, columns)
             if content != entry["content_digest"]:
                 raise CacheError(f"{symbol} {kind}: content digest does not match")
             if kind == "bars":

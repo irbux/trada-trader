@@ -271,6 +271,13 @@ class Prereg:
         return {"lookback_sessions": lookback, "top_k": top_k}
 
 
+def _iso_date(value: Any, where: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except (ValueError, TypeError) as exc:
+        raise PreregError(f"{where}: invalid ISO date {value!r}") from exc
+
+
 def load_registration(path: str | Path) -> Prereg:
     data, digest = _read_toml(Path(path))
     if data.get("schema") != REGISTRATION_SCHEMA:
@@ -303,8 +310,8 @@ def load_registration(path: str | Path) -> Prereg:
     return Prereg(
         id=v["id"], raw=v, sha256=digest, symbols=v["universe"]["symbols"],
         benchmark=v["universe"]["benchmark"], risk_free_proxy=v["universe"]["risk_free_proxy"],
-        history_start=date.fromisoformat(v["history"]["start"]),
-        history_end=date.fromisoformat(v["history"]["end"]),
+        history_start=_iso_date(v["history"]["start"], "history.start"),
+        history_end=_iso_date(v["history"]["end"], "history.end"),
         calendar_name=v["calendar"]["name"], calendar_version=v["calendar"]["version"],
         calendar_sha256=v["calendar"]["sha256"], sizing=sizing, costs=costs, fees=fees,
         initial_equity_usd=v["account"]["initial_equity_usd"], limits=v["limits"],
@@ -366,7 +373,7 @@ def check_fold_dates(prereg: Prereg, calendar: ExchangeCalendar) -> None:
     wf = prereg.walk_forward
     folds = compute_folds(calendar, train_sessions=wf["train_sessions"], gap_sessions=wf["gap_sessions"],
                           test_sessions=wf["test_sessions"], step_sessions=wf["step_sessions"],
-                          first_train_open=date.fromisoformat(wf["first_train_open"]),
+                          first_train_open=_iso_date(wf["first_train_open"], "walk_forward.first_train_open"),
                           count=len(wf["train_starts"]))
     train_starts = [f.train_start.isoformat() for f in folds]
     test_starts = [f.test_start.isoformat() for f in folds]

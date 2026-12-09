@@ -94,10 +94,13 @@ class QualityReport:
                     and res.kind == "confirm_reported_value":
                 continue
             if res is not None and not issue.is_flag and res.kind in {
-                    "supply_missing_fact", "correct_fact", "document_halt", "document_termination"}:
-                # A factual resolution supplies the missing fact; the corrected
-                # record is a new vintage. Here it clears the named error.
+                    "document_halt", "document_termination"}:
+                # A documented halt or termination explains the error without a data
+                # correction, so it clears the named error.
                 continue
+            # A factual correction (supply_missing_fact, correct_fact) makes a new
+            # vintage: the corrected record must appear in the accepted data before
+            # the stop clears. It does not clear an error still present here (R9/S10).
             out.append(issue)
         return tuple(out)
 
@@ -148,6 +151,10 @@ def _check_bar_fields(symbol: str, bars: tuple[Bar, ...], issues: list[QualityIs
                     issues.append(_issue(2, symbol, bar.day, "low <= open, close <= high", is_flag=False))
         if bar.volume is not None and bar.volume < ZERO:
             issues.append(_issue(2, symbol, bar.day, "volume must be >= 0", is_flag=False))
+        if bar.bar_class == "no_eligible_price":
+            # Volume with no eligible open is a quality flag (C.2, T39, R9/S10).
+            issues.append(_issue(3, symbol, bar.day,
+                                 "no eligible price with positive volume", is_flag=True))
 
 
 def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],

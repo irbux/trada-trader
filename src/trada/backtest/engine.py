@@ -18,7 +18,7 @@ from trada.config import Limits
 from trada.data.bars import Bar, History, carried_mark, last_valid_close
 from trada.data.calendar import ExchangeCalendar
 from trada.data.events import Dividend, Split, is_known_before_open, split_factor_on
-from trada.fees import compute_day_fees, fill_price
+from trada.fees import buy_fees, compute_day_fees, fill_price
 from trada.models import AccountSnapshot, Position
 from trada.prereg import Fees, Prereg, Sizing
 from trada.rules import FundingInputs, check_account, check_plan
@@ -223,22 +223,70 @@ def _target_for(targets: tuple[tuple[date, Mapping[str, Decimal]], ...],
     return chosen
 
 
+def _notice_close_session(calendar: ExchangeCalendar, announced_on: date,
+                          evidence_kind: str | None, announced_at) -> date | None:
+    """The first session at whose close a notice was available (A.8, R6/S4).
+
+    A notice on a session day is available at that close, unless it is timed at or
+    after the exchange close, in which case the next session is the first close. A
+    notice on a non-session day (a weekend or holiday) is available at the next
+    session's close. A Saturday notice therefore posts on Monday, not Friday.
+    """
+    if calendar.is_session_day(announced_on):
+        if (evidence_kind == "date_time" and announced_at is not None
+                and announced_at >= calendar.close_time(announced_on)):
+            return calendar.session_after(announced_on)
+        return announced_on
+    return calendar.session_after(announced_on)
+
+
 def _posting_session(calendar: ExchangeCalendar, div: Dividend) -> date:
-    """The session at whose close a distribution is posted (A.8, R1).
+    """The session at whose close a distribution is posted (A.8, R1, R6/S4).
 
     A distribution known before the open of its ex-date is posted before that
     session's submission (posting = ex-date). An unannounced one is posted at the
-    close of its ex-date, or at the close of the later notice session when the
-    source gives a notice date after the ex-date.
+    close of its ex-date. A later notice posts at the first close at which it was
+    available, never at a session before the notice.
     """
     d = calendar.session_before(div.ex_date)
     if d is not None and is_known_before_open(div.announced_on, div.evidence_kind, d,
                                               div.announced_at, calendar.close_time(d)):
         return div.ex_date
-    if div.announced_on is None or div.announced_on <= div.ex_date:
+    if div.announced_on is None:
         return div.ex_date
-    notice = calendar.session_on_or_before(div.announced_on) or div.ex_date
-    return max(notice, div.ex_date)
+    notice_close = _notice_close_session(calendar, div.announced_on, div.evidence_kind,
+                                         div.announced_at)
+    if notice_close is None:
+        return div.ex_date
+    return max(notice_close, div.ex_date)
+
+
+def _settlement_posting_session(calendar: ExchangeCalendar, split, ex_date: date) -> date:
+    """The first close at which a cash-in-lieu settlement notice was available (R7/S5)."""
+    if split.cash_in_lieu_announced_on is None:
+        return ex_date
+    notice_close = _notice_close_session(calendar, split.cash_in_lieu_announced_on,
+                                         split.cash_in_lieu_evidence_kind,
+                                         split.cash_in_lieu_announced_at)
+    return max(notice_close, ex_date) if notice_close is not None else ex_date
+
+
+def _pending_with_fees(orders, marks, limits, cost_per_side, fees, multiplier) -> tuple:
+    """Pending intents whose reserved cost includes the applicable buy fees, so a
+    later plan cannot spend cash the due plan has committed to fees (R8/S8)."""
+    buys = [(o.qty, o.qty * marks[o.symbol]) for o in orders if o.side == "buy"]
+    total_fee = buy_fees(buys, fees, multiplier)
+    notional = sum((q * m for q, m in buys), ZERO)
+    out = []
+    for o in orders:
+        if o.side != "buy":
+            out.append(PendingIntent(o.symbol, o.side, o.qty, ZERO))
+            continue
+        value = o.qty * marks[o.symbol]
+        base = value * (ONE + limits.buy_reserve) * (ONE + cost_per_side)
+        share = value / notional if notional > ZERO else ZERO
+        out.append(PendingIntent(o.symbol, o.side, o.qty, base + total_fee * share))
+    return tuple(out)
 
 
 def _run_spec_lookback(prereg: Prereg) -> int:
@@ -262,7 +310,15 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     fees = prereg.fees
     symbols = prereg.symbols
     max_lookback = _run_spec_lookback(prereg)
+    if spec.initial_state is None:
+        available = len(calendar.sessions_between(history.start, spec.end))
+        if available < max_lookback + 1:
+            raise BacktestError(
+                f"insufficient history for the common warm-up: {available} sessions, "
+                f"need {max_lookback + 1} (T14)")
     targets = _decision_targets(history, prereg, spec, max_lookback)
+    if spec.initial_state is None and not targets:
+        raise BacktestError("insufficient history: no decision session after the common warm-up (T14)")
 
     if spec.initial_state is not None:
         state = spec.initial_state
@@ -318,23 +374,22 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                     rounded = floor_step(new_qty, sizing.quantity_step)
                     residual = new_qty - rounded
                     if residual > ZERO:
-                        known = is_known_before_open(split.announced_on, split.evidence_kind, d,
-                                                     split.announced_at, close_d)
-                        mark = _mark_for(history, symbol, d, e, known_only=True, close_time=close_d)
-                        amount = (split.cash_in_lieu_amount if split.cash_in_lieu_amount is not None
-                                  else _round_cent(residual * (mark or ZERO)))
-                        if known:
+                        # The documented amount is the actual proceeds, not an estimate
+                        # from a mark. The settlement has its own evidence time (R7/S5).
+                        amount = split.cash_in_lieu_amount
+                        settle_known = is_known_before_open(split.cash_in_lieu_announced_on,
+                                                            split.cash_in_lieu_evidence_kind, d,
+                                                            split.cash_in_lieu_announced_at, close_d)
+                        if settle_known:
                             positions[symbol] = rounded
                             receivables.append(Receivable("cash_in_lieu", symbol, amount, e,
                                                           _release_session(calendar, split.cash_in_lieu_pay_date)))
                         else:
-                            probe = Dividend(symbol, e, ZERO, pay_date=split.cash_in_lieu_pay_date,
-                                             announced_on=split.announced_on,
-                                             evidence_kind=split.evidence_kind,
-                                             announced_at=split.announced_at)
+                            # The residual stays an exact-decimal asset until the settlement
+                            # notice is public; the claim posts at its first available close.
+                            settle_ps = _settlement_posting_session(calendar, split, e)
                             deferred.append(Entitlement(symbol, amount, e, split.cash_in_lieu_pay_date,
-                                                        _posting_session(calendar, probe),
-                                                        kind="cash_in_lieu", residual_qty=residual))
+                                                        settle_ps, kind="cash_in_lieu", residual_qty=residual))
             for div in history.dividends.get(symbol, ()):
                 if div.ex_date != e:
                     continue
@@ -409,17 +464,16 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 if plan_orders:
                     reserved = {s: m * (ONE + limits.buy_reserve) for s, m in marks.items()}
                     funding = FundingInputs(cash, reserved, cost_per_side, fees, cost_multiplier)
-                    report = check_plan(plan_orders, account, pos_models, marks, limits, funding)
+                    report = check_plan(plan_orders, account, pos_models, marks, limits, funding,
+                                        registered=True)
                     if not report.passed:
                         halt_reason = "rejected_plan"
                         rejected.append({"day": e.isoformat(),
                                          "breaches": [b.to_data() for b in report.breaches]})
                         plan_orders = ()
                 if active_target is not None and not halt_reason:
-                    due_pending = tuple(PendingIntent(o.symbol, o.side, o.qty,
-                                                      o.qty * marks[o.symbol] * (ONE + limits.buy_reserve)
-                                                      * (ONE + cost_per_side) if o.side == "buy" else ZERO)
-                                        for o in plan_orders)
+                    due_pending = _pending_with_fees(plan_orders, marks, limits, cost_per_side,
+                                                     fees, cost_multiplier)
                     nxt = size_plan(session_date=e, target_weights=active_target, marks=marks,
                                     stale=frozenset(stale), blocked={}, account=account,
                                     positions=positions, pending=due_pending, limits=limits,
@@ -432,10 +486,8 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                         rejected.append({"day": e.isoformat(), "reason": nxt.reason})
                         plan_orders = ()
                     else:
-                        queue = tuple(PendingIntent(
-                            o.symbol, o.side, o.qty,
-                            o.qty * marks[o.symbol] * (ONE + limits.buy_reserve) * (ONE + cost_per_side)
-                            if o.side == "buy" else ZERO) for o in nxt.orders)
+                        queue = _pending_with_fees(nxt.orders, marks, limits, cost_per_side,
+                                                   fees, cost_multiplier)
             elif active_target is not None:
                 result = size_plan(session_date=e, target_weights=active_target, marks=marks,
                                    stale=frozenset(stale), blocked={}, account=account,
@@ -450,7 +502,8 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                     plan_orders = result.orders
                     reserved = {s: m * (ONE + limits.buy_reserve) for s, m in marks.items()}
                     funding = FundingInputs(spendable, reserved, cost_per_side, fees, cost_multiplier)
-                    report = check_plan(plan_orders, account, pos_models, marks, limits, funding)
+                    report = check_plan(plan_orders, account, pos_models, marks, limits, funding,
+                                        registered=True)
                     if not report.passed:
                         halt_reason = "rejected_plan"
                         rejected.append({"day": e.isoformat(),
@@ -538,7 +591,9 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
             if not report.passed:
                 breach = report.breaches[0]
                 kill = KillRecord(e, breach.rule, Decimal(str(breach.observed)) if breach.observed is not None else ZERO)
-                halt_reason = halt_reason or breach.rule
+                # The kill takes display precedence on its trigger day, even when a
+                # funding failure also latched today; both records are kept (R14/S12).
+                halt_reason = breach.rule
                 queue = ()
         gross = sum((positions.get(s, ZERO) * close_marks.get(s, ZERO) for s in symbols), ZERO)
         gross_ratio = gross / equity if equity > ZERO else ZERO

@@ -35,7 +35,7 @@ class BenchmarkState:
     cash: Decimal
     positions: Mapping[str, Decimal]
     receivables: tuple[tuple[date | None, Decimal], ...] = ()
-    deferred: tuple[tuple[date, Decimal, date | None], ...] = ()
+    deferred: tuple[tuple[date, Decimal, date | None, str, Decimal], ...] = ()
     invested: bool = False
 
 
@@ -81,7 +81,8 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                   initial_cash: Decimal | None = None,
                   initial_positions: Mapping[str, Decimal] | None = None,
                   initial_state: BenchmarkState | None = None) -> BenchmarkResult:
-    from trada.backtest.engine import _posting_session, _release_session, _round_cent
+    from trada.backtest.engine import (_posting_session, _release_session, _round_cent,
+                                       _settlement_posting_session)
     calendar = history.calendar
     symbol = prereg.benchmark
     multiplier = Decimal(pair[0])
@@ -112,11 +113,30 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
         d = calendar.session_before(e)
         close_d = calendar.close_time(d) if d is not None else None
         positions_before = dict(positions)
-        # Actions of e: a known split keeps exact decimal quantities (Q4/S8).
+        # Actions of e: a known split keeps exact decimal quantities (Q4/S8). A
+        # documented settlement applies the same way as the engine (R7/S5).
         for split in splits:
-            if split.ex_date == e and is_known_before_open(split.announced_on, split.evidence_kind,
-                                                          d, split.announced_at, close_d):
-                positions[symbol] = positions.get(symbol, ZERO) * split.factor
+            if split.ex_date != e or not is_known_before_open(split.announced_on, split.evidence_kind,
+                                                              d, split.announced_at, close_d):
+                continue
+            new_qty = positions.get(symbol, ZERO) * split.factor
+            positions[symbol] = new_qty
+            if split.has_documented_settlement:
+                rounded = floor_step(new_qty, step)
+                residual = new_qty - rounded
+                if residual > ZERO:
+                    amount = split.cash_in_lieu_amount
+                    release = _release_session(calendar, split.cash_in_lieu_pay_date)
+                    settle_known = is_known_before_open(split.cash_in_lieu_announced_on,
+                                                        split.cash_in_lieu_evidence_kind, d,
+                                                        split.cash_in_lieu_announced_at, close_d)
+                    if settle_known:
+                        positions[symbol] = rounded
+                        receivables.append((release, amount))
+                    else:
+                        settle_ps = _settlement_posting_session(calendar, split, e)
+                        deferred.append((settle_ps, amount, split.cash_in_lieu_pay_date,
+                                         "cash_in_lieu", residual))
         for div in divs:
             if div.ex_date != e:
                 continue
@@ -130,7 +150,7 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                                                 div.announced_at, close_d):
                 receivables.append((release, amount))
             else:
-                deferred.append((ps, amount, div.pay_date))
+                deferred.append((ps, amount, div.pay_date, "dividend", ZERO))
         # Mark before the investment (carried close of d).
         bar = history.bar_on(symbol, e)
         mark_pre = carried_mark(history.bars_of(symbol), divs, splits, execution_session=e,
@@ -169,11 +189,13 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
         receivables = still
         # Post deferred at their own posting session close.
         remaining = []
-        for ps, amount, pay in deferred:
+        for ps, amount, pay, kind, residual in deferred:
             if ps <= e:
+                if kind == "cash_in_lieu":
+                    positions[symbol] = floor_step(positions.get(symbol, ZERO), step)
                 receivables.append((_release_session(calendar, pay) if pay else None, amount))
             else:
-                remaining.append((ps, amount, pay))
+                remaining.append((ps, amount, pay, kind, residual))
         deferred = remaining
         # Mark at the close.
         if bar is not None and bar.valid_close:

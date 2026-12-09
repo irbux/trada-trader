@@ -297,7 +297,10 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     if not args.start or not args.end:
         raise UsageError("--synthetic needs --start and --end")
     fixture = runner.load_fixture(args.synthetic)
-    start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
+    try:
+        start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
+    except ValueError as exc:
+        raise UsageError(f"--start and --end must be ISO dates (YYYY-MM-DD): {exc}") from exc
 
     if args.variant == "all":
         outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,

@@ -57,6 +57,9 @@ class Split:
     cash_in_lieu: bool = False
     cash_in_lieu_pay_date: date | None = None
     cash_in_lieu_amount: Decimal | None = None
+    cash_in_lieu_announced_on: date | None = None
+    cash_in_lieu_evidence_kind: str | None = None
+    cash_in_lieu_announced_at: time | None = None
 
     def __post_init__(self) -> None:
         if self.old <= ZERO or self.new <= ZERO:
@@ -67,6 +70,10 @@ class Split:
             raise EventError(f"{self.symbol}: a notice time needs evidence kind date_time")
         if self.cash_in_lieu_amount is not None and self.cash_in_lieu_amount < ZERO:
             raise EventError(f"{self.symbol}: a negative cash-in-lieu amount is rejected")
+        if self.cash_in_lieu_evidence_kind is not None and self.cash_in_lieu_evidence_kind not in EVIDENCE_KINDS:
+            raise EventError(f"{self.symbol}: unknown settlement evidence kind")
+        if self.cash_in_lieu_announced_at is not None and self.cash_in_lieu_evidence_kind != "date_time":
+            raise EventError(f"{self.symbol}: a settlement notice time needs evidence kind date_time")
 
     @property
     def factor(self) -> Decimal:
@@ -74,7 +81,10 @@ class Split:
 
     @property
     def has_documented_settlement(self) -> bool:
-        return self.cash_in_lieu and self.cash_in_lieu_pay_date is not None
+        # A documented settlement needs the flag, a pay date AND an explicit amount.
+        # Without an amount the below-step part stays an exact-decimal asset (R7/S5, Q4).
+        return (self.cash_in_lieu and self.cash_in_lieu_pay_date is not None
+                and self.cash_in_lieu_amount is not None)
 
 
 @dataclass(frozen=True)

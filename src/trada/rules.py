@@ -44,9 +44,12 @@ def _order_price(order: OrderIntent, prices: Mapping[str, Decimal]) -> Decimal |
 
 def check_plan(orders: Sequence[OrderIntent], account: AccountSnapshot,
                positions: Mapping[str, Position], prices: Mapping[str, Decimal],
-               limits: Limits, funding: FundingInputs | None = None) -> RuleReport:
+               limits: Limits, funding: FundingInputs | None = None,
+               registered: bool = False) -> RuleReport:
     """Evaluate R1 to R12 and collect every breach. Any breach rejects the plan.
-    R12 runs only for a plan with at least one buy and only when funding is given."""
+    R12 runs for a plan with at least one buy when funding is given. A registered
+    (research) buy also requires complete funding inputs: no funding object rejects
+    the plan (R8/S8)."""
     breaches: list[Breach] = []
     equity = account.equity
 
@@ -162,7 +165,11 @@ def check_plan(orders: Sequence[OrderIntent], account: AccountSnapshot,
                                    limits.min_cash_buffer))
 
     # R12: buy funding. No planned sale gives a credit. Equality passes. A buy
-    # with a missing price or reserved mark rejects the plan (R24/S4).
+    # with a missing price or reserved mark rejects the plan (R24/S4). A registered
+    # buy with no funding object at all also rejects (R8/S8).
+    if has_buy and funding is None and registered:
+        breaches.append(Breach("R12", "buy_funding_inputs", "plan", None, None,
+                               "funding inputs for each registered buy"))
     if has_buy and funding is not None:
         buy_orders = [o for o in orders if o.side == "buy"]
         exact = ZERO

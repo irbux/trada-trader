@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import random
-from datetime import date
+from datetime import date, time
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,21 @@ def _dec(value: Any, where: str) -> Decimal:
     if not result.is_finite():
         raise SyntheticError(f"{where}: must be finite")
     return result
+
+
+def _time(value: Any, where: str) -> time | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise SyntheticError(f"{where}: must be an HH:MM[:SS] string")
+    try:
+        return time.fromisoformat(value)
+    except ValueError as exc:
+        raise SyntheticError(f"{where}: invalid time {value!r}") from exc
+
+
+def _date_opt(value: Any) -> date | None:
+    return date.fromisoformat(value) if value else None
 
 
 def load_fixture(path: str | Path) -> dict[str, Any]:
@@ -113,18 +128,26 @@ def build_synthetic_history(fixture: dict[str, Any], calendar: ExchangeCalendar,
     for event in fixture.get("events", []):
         symbol = event["symbol"]
         kind = event["kind"]
-        announced = date.fromisoformat(event["announced_on"]) if event.get("announced_on") else None
+        announced = _date_opt(event.get("announced_on"))
         evidence = event.get("announcement_evidence_kind")
+        announced_at = _time(event.get("announcement_time"), "announcement_time")
         if kind == "dividend":
             dividends.setdefault(symbol, []).append(Dividend(
                 symbol, date.fromisoformat(event["ex_date"]), _dec(event["amount"], "amount"),
-                date.fromisoformat(event["pay_date"]) if event.get("pay_date") else None,
-                date.fromisoformat(event["record_date"]) if event.get("record_date") else None,
-                announced, evidence))
+                _date_opt(event.get("pay_date")), _date_opt(event.get("record_date")),
+                announced, evidence, announced_at))
         elif kind == "split":
             splits.setdefault(symbol, []).append(Split(
                 symbol, date.fromisoformat(event["ex_date"]), _dec(event["new"], "new"),
-                _dec(event["old"], "old"), announced, evidence))
+                _dec(event["old"], "old"), announced, evidence, announced_at,
+                cash_in_lieu=event.get("cash_in_lieu", False),
+                cash_in_lieu_pay_date=_date_opt(event.get("cash_in_lieu_pay_date")),
+                cash_in_lieu_amount=(_dec(event["cash_in_lieu_amount"], "cash_in_lieu_amount")
+                                     if event.get("cash_in_lieu_amount") else None),
+                cash_in_lieu_announced_on=_date_opt(event.get("cash_in_lieu_announced_on")),
+                cash_in_lieu_evidence_kind=event.get("cash_in_lieu_evidence_kind"),
+                cash_in_lieu_announced_at=_time(event.get("cash_in_lieu_announcement_time"),
+                                                "cash_in_lieu_announcement_time")))
         elif kind == "termination":
             terminations[symbol] = Termination(
                 symbol, date.fromisoformat(event["date"]),

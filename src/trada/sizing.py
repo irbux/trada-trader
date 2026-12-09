@@ -102,8 +102,10 @@ def _round_drop(orders: list[OrderIntent], marks: Mapping[str, Decimal],
         if order.side == "sell":
             held = positions.get(order.symbol, ZERO)
             qty = min(qty, held)
-            if qty >= held and held > ZERO:
-                qty = held  # a flat sale sells the exact decimal quantity
+            # A sale that makes the position flat sells the exact decimal quantity,
+            # even below the step (a 0.0000005-share close is an eligible request, S9).
+            if order.qty >= held and held > ZERO:
+                qty = held
                 if qty > ZERO:
                     out.append(_order(order.symbol, "sell", qty, mark,
                                       order.order_type, order.time_in_force))
@@ -240,6 +242,10 @@ def _reference_plan(target: Mapping[str, Decimal], marks: Mapping[str, Decimal],
         mark = marks.get(symbol)
         held_qty = held.get(symbol, ZERO)
         if mark is None or mark <= ZERO:
+            # A stale target the book does not hold is still an intended buy: it
+            # blocks all buys even though it cannot be sized without a mark (R8/S8).
+            if symbol in stale and target_weight > ZERO and held_qty <= ZERO:
+                intended_buys.add(symbol)
             continue
         target_qty = floor_step(target_weight * equity / mark, sizing.quantity_step)
         current_weight = held_qty * mark / equity if equity > ZERO else ZERO
@@ -302,14 +308,20 @@ def _book_weights(target: Mapping[str, Decimal], held: Mapping[str, Decimal],
 
 def _infeasible(target: Mapping[str, Decimal], sized_weights: Mapping[str, Decimal],
                 marks: Mapping[str, Decimal], held: Mapping[str, Decimal],
-                stale: frozenset[str], limits: Limits, equity: Decimal) -> tuple[bool, str]:
-    """A hard limit is breached and the breaching holding cannot be sold (C.3 step 12)."""
+                stale: frozenset[str], limits: Limits, equity: Decimal,
+                blocked: Mapping[str, str] | None = None) -> tuple[bool, str]:
+    """A hard limit is breached and the breaching holding cannot be sold (C.3 step 12).
+
+    A holding above the cap is unsellable when it is stale, has no mark, or is
+    blocked by order form: a blocked sale at a valid mark still leaves the book
+    above the cap, so the plan is infeasible (R13/S9)."""
     if equity <= ZERO:
         return False, ""
+    blocked = blocked or {}
     for symbol, weight in sized_weights.items():
         if weight > limits.max_weight_per_symbol:
-            if symbol in stale or marks.get(symbol) is None:
-                return True, "weight_cap_stale_holding"
+            if symbol in stale or marks.get(symbol) is None or symbol in blocked:
+                return True, "weight_cap_unsellable_holding"
     gross = sum(sized_weights.values(), ZERO)
     if gross > limits.max_gross_exposure:
         if any(s in stale for s in sized_weights if sized_weights[s] > target.get(s, ZERO)):
@@ -367,7 +379,8 @@ def size_plan(*, session_date: date, target_weights: Mapping[str, Decimal],
     kept = _round_drop(kept, marks, positions, sizing, adjustments)
     capped = capped_scaled_target(target_weights, limits, sizing.headroom)
     sized_weights = _book_weights(capped, held, marks, kept, account.equity)
-    infeasible, reason = _infeasible(capped, sized_weights, marks, held, stale, limits, account.equity)
+    infeasible, reason = _infeasible(capped, sized_weights, marks, held, stale, limits,
+                                     account.equity, blocked)
     return SizingResult(tuple(kept), sized_weights, tuple(adjustments), infeasible, reason)
 
 
@@ -395,9 +408,10 @@ def cut_to_book(*, queued: tuple[PendingIntent, ...], marks: Mapping[str, Decima
         if qty != intent.qty:
             adjustments.append(Adjustment("cut_to_book", intent.symbol, intent.qty, qty, "queued_ceiling"))
         orders.append(_order(intent.symbol, intent.side, qty, mark, order_type, time_in_force))
-    # The global stale-buy rule: a stale held symbol or intended buy blocks all buys.
+    # The global stale-buy rule evaluates the ORIGINAL queue: a stale intended buy
+    # blocks all buys even though that stale intent is itself dropped (C.5, R8/S8).
     stale_held = any(positions.get(s, ZERO) > ZERO for s in stale)
-    stale_buy = any(o.side == "buy" and o.symbol in stale for o in orders)
+    stale_buy = any(p.side == "buy" and p.symbol in stale for p in queued)
     if stale_held or stale_buy:
         kept_orders = []
         for o in orders:

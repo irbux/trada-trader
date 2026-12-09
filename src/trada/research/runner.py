@@ -18,7 +18,7 @@ from trada.backtest.benchmark import run_benchmark
 from trada.backtest.engine import BacktestError, RunSpec, run_backtest
 from trada.backtest.report import build_report
 from trada.config import Limits, TradaConfig
-from trada.data.bars import History
+from trada.data.bars import History, total_return_series
 from trada.data.calendar import ExchangeCalendar, load_calendar
 from trada.data.quality import Resolution, run_quality_checks
 from trada.data.synthetic import build_synthetic_history, load_fixture
@@ -66,19 +66,44 @@ def _run_variant(history: History, prereg: Prereg, limits: Limits, sizing,
     return run_backtest(history, prereg, limits, sizing, spec)
 
 
+def _shv_returns(history: History, prereg: Prereg, calendar: ExchangeCalendar,
+                 days: tuple) -> list[float] | None:
+    """The risk-free proxy daily total returns aligned by session with the run days
+    (A.9, R18/S13). Returns None when coverage is incomplete (e.g. train-1 before
+    SHV inception), so the report shows not_available rather than a partial value."""
+    shv = prereg.risk_free_proxy
+    bars = history.bars_of(shv)
+    if not bars or not days:
+        return None
+    tr = total_return_series(bars, history.dividends.get(shv, ()), history.splits.get(shv, ()))
+    tr_by_day = {bar.day: tr[i] for i, bar in enumerate(bars)}
+    out: list[float] = []
+    for record in days:
+        e = record.day
+        d = calendar.session_before(e)
+        if d is None or e not in tr_by_day or d not in tr_by_day or tr_by_day[d] <= 0:
+            return None
+        out.append(float(tr_by_day[e] / tr_by_day[d] - Decimal(1)))
+    return out
+
+
 def run_synthetic_variant(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
                           fixture: dict, *, start: date, end: date, variant: int,
                           pair: tuple[int, int]) -> dict[str, Any]:
-    history = build_synthetic_history(fixture, calendar, start=start, end=end)
-    _quality(history, prereg, required_start=start, required_end=end)
+    # Build from the session before the window so the risk-free proxy has its
+    # preceding close for the first aligned daily return (R18/S13).
+    hist_start = calendar.session_before(start) or start
+    history = build_synthetic_history(fixture, calendar, start=hist_start, end=end)
+    _quality(history, prereg, required_start=hist_start, required_end=end)
     result = _run_variant(history, prereg, limits, sizing, calendar,
                           start=start, end=end, variant=variant, pair=pair)
     bench = run_benchmark(history, prereg, sizing, start=start, end=end, pair=pair)
+    shv = _shv_returns(history, prereg, calendar, result.days)
     return build_report(result, bench, registration=prereg.id, registration_sha256=prereg.sha256,
                         variant=variant, pair=pair, source="synthetic", start=start.isoformat(),
                         end=end.isoformat(), initial_equity=prereg.initial_equity_usd,
                         costs_per_side_bps=prereg.costs.per_side * Decimal(10000) * Decimal(pair[0]),
-                        synthetic=True)
+                        synthetic=True, shv_returns=shv)
 
 
 def run_synthetic_all(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
@@ -87,8 +112,9 @@ def run_synthetic_all(prereg: Prereg, limits: Limits, sizing, calendar: Exchange
     """Run all six variants. Selection always uses the baseline (1, 0) training
     returns; the requested stress pair is evaluated with that same winner (A.5, A.6,
     R10/S1). Returns the selection and, for a stress pair, the winner's stress report."""
-    history = build_synthetic_history(fixture, calendar, start=start, end=end)
-    _quality(history, prereg, required_start=start, required_end=end)
+    hist_start = calendar.session_before(start) or start
+    history = build_synthetic_history(fixture, calendar, start=hist_start, end=end)
+    _quality(history, prereg, required_start=hist_start, required_end=end)
     baseline: list[VariantOutcome] = []
     for number in range(1, prereg.trials + 1):
         result = _run_variant(history, prereg, limits, sizing, calendar,
