@@ -185,13 +185,7 @@ def _decision_targets(history: History, prereg: Prereg, spec: RunSpec,
         raise BacktestError("the run range has no session")
     first_month_start = next((d for d in sessions if calendar.is_month_start(d)), sessions[0])
     first_decision = calendar.session_before(first_month_start)
-    warmup_end = None
-    for day in calendar.sessions:
-        if calendar.is_month_end(day):
-            count = len(calendar.sessions_between(history.start, day))
-            if count >= max_lookback + 1:
-                warmup_end = day
-                break
+    warmup_end = _warmup_end(calendar, history.start, max_lookback)
     if first_decision is None:
         first_decision = warmup_end
     elif warmup_end is not None and warmup_end > first_decision:
@@ -290,7 +284,7 @@ def _pending_with_fees(orders, marks, limits, cost_per_side, fees, multiplier) -
     total_fee = buy_fees(buys, fees, multiplier)
     notional = sum((value for _, value in buys), ZERO)
     out = []
-    allocated = ZERO
+    remaining = total_fee
     seen_buys = 0
     for o in orders:
         if o.side != "buy":
@@ -300,12 +294,13 @@ def _pending_with_fees(orders, marks, limits, cost_per_side, fees, multiplier) -
         base = value * (ONE + limits.buy_reserve) * (ONE + cost_per_side)
         seen_buys += 1
         if seen_buys == len(buys):
-            part = total_fee - allocated
+            part = remaining
         else:
-            # Allocate in whole cents so base + part needs no sub-cent digit; the
-            # final buy takes the remainder and the sum is exact (N1).
-            part = _round_cent(total_fee * value / notional) if notional > ZERO else ZERO
-            allocated += part
+            # Allocate in whole cents, never below 0 and never above the remaining
+            # fee; the final buy takes the rest, so the sum is exact (N1, W4).
+            share = _round_cent(total_fee * value / notional) if notional > ZERO else ZERO
+            part = max(ZERO, min(share, remaining))
+            remaining -= part
         out.append(PendingIntent(o.symbol, o.side, o.qty, base + part))
     return tuple(out)
 
@@ -313,6 +308,17 @@ def _pending_with_fees(orders, marks, limits, cost_per_side, fees, multiplier) -
 def _run_spec_lookback(prereg: Prereg) -> int:
     """The common warm-up uses the longest lookback of the registered grid (T14)."""
     return max(int(l) for l, _ in prereg.grid_order)
+
+
+def _warmup_end(calendar: ExchangeCalendar, history_start: date, max_lookback: int) -> date | None:
+    """The first month-end close at which the common warm-up is available, counting
+    closes up to and including that month-end (A.6, T14). The scored window must
+    start at the next session or later, so the warm-up is never scored (W1)."""
+    for day in calendar.sessions:
+        if calendar.is_month_end(day):
+            if len(calendar.sessions_between(history_start, day)) >= max_lookback + 1:
+                return day
+    return None
 
 
 def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizing,
@@ -332,14 +338,15 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     symbols = prereg.symbols
     max_lookback = _run_spec_lookback(prereg)
     if spec.initial_state is None:
-        # T14 applies before scoring: the common warm-up must fit before the scored
-        # window. A window that starts before the warm-up is available is refused, so
-        # the warm-up is never scored (B2).
-        available = len(calendar.sessions_between(history.start, spec.start))
-        if available < max_lookback + 1:
+        # T14 applies before scoring: the common warm-up ends at a month-end close,
+        # counting closes up to and including it. The first scored session must be
+        # the next session or later, so no warm-up session is scored (A.6, T14, W1).
+        warmup_end = _warmup_end(calendar, history.start, max_lookback)
+        first_eligible = calendar.session_after(warmup_end) if warmup_end is not None else None
+        if first_eligible is None or spec.start < first_eligible:
             raise BacktestError(
-                f"insufficient warm-up before the scored window: {available} sessions, "
-                f"need {max_lookback + 1} (T14)")
+                f"the scored window starts before the common warm-up ends: start {spec.start}, "
+                f"first eligible session {first_eligible} (T14)")
     targets = _decision_targets(history, prereg, spec, max_lookback)
     if spec.initial_state is None and not targets:
         raise BacktestError("insufficient history: no decision session after the common warm-up (T14)")
@@ -621,8 +628,10 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 held_part = min(ent.residual_qty, held)
                 if held_part <= ZERO:
                     continue  # nothing held: no claim and no posting of cash
-                amount = _round_cent(ent.frozen_residual * ent.rate
-                                     * (held_part / ent.residual_qty))
+                # Multiply the monetary numerator before dividing by the carried
+                # residual, and round the claim once, half up to the cent (W5).
+                amount = _round_cent(ent.frozen_residual * ent.rate * held_part
+                                     / ent.residual_qty)
                 positions[ent.symbol] = held - held_part
             receivables.append(Receivable(ent.kind, ent.symbol, amount, ent.ex_date,
                                          _release_session(calendar, ent.pay_date) if ent.pay_date else None))

@@ -42,14 +42,11 @@ def _validate_pair(prereg: Prereg, pair: tuple[int, int]) -> None:
 
 
 def _warmup_start(prereg: Prereg, calendar: ExchangeCalendar, start: date) -> date:
-    """The history start that gives the common warm-up before the scored window: the
-    longest registered lookback plus one session, where the calendar permits (R19,
-    T14). The scored period then begins at the first month-start, not after a cash
-    warm-up inside the window."""
-    max_lookback = max(int(l) for l, _ in prereg.grid_order)
-    anchor = calendar.session_on_or_before(start) or calendar.start
-    idx = calendar.index_of(anchor)
-    return calendar.session_at(max(0, idx - (max_lookback + 1)))
+    """The history start for a synthetic run: the registered data start, so the
+    common warm-up is the registered prefix and ends at a fixed month-end close
+    (A.6, T14, W1). The engine refuses a scored window that starts before the
+    session after that close, so the warm-up is never scored."""
+    return calendar.start
 
 
 def _sizing_from_config(config: TradaConfig, prereg: Prereg):

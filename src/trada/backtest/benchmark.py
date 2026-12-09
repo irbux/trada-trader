@@ -208,7 +208,8 @@ def run_benchmark(history: History, prereg: Prereg, sizing: Sizing, *,
                 held_part = min(residual, held)
                 if held_part <= ZERO:
                     continue
-                amount = _round_cent(frozen * rate * (held_part / residual))
+                # Multiply the numerator before dividing; round the claim once (W5).
+                amount = _round_cent(frozen * rate * held_part / residual)
                 positions[symbol] = held - held_part
             receivables.append((_release_session(calendar, pay) if pay else None, amount))
         deferred = remaining

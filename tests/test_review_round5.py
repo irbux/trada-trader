@@ -11,7 +11,7 @@ from decimal import Decimal
 
 import pytest
 
-from trada.backtest.engine import BookState, RunSpec, run_backtest
+from trada.backtest.engine import BacktestError, BookState, RunSpec, run_backtest
 from trada.data.bars import Bar, History, regular_bar
 from trada.data.events import Dividend, Split
 from trada.models import AccountSnapshot, OrderIntent, Position
@@ -208,8 +208,10 @@ def test_q4_s8_documented_cash_in_lieu_settlement_releases_after_pay_date():
 
 
 def test_r20_s1_common_first_execution_for_all_variants():
-    # The first execution session is the same for every variant: the common warm-up
-    # uses the longest registered lookback, not the variant in the schedule (R20/S1).
+    # The common warm-up uses the longest registered lookback (252), not the variant
+    # in the schedule. Test all six variants on both sides of the boundary: refusal
+    # when only the 126 and 189 lookbacks are ready, and the same first execution
+    # session for all six when the 252 lookback is ready (R20/S1, W3).
     from trada.prereg import load_registration
     from pathlib import Path
     prereg = load_registration(Path(__file__).resolve().parent.parent / "prereg" / "base-trend-001.toml")
@@ -217,16 +219,27 @@ def test_r20_s1_common_first_execution_for_all_variants():
                "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
     from trada.data.synthetic import build_synthetic_history
     hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2008, 6, 30))
+    limits = make_limits(allowed_symbols=prereg.symbols, max_weight_per_symbol="1.0")
+    # 2005-11-01 is a month-start with 210 prior closes: the 126 and 189 lookbacks are
+    # ready, the common 252 is not. Every variant is refused before scoring.
+    early = date(2005, 11, 1)
+    prior = len(CAL.sessions_between(date(2005, 1, 3), CAL.session_before(early)))
+    assert 190 <= prior < 253
+    for variant in range(1, 7):
+        params = prereg.variant_params(variant)
+        spec = RunSpec(early, date(2006, 6, 30), ((early, params),), (1, 0))
+        with pytest.raises(BacktestError):
+            run_backtest(hist, prereg, limits, prereg.sizing, spec)
+    # 2006-02-01 is the first session after the common warm-up close (2006-01-31).
+    # All six variants trade on that first scored session.
+    start = date(2006, 2, 1)
     first_days = []
     for variant in range(1, 7):
         params = prereg.variant_params(variant)
-        spec = RunSpec(date(2007, 1, 3), date(2008, 6, 30),
-                       ((date(2007, 1, 3), params),), (1, 0))
-        result = run_backtest(hist, prereg, make_limits(allowed_symbols=prereg.symbols,
-                                                        max_weight_per_symbol="1.0"),
-                              prereg.sizing, spec)
+        spec = RunSpec(start, date(2008, 6, 30), ((start, params),), (1, 0))
+        result = run_backtest(hist, prereg, limits, prereg.sizing, spec)
         first_days.append(result.trades[0].day if result.trades else None)
-    assert all(d == date(2007, 1, 3) for d in first_days), first_days
+    assert all(d == start for d in first_days), first_days
 
 
 def test_r12_s10_active_target_carries_across_a_mid_month_restart():
@@ -377,26 +390,36 @@ def test_r23_t1_registered_strategy_orders_ignore_future_and_unknown_actions():
                        dividends=dividends if dividends is not None else base.dividends,
                        splits=base.splits, terminations=base.terminations)
 
-    ex = date(2008, 3, 1)  # a month-start execution session
+    ex = date(2008, 3, 3)  # the first session of March 2008, a month-start execution
+    assert ex in CAL.sessions and CAL.is_month_start(ex)  # the ex-date is a session (W2)
     # A large known distribution on every symbol shifts the invested book past the
-    # drift band; a second distribution announced two sessions later is unknown here.
+    # drift band; a second distribution announced after the ex-date is unknown here.
     known = tuple(Dividend(s, ex, D(20), pay_date=date(2008, 3, 10),
                            announced_on=date(2007, 12, 1), evidence_kind="date_only")
                   for s in prereg.symbols)
     later = tuple(Dividend(s, ex, D(20), pay_date=date(2008, 3, 15),
-                           announced_on=date(2008, 3, 3), evidence_kind="date_only")
+                           announced_on=CAL.session_after(ex), evidence_kind="date_only")
                   for s in prereg.symbols)
+    base_run = run(base)
     a = run(with_hist(dividends={s: (known[i],) for i, s in enumerate(prereg.symbols)}))
     b = run(with_hist(dividends={s: (known[i], later[i]) for i, s in enumerate(prereg.symbols)}))
     # Multiple anchors actually traded.
     assert len({t.day for t in a.trades}) >= 3
-    cutoff = ex.isoformat()
-    oa = [r for r in _submitted_orders(a) if r[0] <= cutoff]
-    ob = [r for r in _submitted_orders(b) if r[0] <= cutoff]
+    # The known distribution changes a real submission on the ex-date (W2).
+    ex_iso = ex.isoformat()
+    base_ex = [r for r in _submitted_orders(base_run) if r[0] == ex_iso]
+    a_ex = [r for r in _submitted_orders(a) if r[0] == ex_iso]
+    assert a_ex and base_ex != a_ex
+    # The later notice leaves every submission through the ex-date unchanged, and the
+    # comparison includes the ex-date submission itself (W2).
+    oa = [r for r in _submitted_orders(a) if r[0] <= ex_iso]
+    ob = [r for r in _submitted_orders(b) if r[0] <= ex_iso]
     assert oa == ob  # the later notice cannot change an earlier submitted order
+    assert any(r[0] == ex_iso for r in oa)
 
-    # Mutate every bar strictly after a later cutoff anchor.
-    future_cut = date(2008, 6, 1)
+    # Mutate every bar strictly after a later cutoff anchor, chosen from the calendar.
+    future_cut = date(2008, 6, 2)  # the first session of June 2008
+    assert future_cut in CAL.sessions
     mutated = {}
     for symbol, series in base.bars.items():
         mutated[symbol] = tuple(
