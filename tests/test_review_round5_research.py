@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import trada_fetch
-from trada_fetch.source import EodhdSource, FakeOpener, SourceError, _CheckedRedirect
+from trada_fetch.source import EodhdSource, FakeOpener, SourceError
 from trada.cli import main
 from trada.clock import FixedClock
 from trada.research.ledger import Ledger, init_ledger

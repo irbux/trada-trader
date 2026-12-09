@@ -115,13 +115,14 @@ def test_r12_s6_delayed_run_transfers_the_reservation_once():
 
 def test_r1_s5_later_announced_dividend_does_not_change_an_earlier_order():
     # Two distributions on one ex-date: one known, one announced two sessions later.
-    # The submitted order equals the order with only the known distribution (R1).
+    # The known receivable shifts the book weight past the drift band and forces a
+    # rebalance buy. The later notice must not change that submitted order (R1).
     FIXED.weights = {"AAA": D("0.5")}
     ex = date(2005, 2, 2)
     notice_later = CAL.session_after(CAL.session_after(ex))
-    known = Dividend("AAA", ex, D(1), pay_date=date(2005, 2, 4),
+    known = Dividend("AAA", ex, D(20), pay_date=date(2005, 2, 4),
                      announced_on=date(2005, 1, 10), evidence_kind="date_only")
-    later = Dividend("AAA", ex, D(1), pay_date=date(2005, 2, 8),
+    later = Dividend("AAA", ex, D(20), pay_date=date(2005, 2, 8),
                      announced_on=notice_later, evidence_kind="date_only")
     hist_known = flat_history(CAL, ["AAA"], date(2005, 1, 3), date(2005, 2, 10), price="100",
                               dividends={"AAA": (known,)})
@@ -133,6 +134,7 @@ def test_r1_s5_later_announced_dividend_does_not_change_an_earlier_order():
     b = run_backtest(hist_both, p, make_limits(), p.sizing, spec)
     qa = [t.qty for t in a.trades if t.day == ex]
     qb = [t.qty for t in b.trades if t.day == ex]
+    assert qa  # a rebalance order is submitted on the ex-date
     assert qa == qb
 
 
@@ -374,12 +376,16 @@ def test_r23_t1_registered_strategy_orders_ignore_future_and_unknown_actions():
                        splits=base.splits, terminations=base.terminations)
 
     ex = date(2006, 3, 1)  # a month-start execution session
-    known = Dividend("SPY", ex, D(1), pay_date=date(2006, 3, 10),
-                     announced_on=date(2005, 12, 1), evidence_kind="date_only")
-    later = Dividend("SPY", ex, D(1), pay_date=date(2006, 3, 15),
-                     announced_on=date(2006, 3, 3), evidence_kind="date_only")
-    a = run(with_hist(dividends={"SPY": (known,)}))
-    b = run(with_hist(dividends={"SPY": (known, later)}))
+    # A large known distribution on every symbol shifts the invested book past the
+    # drift band; a second distribution announced two sessions later is unknown here.
+    known = tuple(Dividend(s, ex, D(20), pay_date=date(2006, 3, 10),
+                           announced_on=date(2005, 12, 1), evidence_kind="date_only")
+                  for s in prereg.symbols)
+    later = tuple(Dividend(s, ex, D(20), pay_date=date(2006, 3, 15),
+                           announced_on=date(2006, 3, 3), evidence_kind="date_only")
+                  for s in prereg.symbols)
+    a = run(with_hist(dividends={s: (known[i],) for i, s in enumerate(prereg.symbols)}))
+    b = run(with_hist(dividends={s: (known[i], later[i]) for i, s in enumerate(prereg.symbols)}))
     # Multiple anchors actually traded.
     assert len({t.day for t in a.trades}) >= 3
     cutoff = ex.isoformat()
@@ -395,7 +401,7 @@ def test_r23_t1_registered_strategy_orders_ignore_future_and_unknown_actions():
             regular_bar(bar.day, D(999), D(999), D(999), D(999), D(9999))
             if bar.day > future_cut and bar.bar_class == "regular" else bar
             for bar in series)
-    c = run(with_hist(bars=mutated, dividends={"SPY": (known,)}))
+    c = run(with_hist(bars=mutated, dividends={s: (known[i],) for i, s in enumerate(prereg.symbols)}))
     fc = future_cut.isoformat()
     assert [r for r in _submitted_orders(a) if r[0] <= fc] == \
            [r for r in _submitted_orders(c) if r[0] <= fc]
