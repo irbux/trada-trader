@@ -142,6 +142,43 @@ def _classify_bar(row: dict) -> Bar:
     return Bar(day, "no_trade", None, None, None, None, volume, adj)
 
 
+def _parse_day(value) -> date | None:
+    try:
+        return date.fromisoformat(value)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+# The data hosts of each source adapter. A confirmation's independent source must not
+# be the data vendor itself (ruling L-4). The guard reads these from the acceptance
+# report so the trada package never imports trada_fetch.
+ADAPTER_HOSTS: dict[str, tuple[str, ...]] = {"eodhd": ("eodhd.com",)}
+
+
+def adapter_hosts(source_name: str) -> tuple[str, ...]:
+    return ADAPTER_HOSTS.get(source_name, ())
+
+
+def _training_dated(row, cutoff, *fields) -> bool:
+    """True when any named dated field is a real date on or before the cutoff. An
+    undatable training action is an error, never a later row (ruling L-2)."""
+    for f in fields:
+        d = _parse_day(row.get(f))
+        if d is not None and d <= cutoff:
+            return True
+    return False
+
+
+def _unsupported_cash(row) -> bool:
+    """A non-cash or due-bill distribution is not supported by the cash data path (A.8,
+    ruling L-2). The marker stops the snapshot before the row is reduced to cash fields."""
+    kind = row.get("distribution_type")
+    if kind is not None and str(kind).lower() not in ("cash", ""):
+        return True
+    due_bill = row.get("due_bill")
+    return bool(due_bill) and str(due_bill).lower() not in ("false", "0", "")
+
+
 class EodhdSource(_Adapter):
     """The EODHD adapter. Plan: EOD Historical Data: All World."""
 
@@ -195,6 +232,10 @@ class EodhdSource(_Adapter):
                 raise SourceError(f"{symbol}: a returned date is not an exchange session")
             if not self._closed(day, cal):
                 raise SourceError(f"{symbol}: a returned session has not closed at retrieval time")
+            # Check 2 on the delivered order, before the History sorts the rows (review
+            # 10). A swapped or duplicate vendor date is a source ordering error.
+            if bars and day <= bars[-1].day:
+                raise SourceError(f"{symbol}: delivered bar dates must increase with no duplicate")
             bars.append(_classify_bar(row))
         return tuple(bars)
 
@@ -205,13 +246,20 @@ class EodhdSource(_Adapter):
         cal = _calendar()
         divs: list[Dividend] = []
         for row in rows:
-            try:
-                ex = date.fromisoformat(row["date"])
-            except (KeyError, TypeError, ValueError):
-                ex = None
-            if ex is None or ex > self.cutoff:
+            ex = _parse_day(row.get("date"))
+            if ex is not None and ex > self.cutoff:
                 self._later_bucket(symbol)["dividends"].append(row)
                 continue
+            if ex is None:
+                # An undatable action with a training-range dated field blocks acceptance;
+                # it never moves to the later rows (ruling L-2). Later actions stay raw.
+                if _training_dated(row, self.cutoff, "declarationDate", "announced_on",
+                                   "recordDate", "paymentDate"):
+                    raise SourceError(f"{symbol}: a training distribution has no ex-date")
+                self._later_bucket(symbol)["dividends"].append(row)
+                continue
+            if _unsupported_cash(row):
+                raise SourceError(f"{symbol}: a non-cash or due-bill distribution is not supported")
             if not start <= ex <= end:
                 raise SourceError(f"{symbol}: a dividend date is outside the requested range")
             if not cal.is_session_day(ex):
@@ -229,7 +277,7 @@ class EodhdSource(_Adapter):
             if amount is None:
                 raise SourceError(f"{symbol}: dividend has no unadjustedValue (as-paid amount)")
             divs.append(Dividend(
-                symbol, date.fromisoformat(row["date"]), Decimal(str(amount)),
+                symbol, ex, Decimal(str(amount)),
                 date.fromisoformat(row["paymentDate"]) if row.get("paymentDate") else None,
                 date.fromisoformat(row["recordDate"]) if row.get("recordDate") else None,
                 date.fromisoformat(announced) if announced else None,
@@ -239,11 +287,13 @@ class EodhdSource(_Adapter):
         srows = json.loads(self._get(surl).decode("utf-8"))
         splits: list[Split] = []
         for row in srows:
-            try:
-                ex = date.fromisoformat(row["date"])
-            except (KeyError, TypeError, ValueError):
-                ex = None
-            if ex is None or ex > self.cutoff:
+            ex = _parse_day(row.get("date"))
+            if ex is not None and ex > self.cutoff:
+                self._later_bucket(symbol)["splits"].append(row)
+                continue
+            if ex is None:
+                if _training_dated(row, self.cutoff, "declarationDate", "announced_on"):
+                    raise SourceError(f"{symbol}: a training split has no ex-date")
                 self._later_bucket(symbol)["splits"].append(row)
                 continue
             if not start <= ex <= end:

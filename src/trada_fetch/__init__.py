@@ -23,35 +23,33 @@ import shutil
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from trada_fetch.source import EodhdSource, FakeOpener, SourceError
+from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hosts
 
 SEAL_AFTER = date(2011, 2, 1)
 
 
-def _prerequisites(research: Path, prereg_dir: Path) -> list[str]:
+def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = None) -> list[str]:
     """A.11 step 5: the approval (commit 2), the reviewed build (commit 3) and a ledger
     whose genesis matches the registration. Not a vintage. The registration, evidence
     and initial resolutions hashes must equal the approval, and the running build and
     effective settings must equal the newest build entry (item 12, review 7 / SME 11).
-    The effective settings come from the operative config, not the registration."""
+    The effective settings come from the operative config (the selected --config), not
+    the registration. A missing [sizing] table is refused, not defaulted (ruling L-9)."""
     from trada.research.guard import check_fetch_authorization
-    from trada.config import SizingConfig, load_config, load_limits
+    from trada.config import load_config, load_limits
     from trada.prereg import load_registration
     import trada
     package_dir = Path(trada.__file__).resolve().parent
     repo = prereg_dir.parent
     try:
         prereg = load_registration(prereg_dir / "base-trend-001.toml")
-        config = load_config(repo / "config" / "trada.toml")
+        config = load_config(config_path or (repo / "config" / "trada.toml"))
         limits, _ = load_limits(config.limits_path)
-        if config.sizing is not None:
-            sizing = config.sizing
-        else:
-            sizing = SizingConfig(prereg.sizing.headroom, prereg.sizing.rebalance_band,
-                                  prereg.sizing.min_order_notional_usd, prereg.sizing.share_mode,
-                                  prereg.sizing.quantity_step)
+        sizing = config.sizing
     except Exception as exc:
         return [f"the operative config or registration is missing or invalid: {exc}"]
+    if sizing is None:
+        return ["the operative config has no [sizing] table; the registered sizing is required"]
     return check_fetch_authorization(prereg_dir=prereg_dir, research_dir=research,
                                      package_dir=package_dir, limits=limits, sizing_config=sizing)
 
@@ -157,8 +155,10 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
         d, sp, t = reader.events(s)
         dividends[s] = tuple(x for x in d if x.ex_date <= cutoff)
         splits[s] = tuple(x for x in sp if x.ex_date <= cutoff)
-        if t:
-            terminations[s] = t[0]
+        # A later termination is a later row: it never enters the training History (L-7).
+        tt = tuple(x for x in t if x.day <= cutoff)
+        if tt:
+            terminations[s] = tt[0]
     start = min((b[0].day for b in bars.values() if b), default=calendar.start)
     history = History(calendar=calendar, start=start, bars=bars, dividends=dividends,
                       splits=splits, terminations=terminations)
@@ -174,7 +174,9 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
                                 required_end=cutoff, required_symbols=required_symbols,
                                 symbol_starts=symbol_starts, notice_check=True)
     verified, conf_errors = verify_confirmations(resolutions, report, history,
-                                                 acceptance_dir, cutoff=cutoff)
+                                                 acceptance_dir, cutoff=cutoff,
+                                                 vendor_hosts=adapter_hosts(prereg.data_source),
+                                                 fee_sha256=prereg.fees.document_sha256)
     unresolved = report.unresolved(verified)
     result.update({"history": history, "report": report, "verified": verified,
                    "evidence": evidence, "close_form": close_form})
@@ -323,7 +325,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
 
 
 def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
-         start: date | None = None, end: date | None = None) -> int:
+         start: date | None = None, end: date | None = None, config_path: str | None = None) -> int:
     if not os.environ.get("TRADA_RESEARCH_DIR"):
         print("refused: TRADA_RESEARCH_DIR is required")
         return 64
@@ -331,7 +333,7 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
         print("refused: TRADA_CACHE_DIR is required")
         return 64
     research, prereg_dir, cache = _dirs()
-    missing = _prerequisites(research, prereg_dir)
+    missing = _prerequisites(research, prereg_dir, config_path)
     if missing:
         for item in missing:
             print(f"refused: {item}")

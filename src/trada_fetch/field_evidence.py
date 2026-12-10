@@ -21,6 +21,9 @@ from trada.canonical import sha256_hex
 FIELD_EVIDENCE_SCHEMA = "trada/field-evidence/1"
 REQUIRED_FIELDS = ("open", "close", "volume")
 _PENDING = frozenset({"undated", "pending", "date pending", "source pending", ""})
+# The registered broker fee document (A.4). Its address is not the title; the address
+# check needs the actual document URL so the fee schedule cannot pose as price evidence.
+FEE_DOCUMENT_ADDRESS = "https://files.alpaca.markets/disclosures/library/BrokFeeSched.pdf"
 
 
 class FieldEvidenceError(ValueError):
@@ -37,6 +40,17 @@ def _valid_date(text: Any, where: str) -> str:
     return text
 
 
+def _valid_range_date(text: Any, where: str) -> str:
+    # The coverage bounds must be typed ISO date strings, not integers (review 11).
+    if not isinstance(text, str):
+        raise FieldEvidenceError(f"{where} must be an ISO date string (YYYY-MM-DD)")
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        raise FieldEvidenceError(f"{where} is not a valid ISO date")
+    return text
+
+
 def verify_field_evidence(evidence: Any, field_definitions: dict[str, Any], *,
                           fee_sha256: str, fee_address: str,
                           history_start: str, history_end: str,
@@ -44,18 +58,17 @@ def verify_field_evidence(evidence: Any, field_definitions: dict[str, Any], *,
     """Verify the dated vendor document and return its one proposed close form.
 
     Each quoted definition must occur in the saved copy, the retrieval dates must be
-    real (not pending), the saved-copy hash must match, and the document must not be
-    the fee schedule. The close form must be a registered accepted form. A malformed
+    real (not pending), the saved-copy hash must match, the address must be a real source
+    address, and the document must not be the fee schedule. The coverage bounds must be
+    typed ISO dates. The close form must be a registered accepted form. A malformed
     evidence file (not a mapping) fails cleanly (review 3).
     """
     if not isinstance(evidence, dict):
         raise FieldEvidenceError("the field evidence is not a mapping")
     if evidence.get("schema") != FIELD_EVIDENCE_SCHEMA:
         raise FieldEvidenceError("unknown field-evidence schema")
-    range_start = evidence.get("range_start")
-    range_end = evidence.get("range_end")
-    if not range_start or not range_end:
-        raise FieldEvidenceError("the field evidence states no documented range")
+    range_start = _valid_range_date(evidence.get("range_start"), "range_start")
+    range_end = _valid_range_date(evidence.get("range_end"), "range_end")
     if range_start > history_start or range_end < history_end:
         raise FieldEvidenceError("the field evidence does not cover the whole registered range")
     close_form = evidence.get("close_form")
@@ -75,8 +88,10 @@ def verify_field_evidence(evidence: Any, field_definitions: dict[str, Any], *,
         quoted = entry.get("quoted")
         if not address or not retrieved or not sha or not copy or not quoted:
             raise FieldEvidenceError(f"field {name} evidence is incomplete")
+        if not isinstance(address, str) or "://" not in address:
+            raise FieldEvidenceError(f"field {name} address is not a real source address")
         _valid_date(retrieved, f"field {name}")
-        if sha == fee_sha256 or address == fee_address:
+        if sha == fee_sha256 or address == fee_address or address == FEE_DOCUMENT_ADDRESS:
             raise FieldEvidenceError(f"field {name} uses the fee schedule as price evidence")
         saved = acceptance_dir / copy
         if not saved.is_file() or sha256_hex(saved.read_bytes()) != sha:

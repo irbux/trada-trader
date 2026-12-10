@@ -13,8 +13,42 @@ from __future__ import annotations
 from typing import Any
 
 from trada.canonical import hash_canonical
+from trada_fetch.source import adapter_hosts
 
 ACCEPTANCE_SCHEMA = "trada/acceptance/2"
+
+# The applicable B.2 source facts the SME reviews before a real vintage PASS (SME 11).
+# The owner's field-evidence file supplies the dated vendor passage for each; the report
+# carries the registered statement, the passage and the outstanding limits.
+SOURCE_FACT_TOPICS = {
+    "V9": "no-trade representation",
+    "V13": "distribution basis and same-day split",
+    "V14": "distribution classification (cash, non-cash, due-bill)",
+    "V15": "vendor adjustment convention",
+    "V17": "split declaration and announcement timing",
+}
+SOURCE_FACT_LIMITS = [
+    "Actual EODHD field definitions, split notices and broker behavior remain unverified.",
+    "The vendor passage must cover the whole registered range 2005-01-03 through 2026-12-04.",
+    "A non-cash or due-bill distribution stops the snapshot; the cash type needs vendor evidence.",
+]
+
+
+def _source_facts(prereg, evidence: dict) -> dict[str, Any]:
+    registered = {
+        "V9": prereg.raw["data"]["fields"],
+        "V13": "dividend amount as paid on the ex-date basis; a same-day split converts it once (A.8)",
+        "V14": "cash distributions only; a non-cash or due-bill marker stops the data path (A.8)",
+        "V15": prereg.raw["data"]["adjustment"],
+        "V17": "a notice dated before the decision, or timed before the close, is known (A.8)",
+    }
+    supplied = evidence.get("source_facts", {}) if isinstance(evidence, dict) else {}
+    facts: dict[str, Any] = {}
+    for key, topic in SOURCE_FACT_TOPICS.items():
+        passage = supplied.get(key, {}) if isinstance(supplied, dict) else {}
+        facts[key] = {"topic": topic, "registered_statement": registered[key],
+                      "vendor_passage": passage, "outstanding_limits": SOURCE_FACT_LIMITS}
+    return facts
 
 
 def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
@@ -37,11 +71,16 @@ def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
         "source": prereg.data_source,
         "plan": prereg.data_plan,
         "terms": prereg.raw["data"]["terms"],
+        # The data-vendor hosts a confirmation must not use as its independent source
+        # (ruling L-4). The guard reads these so trada never imports trada_fetch.
+        "vendor_hosts": list(adapter_hosts(prereg.data_source)),
         "field_definitions": prereg.field_definitions,
         "field_evidence": {"digest": hash_canonical(evidence), "close_form": close_form,
                            "range_start": evidence.get("range_start"),
                            "range_end": evidence.get("range_end"),
                            "fields": evidence.get("fields", {})},
+        # The applicable B.2 source facts with outstanding limits for the SME PASS note.
+        "source_facts": _source_facts(prereg, evidence),
         "confirmations": [{"record_digest": r.record_digest, "kind": r.kind}
                           for r in confirmations],
         "visible_issues": [i.to_data() for i in report.issues],
