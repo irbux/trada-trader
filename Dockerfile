@@ -13,6 +13,9 @@ ENV TRADA_CODE_COMMIT=${TRADA_CODE_COMMIT} \
     PYTHONUNBUFFERED=1
 COPY --from=build /dist /tmp/dist
 RUN pip install --no-cache-dir "$(ls /tmp/dist/*.whl)[test]" && rm -rf /tmp/dist
+# The real-data guard reads the committed bytes with git at run time (A.11).
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --shell /usr/sbin/nologin trada
 WORKDIR /app
 COPY pyproject.toml ./
