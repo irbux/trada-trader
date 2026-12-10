@@ -78,7 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
     jverify = jsub.add_parser("verify", help="verify the hash chain (read-only)")
     jverify.add_argument("--json", action="store_true")
 
-    backtest = sub.add_parser("backtest", help="run a cost-aware backtest (synthetic or guarded real)")
+    backtest = sub.add_parser("backtest", help="run a cost-aware backtest (synthetic or guarded real)",
+                              allow_abbrev=False)
     backtest.add_argument("--prereg", metavar="FILE", required=True, help="registration TOML")
     bsource = backtest.add_mutually_exclusive_group(required=True)
     bsource.add_argument("--synthetic", metavar="FILE", help="seeded synthetic fixture")
@@ -319,8 +320,16 @@ def _record_refused_real_run(research_dir: str | None, reason: str, *,
 def _record_parse_refusal(argv: Sequence[str]) -> None:
     """An identifiable real-backtest request that fails argument parsing records one
     run_failed when the ledger exists (S3, review 5 / SME 3): a missing value after
-    --pair, an unknown option. The window itself is validated inside the handler."""
-    has_window = any(a == "--window" or a.startswith("--window=") for a in argv)
+    --pair, an unknown option. The window itself is validated inside the handler.
+    With allow_abbrev=False an abbreviated window is an unknown option, but the request
+    is still an identifiable real backtest, so it is recorded too (X2, review 2)."""
+    def is_window(a: str) -> bool:
+        if not a.startswith("--"):
+            return False
+        base = a.split("=", 1)[0]
+        return base == "--window" or (len(base) > 2 and "--window".startswith(base))
+
+    has_window = any(is_window(a) for a in argv)
     if "backtest" not in argv or not has_window or "--synthetic" in argv:
         return
 
@@ -333,9 +342,19 @@ def _record_parse_refusal(argv: Sequence[str]) -> None:
                 return a.split("=", 1)[1]
         return default
 
+    window = None
+    for i, a in enumerate(argv):
+        if is_window(a):
+            if "=" in a:
+                window = a.split("=", 1)[1]
+            else:
+                nxt = argv[i + 1] if i + 1 < len(argv) else None
+                window = nxt if nxt is not None and not nxt.startswith("--") else None
+            break
+
     _record_refused_real_run(os.environ.get("TRADA_RESEARCH_DIR"),
                              "the backtest arguments could not be parsed",
-                             variant=value("--variant", "all"), window=value("--window"),
+                             variant=value("--variant", "all"), window=window,
                              pair=value("--pair", "1,0"))
 
 
@@ -498,6 +517,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             return _refuse("a real-data run requires a populated image commit identifier TRADA_CODE_COMMIT")
         import trada.research.guard as guard
         import trada as _trada
+        # The shared source_url validator lives in trada_fetch (the core package holds no
+        # urllib import); the guard receives it injected so both gates use one function (X1).
+        from trada_fetch.source_url import validate_source_url
         package_dir = Path(_trada.__file__).resolve().parent
         # The registration and authorizations come from the --prereg folder. The addendum
         # removes the fixed checkout path and the git proofs; the guard binds the hashes.
@@ -507,7 +529,8 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                                           allowed_symbols=limits.allowed_symbols, calendar=calendar,
                                           research_dir=research_dir, package_dir=package_dir,
                                           window=args.window, pair=pair,
-                                          requested_path=args.prereg)
+                                          requested_path=args.prereg,
+                                          source_url_validator=validate_source_url)
         if not result.ok:
             for error in result.errors:
                 _err(f"guard: {error}")
@@ -640,7 +663,7 @@ def cmd_research(args: argparse.Namespace) -> int:
             return ExitCode.USAGE
         # The selected --prereg must resolve to the approved bytes; the ledger genesis
         # names only that registration (B1, review 1 / SME 2).
-        errors = check_fetch_authorization(prereg_dir=prereg_dir,
+        errors, _approved = check_fetch_authorization(prereg_dir=prereg_dir,
                                            research_dir=research_dir,
                                            package_dir=Path(_trada.__file__).resolve().parent,
                                            limits=limits, sizing_config=sizing,
