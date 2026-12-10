@@ -6,6 +6,7 @@ Each test fails on commit 47e0186 and passes after the fix.
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -18,16 +19,17 @@ from trada.cli import main
 from trada.clock import FixedClock
 from trada.research.ledger import Ledger, init_ledger
 from tests.support.backtest import D, calendar
-from tests.test_research_cli import _complete_scenario, _git_repo, REPO, CONFIG, PREREG, NOW
+from tests.test_research_cli import _complete_scenario, _git_repo, _provenance, REPO, CONFIG, PREREG, NOW
 
 CAL = calendar()
 
 
-def test_r3_guard_returns_the_authorized_registration(tmp_path):
+def test_r3_guard_returns_the_authorized_registration(tmp_path, monkeypatch):
     from trada.config import SizingConfig, load_limits
     from trada.research.guard import authorize_real_run
     import trada
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     limits, _ = load_limits(REPO / "config" / "limits.toml")
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
@@ -42,11 +44,12 @@ def test_r3_guard_returns_the_authorized_registration(tmp_path):
     assert result.files  # the verified manifest file set is bound to the run
 
 
-def test_r4_guard_refuses_a_tampered_snapshot_file(tmp_path):
+def test_r4_guard_refuses_a_tampered_snapshot_file(tmp_path, monkeypatch):
     from trada.config import SizingConfig, load_limits
     from trada.research.guard import authorize_real_run
     import trada
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     # Append one byte to a listed bar file: the file digest no longer matches.
     bar_file = research / "snapshots" / "vintage-1" / "bars" / "SPY.csv"
     bar_file.write_bytes(bar_file.read_bytes() + b"\n")
@@ -62,11 +65,12 @@ def test_r4_guard_refuses_a_tampered_snapshot_file(tmp_path):
     assert any("digest" in e for e in result.errors)
 
 
-def test_r5_guard_refuses_changed_effective_settings(tmp_path):
+def test_r5_guard_refuses_changed_effective_settings(tmp_path, monkeypatch):
     from trada.config import SizingConfig, load_limits
     from trada.research.guard import authorize_real_run
     import trada
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     limits, _ = load_limits(REPO / "config" / "limits.toml")
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
@@ -80,17 +84,21 @@ def test_r5_guard_refuses_changed_effective_settings(tmp_path):
     assert not result.ok
 
 
-def test_r18_guard_accepts_a_valid_resolution_addition(tmp_path):
+def test_r18_guard_accepts_a_valid_resolution_addition(tmp_path, monkeypatch):
     from trada.config import SizingConfig, load_limits
     from trada.research.guard import authorize_real_run
     import trada
     repo, research, p = _complete_scenario(tmp_path)
     # Append a valid resolution entry; the frozen initial bytes stay a prefix (R18).
+    # The addition is committed: a real run needs a clean checkout (finding 4 / R18).
     res = repo / "prereg" / "base-trend-001.resolutions.toml"
     res.write_text(res.read_text() +
                    '\n[[entry]]\nkind = "confirm_reported_value"\nrecord_digest = "sha256:rec"\n'
                    'independent_source = "vendor"\nreviewer = "qa"\nreplacement_digest = "sha256:rep"\n'
                    'author = "irbux"\n', encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "resolution"], cwd=repo, check=True, capture_output=True)
+    _provenance(monkeypatch, repo)
     limits, _ = load_limits(REPO / "config" / "limits.toml")
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
@@ -118,6 +126,7 @@ def test_r17_ledger_verify_refuses_empty_and_finds_orphan_reports(tmp_path):
 
 def test_r9_s11_r10_real_cli_run_completes_and_records(tmp_path, monkeypatch, capsys):
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     monkeypatch.chdir(repo)
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
     code = main(["--config", str(CONFIG), "backtest", "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
@@ -144,6 +153,7 @@ def test_r9_s11_r10_real_cli_run_completes_and_records(tmp_path, monkeypatch, ca
 
 def test_r10_real_cli_all_runs_six_variants(tmp_path, monkeypatch, capsys):
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     monkeypatch.chdir(repo)
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
     code = main(["--config", str(CONFIG), "backtest", "--prereg", str(repo / "prereg" / "base-trend-001.toml"),

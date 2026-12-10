@@ -7,11 +7,12 @@ from __future__ import annotations
 import json
 
 from trada.cli import main
-from tests.test_research_cli import _complete_scenario, REPO, CONFIG
+from tests.test_research_cli import _complete_scenario, _provenance, REPO, CONFIG
 
 
 def test_sme1_r10_real_all_reports_the_selection(tmp_path, monkeypatch, capsys):
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     monkeypatch.chdir(repo)
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
     code = main(["--config", str(CONFIG), "backtest",
@@ -29,6 +30,7 @@ def test_sme1_r10_real_all_reports_the_selection(tmp_path, monkeypatch, capsys):
 
 def test_sme1_r10_real_all_text_prints_the_winner(tmp_path, monkeypatch, capsys):
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     monkeypatch.chdir(repo)
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
     code = main(["--config", str(CONFIG), "backtest",

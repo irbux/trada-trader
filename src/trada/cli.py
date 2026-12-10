@@ -417,12 +417,17 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     if not research_dir:
         _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
         return ExitCode.USAGE
-    from trada.research.guard import authorize_real_run
+    from trada.research.guard import authorize_real_run, deploy_checkout, GuardError
     from trada.prereg import load_approval, load_build
     import trada as _trada
     package_dir = Path(_trada.__file__).resolve().parent
     prereg_dir = Path(args.prereg).parent
-    result = authorize_real_run(repo_dir=Path.cwd(), prereg_dir=prereg_dir,
+    try:
+        checkout = deploy_checkout()
+    except GuardError as exc:
+        _err(f"refused: {exc}")
+        return ExitCode.USAGE
+    result = authorize_real_run(repo_dir=checkout, prereg_dir=prereg_dir,
                                 limits=limits, sizing_config=config.sizing,
                                 allowed_symbols=limits.allowed_symbols, calendar=calendar,
                                 research_dir=research_dir, package_dir=package_dir,

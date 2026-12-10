@@ -10,6 +10,7 @@ If any condition is false, the command exits with code 64 and prints no result.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,6 +73,28 @@ def _added_commit(repo_dir: Path, rel_path: str) -> str:
     if not lines:
         raise GuardError(f"{rel_path} is not committed")
     return lines[-1]
+
+
+# The image mounts the deploy checkout read-only at one fixed path and sets this
+# environment variable to it (finding 4). A real run's git conditions run there. The
+# path lives in the image, not the public package; the CLI takes no checkout option.
+DEPLOY_CHECKOUT_ENV = "TRADA_DEPLOY_CHECKOUT"
+
+
+def deploy_checkout() -> Path:
+    value = os.environ.get(DEPLOY_CHECKOUT_ENV)
+    if not value:
+        raise GuardError("TRADA_DEPLOY_CHECKOUT is not set; a real run needs the image deploy checkout")
+    return Path(value)
+
+
+def _working_matches_commit(repo: Path, commit: str, rel_path: str, working: Path) -> bool:
+    """The working file bytes must equal the authorizing committed blob (finding 4)."""
+    try:
+        committed = _git_bytes(repo, "show", f"{commit}:{rel_path}")
+        return sha256_hex(working.read_bytes()) == sha256_hex(committed)
+    except (GuardError, OSError):
+        return False
 
 
 def source_tree_digest(package_dir: str | Path) -> str:
@@ -233,6 +256,15 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
     head = ""
     try:
         head = _git(repo, "rev-parse", "HEAD")
+        # Image provenance (finding 4): the checkout HEAD equals TRADA_CODE_COMMIT and
+        # the checkout is clean. No baked manifest replaces git.
+        code_commit_env = os.environ.get("TRADA_CODE_COMMIT")
+        if code_commit_env is None:
+            errors.append("TRADA_CODE_COMMIT is not set; a real run needs the image code commit")
+        elif head != code_commit_env:
+            errors.append("the checkout HEAD differs from TRADA_CODE_COMMIT")
+        if _git(repo, "status", "--porcelain"):
+            errors.append("the checkout is not clean")
         if not _is_ancestor(repo, approval.proposal_commit, head):
             errors.append("the approval does not come after the proposal commit")
         named = {"base-trend-001.toml": approval.registration_sha256,
@@ -254,7 +286,9 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
         if not (pdir / "base-trend-001.resolutions.toml").read_bytes().startswith(initial_at_proposal):
             errors.append("the resolutions file no longer starts with its initial content")
         approval_commit = _added_commit(repo, "prereg/base-trend-001.approval.toml")
-        if not _is_ancestor(repo, approval.proposal_commit, approval_commit):
+        if approval_commit == approval.proposal_commit:
+            errors.append("the approval must be a distinct commit after the proposal")
+        elif not _is_ancestor(repo, approval.proposal_commit, approval_commit):
             errors.append("the approval commit does not follow the proposal commit")
     except GuardError as exc:
         errors.append(str(exc))
@@ -276,7 +310,12 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
         if not _is_ancestor(repo, build.code_commit, head):
             errors.append("the reviewed code commit is not in the history")
         build_commit = _added_commit(repo, "prereg/base-trend-001.build.toml")
-        if approval_commit and not _is_ancestor(repo, approval_commit, build_commit):
+        if not _working_matches_commit(repo, build_commit, "prereg/base-trend-001.build.toml",
+                                       pdir / "base-trend-001.build.toml"):
+            errors.append("the working build file differs from its authorizing committed bytes")
+        if approval_commit and build_commit == approval_commit:
+            errors.append("the build must be a distinct commit after the approval")
+        elif approval_commit and not _is_ancestor(repo, approval_commit, build_commit):
             errors.append("the build authorization does not follow the approval commit")
     except (GuardError, FileNotFoundError, OSError) as exc:
         errors.append(f"build authorization missing or invalid: {exc}")
@@ -325,7 +364,12 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
                     if acceptance_digest != vintage.acceptance_report_digest:
                         errors.append("the acceptance report digest differs from the vintage entry")
             vintage_commit = _added_commit(repo, "prereg/base-trend-001.vintages.toml")
-            if build_commit and not _is_ancestor(repo, build_commit, vintage_commit):
+            if not _working_matches_commit(repo, vintage_commit, "prereg/base-trend-001.vintages.toml",
+                                           pdir / "base-trend-001.vintages.toml"):
+                errors.append("the working vintages file differs from its authorizing committed bytes")
+            if build_commit and vintage_commit == build_commit:
+                errors.append("the vintage must be a distinct commit after the build")
+            elif build_commit and not _is_ancestor(repo, build_commit, vintage_commit):
                 errors.append("the vintage acceptance does not follow the build authorization")
     except (GuardError, FileNotFoundError, OSError) as exc:
         errors.append(f"vintage check failed: {exc}")
@@ -343,10 +387,15 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
             errors.append(f"the ledger chain is broken: {detail}")
         if vintage is not None and ledger.identity() != vintage.ledger_identity:
             errors.append("the ledger identity differs from the vintage entry")
-        if vintage is not None and not any(
-                r["type"] == "vintage_accepted" and r["data"].get("number") == vintage.number
-                for r in ledger.records()):
-            errors.append("the ledger has no vintage_accepted record for this vintage")
+        if vintage is not None:
+            receipt = next((r for r in ledger.records()
+                            if r["type"] == "vintage_accepted"
+                            and r["data"].get("number") == vintage.number), None)
+            if receipt is None:
+                errors.append("the ledger has no vintage_accepted record for this vintage")
+            elif (receipt["data"].get("snapshot_digest") != vintage.snapshot_digest
+                  or receipt["data"].get("acceptance_report_digest") != vintage.acceptance_report_digest):
+                errors.append("the vintage_accepted receipt does not match the vintage snapshot and report")
     except Exception as exc:
         errors.append(f"ledger check failed: {exc}")
 

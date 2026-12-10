@@ -230,11 +230,22 @@ def _complete_scenario(tmp_path):
     return repo, research, p
 
 
-def test_t52_guard_passes_complete_scenario(tmp_path):
+def _provenance(monkeypatch, repo):
+    """Bind the image code commit to the checkout HEAD and point the image deploy
+    checkout at the temp repo (finding 4)."""
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                          text=True, check=True).stdout.strip()
+    monkeypatch.setenv("TRADA_CODE_COMMIT", head)
+    monkeypatch.setenv("TRADA_DEPLOY_CHECKOUT", str(repo))
+    return head
+
+
+def test_t52_guard_passes_complete_scenario(tmp_path, monkeypatch):
     from trada.config import load_limits
     from trada.research.guard import authorize_real_run
     import trada
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     limits, _ = load_limits(REPO / "config" / "limits.toml")
     from trada.config import SizingConfig
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,

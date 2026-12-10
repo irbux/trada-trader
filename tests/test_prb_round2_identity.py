@@ -17,14 +17,15 @@ from trada.prereg import load_approval, load_build
 from trada.research.guard import authorize_real_run
 from trada.research.ledger import Ledger, init_ledger
 from tests.support.backtest import calendar
-from tests.test_research_cli import _complete_scenario, REPO, CONFIG, NOW
+from tests.test_research_cli import _complete_scenario, _provenance, REPO, CONFIG, NOW
 
 CAL = calendar()
 PKG = Path(trada.__file__).resolve().parent
 
 
-def _guard(tmp_path):
+def _guard(tmp_path, monkeypatch):
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     limits, _ = load_limits(REPO / "config" / "limits.toml")
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
@@ -44,8 +45,8 @@ def _identity(p, result, limits, sizing, repo, guard=None):
                          guard=guard if guard is not None else result)
 
 
-def test_f11_identity_binds_the_required_inputs(tmp_path):
-    repo, research, p, result, limits, sizing = _guard(tmp_path)
+def test_f11_identity_binds_the_required_inputs(tmp_path, monkeypatch):
+    repo, research, p, result, limits, sizing = _guard(tmp_path, monkeypatch)
     identity = _identity(p, result, limits, sizing, repo)
     assert identity["resolutions_sha256"] == sha256_hex(
         (repo / "prereg" / "base-trend-001.resolutions.toml").read_bytes())
@@ -57,8 +58,8 @@ def test_f11_identity_binds_the_required_inputs(tmp_path):
     assert identity["initial_state_digest"]
 
 
-def test_f11_each_required_input_changes_the_identity(tmp_path):
-    repo, research, p, result, limits, sizing = _guard(tmp_path)
+def test_f11_each_required_input_changes_the_identity(tmp_path, monkeypatch):
+    repo, research, p, result, limits, sizing = _guard(tmp_path, monkeypatch)
     base = _identity(p, result, limits, sizing, repo)
     for field in ("resolutions_sha256", "evidence_sha256", "vintages_sha256",
                   "approval_commit", "initial_state_digest"):
@@ -69,6 +70,7 @@ def test_f11_each_required_input_changes_the_identity(tmp_path):
 
 def test_f11_identity_has_the_dated_parameter_schedule(tmp_path, monkeypatch, capsys):
     repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
     monkeypatch.chdir(repo)
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
     code = main(["--config", str(CONFIG), "backtest",
