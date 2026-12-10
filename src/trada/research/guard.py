@@ -38,6 +38,11 @@ class GuardResult:
     registration: Prereg | None = None
     files: tuple[dict, ...] = ()
     acceptance_report_digest: str | None = None
+    resolutions_sha256: str | None = None
+    evidence_sha256: str | None = None
+    vintages_sha256: str | None = None
+    approval_commit: str | None = None
+    initial_state_digest: str | None = None
 
 
 def _git(repo_dir: Path, *args: str) -> str:
@@ -212,6 +217,15 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
     prereg = load_registration(pdir / "base-trend-001.toml")
     approval = load_approval(pdir / "base-trend-001.approval.toml")
     resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
+    # The exact inputs the run identity is bound to (A.10, finding 11 / SME 11).
+    resolutions_sha256 = resolutions.sha256
+    try:
+        evidence_sha256 = sha256_hex((pdir / "base-trend-001.evidence.md").read_bytes())
+    except OSError:
+        evidence_sha256 = None
+    initial_state_digest = hash_canonical({"initial_equity_usd": str(prereg.initial_equity_usd),
+                                           "positions": {}, "receivables": [], "pending": []})
+    vintages_sha256 = None
 
     # 1. The 3 files are committed and unchanged; the approval names their hashes
     #    and comes after the proposal commit. The approval, build and vintage are
@@ -290,6 +304,7 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
     acceptance_digest = None
     try:
         vintages = load_vintages(pdir / "base-trend-001.vintages.toml")
+        vintages_sha256 = vintages.sha256
         vintage = vintages.newest
         if vintage is None:
             errors.append("no accepted vintage")
@@ -336,4 +351,5 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
         errors.append(f"ledger check failed: {exc}")
 
     return GuardResult(not errors, tuple(errors), vintage, snapshot_dir, prereg, files,
-                       acceptance_digest)
+                       acceptance_digest, resolutions_sha256, evidence_sha256, vintages_sha256,
+                       approval_commit, initial_state_digest)

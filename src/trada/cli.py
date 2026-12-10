@@ -298,7 +298,7 @@ def _parse_pair(text: str) -> tuple[int, int]:
 
 
 def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_config,
-                  package_dir, window, pair, snapshot_digest) -> dict:
+                  package_dir, window, pair, snapshot_digest, guard=None) -> dict:
     from trada.research.guard import settings_digest, source_tree_digest
     from trada.canonical import hash_canonical
     body = {
@@ -307,6 +307,7 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "approval_sha256": approval.sha256,
         "build_sha256": build.sha256,
         "registration_commit": approval.proposal_commit,
+        "approval_commit": guard.approval_commit if guard is not None else None,
         "code_commit": build.code_commit,
         "strategy": dict(prereg.raw["strategy"]),
         "grid_order": [list(g) for g in prereg.grid_order],
@@ -324,6 +325,12 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "snapshot_digest": snapshot_digest,
         "source": prereg.data_source,
         "source_tree_digest": source_tree_digest(package_dir),
+        # The current resolutions, evidence and vintages-file hashes and the initial-state
+        # digest, from the exact inputs the guard verified (A.10, finding 11 / SME 11).
+        "resolutions_sha256": guard.resolutions_sha256 if guard is not None else None,
+        "evidence_sha256": guard.evidence_sha256 if guard is not None else None,
+        "vintages_sha256": guard.vintages_sha256 if guard is not None else None,
+        "initial_state_digest": guard.initial_state_digest if guard is not None else None,
     }
     body["hash"] = hash_canonical(body)
     return body
@@ -431,7 +438,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     build = load_build(prereg_dir / "base-trend-001.build.toml")
     resolutions = load_resolutions(prereg_dir / "base-trend-001.resolutions.toml").entries
     identity = _run_identity(prereg, approval, build, vintage, calendar, limits, config.sizing,
-                             package_dir, args.window, pair, vintage.snapshot_digest)
+                             package_dir, args.window, pair, vintage.snapshot_digest, guard=result)
     from trada.clock import SystemClock
     from trada.research.ledger import Ledger
     from trada.canonical import hash_canonical
@@ -440,6 +447,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     from trada.backtest.report import render_text
     for variant in variants:
         run_identity = {**identity, "variant": variant}
+        # The dated parameter schedule is part of the run identity (A.10, finding 11).
+        schedule = runner._param_schedule(calendar, runner.TRAIN_START, prereg.variant_params(variant))
+        run_identity["param_schedule"] = [[d.isoformat(), dict(p)] for d, p in schedule]
         run_identity["hash"] = hash_canonical({k: v for k, v in run_identity.items() if k != "hash"})
         started = ledger.append("run_started", {"identity": run_identity, "variant": variant,
                                                 "window": args.window, "pair": list(pair)})

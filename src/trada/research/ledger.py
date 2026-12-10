@@ -153,6 +153,11 @@ class Ledger:
                 if seq in completed:
                     return False, f"run {seq} has both a completed and a failed record"
                 failed.add(seq)
+        # A start with no completion or failure receipt is an unfinished attempt, not a
+        # success: verification distinguishes completed, failed and unfinished (SME 11).
+        unfinished = started - set(completed) - failed
+        if unfinished:
+            return False, f"run {min(unfinished)} is unfinished (no completion or failure receipt)"
         for seq, digest in completed.items():
             path = reports / str(seq) / "report.json"
             if not path.is_file():
