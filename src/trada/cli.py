@@ -77,14 +77,28 @@ def build_parser() -> argparse.ArgumentParser:
     jverify = jsub.add_parser("verify", help="verify the hash chain (read-only)")
     jverify.add_argument("--json", action="store_true")
 
-    backtest = sub.add_parser("backtest", help="run a cost-aware synthetic backtest")
+    backtest = sub.add_parser("backtest", help="run a cost-aware backtest (synthetic or guarded real)")
     backtest.add_argument("--prereg", metavar="FILE", required=True, help="registration TOML")
-    backtest.add_argument("--synthetic", metavar="FILE", required=True, help="seeded synthetic fixture")
+    bsource = backtest.add_mutually_exclusive_group(required=True)
+    bsource.add_argument("--synthetic", metavar="FILE", help="seeded synthetic fixture")
+    bsource.add_argument("--window", choices=["train-1"], help="real-data window (guarded)")
     backtest.add_argument("--start", metavar="YYYY-MM-DD", help="synthetic start")
     backtest.add_argument("--end", metavar="YYYY-MM-DD", help="synthetic end")
     backtest.add_argument("--variant", default="all", help="grid order number or 'all'")
     backtest.add_argument("--pair", default="1,0", help="cost,delay pair: 1,0 | 2,0 | 1,1")
     backtest.add_argument("--json", action="store_true")
+
+    research = sub.add_parser("research", help="research ledger commands")
+    research.add_argument("--prereg", metavar="FILE", help="registration TOML (for init)")
+    rsub = research.add_subparsers(dest="research_command", metavar="<research command>",
+                                   parser_class=_Parser)
+    rsub.required = True
+    rsub.add_parser("init", help="start the run ledger (one time, by the owner)")
+    rsub.add_parser("verify", help="check the ledger chain and compare it with the reports")
+
+    fetch = sub.add_parser("fetch", help="download real data (refused before the build authorization)")
+    fetch.add_argument("fetch_command", nargs="?", default="bars", choices=["bars", "check", "snapshot"])
+    fetch.add_argument("--source", default="eodhd")
     return parser
 
 
@@ -282,10 +296,43 @@ def _parse_pair(text: str) -> tuple[int, int]:
         raise UsageError("--pair must be two integers") from exc
 
 
+def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_config,
+                  package_dir, window, pair, snapshot_digest) -> dict:
+    from trada.research.guard import settings_digest, source_tree_digest
+    from trada.canonical import hash_canonical
+    body = {
+        "registration": prereg.id,
+        "registration_sha256": prereg.sha256,
+        "approval_sha256": approval.sha256,
+        "build_sha256": build.sha256,
+        "registration_commit": approval.proposal_commit,
+        "code_commit": build.code_commit,
+        "strategy": dict(prereg.raw["strategy"]),
+        "grid_order": [list(g) for g in prereg.grid_order],
+        "window": window,
+        "pair": list(pair),
+        "settings_digest": settings_digest(prereg, limits, sizing_config),
+        "share_mode": prereg.sizing.share_mode,
+        "quantity_step": str(prereg.sizing.quantity_step),
+        "field_definitions_digest": hash_canonical(prereg.field_definitions),
+        "universe": list(prereg.symbols),
+        "benchmark": prereg.benchmark,
+        "risk_free_proxy": prereg.risk_free_proxy,
+        "calendar": {"name": calendar.name, "version": calendar.version, "sha256": calendar.sha256},
+        "vintage": vintage.number,
+        "snapshot_digest": snapshot_digest,
+        "source": prereg.data_source,
+        "source_tree_digest": source_tree_digest(package_dir),
+    }
+    body["hash"] = hash_canonical(body)
+    return body
+
+
 def cmd_backtest(args: argparse.Namespace) -> int:
     from datetime import date as _date
-    from trada.prereg import load_registration, check_calendar
+    from trada.prereg import load_registration, load_resolutions, check_calendar
     from trada.research import runner
+    from trada.backtest.engine import BacktestError
 
     config = _config(args)
     limits, _ = load_limits(config.limits_path)
@@ -294,61 +341,169 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     check_calendar(prereg, calendar)
     sizing = runner._sizing_from_config(config, prereg)
     pair = _parse_pair(args.pair)
-    if not args.start or not args.end:
-        raise UsageError("--synthetic needs --start and --end")
-    fixture = runner.load_fixture(args.synthetic)
-    try:
-        start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
-    except ValueError as exc:
-        raise UsageError(f"--start and --end must be ISO dates (YYYY-MM-DD): {exc}") from exc
+    if args.synthetic:
+        if not args.start or not args.end:
+            raise UsageError("--synthetic needs --start and --end")
+        fixture = runner.load_fixture(args.synthetic)
+        try:
+            start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
+        except ValueError as exc:
+            raise UsageError(f"--start and --end must be ISO dates (YYYY-MM-DD): {exc}") from exc
 
-    if args.variant == "all":
-        outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,
-                                           start=start, end=end, pair=pair)
-        selection = outcome["selection"]
-        stress = outcome["stress_report"]
-        if args.json:
-            # One machine-readable object: the baseline selection over all six
-            # variants and any requested stress result (finding 8, SME should-fix 9).
-            payload = {
-                "source": "synthetic",
-                "selection": {
-                    "baseline_pair": list(runner.BASELINE_PAIR),
-                    "variants": [{"variant": number, "score": str(selection.scores[number]),
-                                  "comparison_score": (str(selection.rounded[number])
-                                                       if selection.rounded[number] is not None
-                                                       else None),
-                                  "eligible": selection.eligible[number]}
-                                 for number in range(1, prereg.trials + 1)],
-                    "winner": selection.winner,
-                },
-                "requested_pair": list(pair),
-                "stress": stress,
-            }
-            _out(canonical_dumps(payload))
+        if args.variant == "all":
+            outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,
+                                               start=start, end=end, pair=pair)
+            selection = outcome["selection"]
+            stress = outcome["stress_report"]
+            if args.json:
+                # One machine-readable object: the baseline selection over all six
+                # variants and any requested stress result (finding 8, SME should-fix 9).
+                payload = {
+                    "source": "synthetic",
+                    "selection": {
+                        "baseline_pair": list(runner.BASELINE_PAIR),
+                        "variants": [{"variant": number, "score": str(selection.scores[number]),
+                                      "comparison_score": (str(selection.rounded[number])
+                                                           if selection.rounded[number] is not None
+                                                           else None),
+                                      "eligible": selection.eligible[number]}
+                                     for number in range(1, prereg.trials + 1)],
+                        "winner": selection.winner,
+                    },
+                    "requested_pair": list(pair),
+                    "stress": stress,
+                }
+                _out(canonical_dumps(payload))
+                return ExitCode.OK
+            _out("SYNTHETIC DATA")
+            _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
+            for number in range(1, prereg.trials + 1):
+                score = selection.scores[number]
+                mark = "eligible" if selection.eligible[number] else "cannot win"
+                _out(f"variant {number}: score {score} ({mark})")
+            _out(f"winner: {selection.winner}" if selection.winner is not None
+                 else "winner: none (cannot certify)")
+            if stress is not None:
+                _out(f"stress pair {pair[0]},{pair[1]}: baseline winner {selection.winner}")
+                from trada.backtest.report import render_text
+                _out(render_text(stress))
             return ExitCode.OK
-        _out("SYNTHETIC DATA")
-        _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
-        for number in range(1, prereg.trials + 1):
-            score = selection.scores[number]
-            mark = "eligible" if selection.eligible[number] else "cannot win"
-            _out(f"variant {number}: score {score} ({mark})")
-        _out(f"winner: {selection.winner}" if selection.winner is not None
-             else "winner: none (cannot certify)")
-        if stress is not None:
-            _out(f"stress pair {pair[0]},{pair[1]}: baseline winner {selection.winner}")
+
+        report = runner.run_synthetic_variant(prereg, limits, sizing, calendar, fixture,
+                                              start=start, end=end, variant=int(args.variant), pair=pair)
+        if args.json:
+            _out(canonical_dumps(report))
+        else:
             from trada.backtest.report import render_text
-            _out(render_text(stress))
+            _out(render_text(report))
         return ExitCode.OK
 
-    report = runner.run_synthetic_variant(prereg, limits, sizing, calendar, fixture,
-                                          start=start, end=end, variant=int(args.variant), pair=pair)
-    if args.json:
-        _out(canonical_dumps(report))
-    else:
-        from trada.backtest.report import render_text
-        _out(render_text(report))
+    # Real data: only train-1 and the pair (1, 0), through the guard. No date overrides.
+    if pair != (1, 0):
+        _err("refused: real data allows only the pair (1, 0)")
+        return ExitCode.USAGE
+    if args.start or args.end:
+        _err("refused: real data takes no date options; the window is registered")
+        return ExitCode.USAGE
+    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
+    if not research_dir:
+        _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
+        return ExitCode.USAGE
+    from trada.research.guard import authorize_real_run
+    from trada.prereg import load_approval, load_build
+    import trada as _trada
+    package_dir = Path(_trada.__file__).resolve().parent
+    prereg_dir = Path(args.prereg).parent
+    result = authorize_real_run(repo_dir=Path.cwd(), prereg_dir=prereg_dir,
+                                limits=limits, sizing_config=config.sizing,
+                                allowed_symbols=limits.allowed_symbols, calendar=calendar,
+                                research_dir=research_dir, package_dir=package_dir,
+                                window=args.window, pair=pair)
+    if not result.ok:
+        for error in result.errors:
+            _err(f"guard: {error}")
+        return ExitCode.USAGE
+    # The guard authorized the run: use the registration it verified throughout (R3).
+    prereg = result.registration
+    vintage = result.vintage
+    approval = load_approval(prereg_dir / "base-trend-001.approval.toml")
+    build = load_build(prereg_dir / "base-trend-001.build.toml")
+    resolutions = load_resolutions(prereg_dir / "base-trend-001.resolutions.toml").entries
+    identity = _run_identity(prereg, approval, build, vintage, calendar, limits, config.sizing,
+                             package_dir, args.window, pair, vintage.snapshot_digest)
+    from trada.clock import SystemClock
+    from trada.research.ledger import Ledger
+    from trada.canonical import hash_canonical
+    ledger = Ledger(research_dir, SystemClock())
+    variants = list(range(1, prereg.trials + 1)) if args.variant == "all" else [int(args.variant)]
+    from trada.backtest.report import render_text
+    for variant in variants:
+        run_identity = {**identity, "variant": variant}
+        run_identity["hash"] = hash_canonical({k: v for k, v in run_identity.items() if k != "hash"})
+        started = ledger.append("run_started", {"identity": run_identity, "variant": variant,
+                                                "window": args.window, "pair": list(pair)})
+        seq = started["seq"]
+        reports_dir = Path(research_dir) / "reports" / str(seq)
+        try:
+            report = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir,
+                                            variant=variant, resolutions=resolutions,
+                                            files=list(result.files))
+            report["identity"] = run_identity
+            report["vintage"] = vintage.number
+            report["snapshot_digest"] = vintage.snapshot_digest
+            report["retrieval_time"] = vintage.retrieval_time
+            # Digest the exact immutable report; the completion receipt is separate (R9/S11).
+            report_digest = hash_canonical(report)
+            if reports_dir.exists():
+                raise RuntimeError(f"report directory {reports_dir} already exists; no overwrite")
+            reports_dir.mkdir(parents=True)
+            (reports_dir / "report.json").write_text(canonical_dumps(report), encoding="utf-8")
+            completed = ledger.append("run_completed", {"sequence": seq, "report_digest": report_digest})
+        except Exception as exc:
+            ledger.append("run_failed", {"sequence": seq, "error": str(exc)})
+            _err(f"run failed: {exc}")
+            return ExitCode.DATA if isinstance(exc, BacktestError) else ExitCode.INTERNAL
+        display = {**report, "ledger": {"sequence": seq, "head": completed["hash"]}}
+        if args.json:
+            _out(canonical_dumps(display))
+        else:
+            _out(render_text(display))
     return ExitCode.OK
+
+
+def cmd_research(args: argparse.Namespace) -> int:
+    from trada.clock import SystemClock
+    from trada.research.ledger import Ledger, init_ledger
+    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
+    if not research_dir:
+        raise UsageError("TRADA_RESEARCH_DIR is required")
+    if args.research_command == "init":
+        from trada.prereg import load_registration
+        prereg_path = Path(args.prereg) if getattr(args, "prereg", None) else None
+        if prereg_path is None:
+            raise UsageError("research init needs --prereg")
+        prereg = load_registration(prereg_path)
+        record = init_ledger(research_dir, SystemClock(), prereg.id, prereg.sha256)
+        _out(f"ledger started: identity {record['hash']}")
+        return ExitCode.OK
+    ledger = Ledger(research_dir, SystemClock())
+    ok, detail = ledger.verify()
+    if not ok:
+        _err(f"ledger FAILED: {detail}")
+        return ExitCode.JOURNAL_INVALID
+    reports_ok, reports_detail = ledger.verify_reports(Path(research_dir) / "reports")
+    if not reports_ok:
+        _err(f"ledger reports FAILED: {reports_detail}")
+        return ExitCode.JOURNAL_INVALID
+    head = ledger.head()
+    _out(f"ok: {len(ledger.records())} records, head {head['hash'] if head else None}")
+    return ExitCode.OK
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    # Only this handler imports trada_fetch, and only when the command runs (C.2, T47).
+    import trada_fetch
+    return int(trada_fetch.main(args.fetch_command, source=args.source))
 
 
 COMMANDS: dict[str, Any] = {
@@ -357,6 +512,8 @@ COMMANDS: dict[str, Any] = {
     "kill": cmd_kill,
     "release": cmd_release,
     "backtest": lambda args: cmd_backtest(args),
+    "research": lambda args: cmd_research(args),
+    "fetch": lambda args: cmd_fetch(args),
 }
 
 

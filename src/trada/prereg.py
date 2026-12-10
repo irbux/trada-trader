@@ -21,6 +21,7 @@ from trada.data.calendar import ExchangeCalendar, compute_folds
 from trada.data.quality import QualityThresholds, Resolution
 
 REGISTRATION_SCHEMA = "trada/prereg/7"
+APPROVAL_SCHEMA = "trada/prereg-approval/1"
 RESOLUTIONS_SCHEMA = "trada/prereg-resolutions/1"
 
 
@@ -123,6 +124,12 @@ _REG_SCHEMA: dict[str, Any] = {
                  "volume": "str", "volume_scope_note": "str", "bar_classes": "str_list",
                  "regular_bar": "str", "positive_volume_alone": "str", "close_use": "str_list",
                  "verification": "str", "unknown_or_incompatible": "str"}},
+}
+
+_APPROVAL_SCHEMA: dict[str, Any] = {
+    "schema": "str", "registration": "str", "proposal_commit": "str",
+    "registration_sha256": "str", "evidence_sha256": "str", "resolutions_initial_sha256": "str",
+    "approved_by": "str", "approved_on": "str", "gate": "str",
 }
 
 _ENTRY_SCHEMA: dict[str, Any] = {
@@ -320,6 +327,28 @@ def load_registration(path: str | Path) -> Prereg:
         data_plan=v["data"]["plan"], field_definitions=v["data"]["field_definitions"])
 
 
+@dataclass(frozen=True)
+class Approval:
+    registration: str
+    proposal_commit: str
+    registration_sha256: str
+    evidence_sha256: str
+    resolutions_initial_sha256: str
+    approved_by: str
+    approved_on: str
+    gate: str
+    sha256: str
+
+
+def load_approval(path: str | Path) -> Approval:
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != APPROVAL_SCHEMA:
+        raise PreregError(f"approval schema must be {APPROVAL_SCHEMA!r}")
+    v = _validate(data, _APPROVAL_SCHEMA, "")
+    return Approval(v["registration"], v["proposal_commit"], v["registration_sha256"],
+                    v["evidence_sha256"], v["resolutions_initial_sha256"], v["approved_by"],
+                    v["approved_on"], v["gate"], digest)
+
 
 @dataclass(frozen=True)
 class ResolutionsFile:
@@ -406,3 +435,102 @@ def check_limits_and_sizing(prereg: Prereg, limits: Any, sizing_config: Any,
                 raise PreregError(f"sizing.{key} differs from the registration")
         elif cfg_value != reg_value:
             raise PreregError(f"sizing.{key} differs from the registration")
+
+
+BUILD_SCHEMA = "trada/prereg-build/1"
+VINTAGES_SCHEMA = "trada/prereg-vintages/1"
+
+_BUILD_SCHEMA: dict[str, Any] = {
+    "schema": "str", "registration": "str", "code_commit": "str",
+    "source_tree_digest": "str", "settings_digest": "str",
+    "review_references": "str_list", "authorized_by": "str", "authorized_on": "str",
+}
+
+_VINTAGE_ENTRY_SCHEMA: dict[str, Any] = {
+    "number": "int", "snapshot_digest": "str", "source": "str", "plan": "str",
+    "schema": "str", "retrieval_time": "str", "calendar_hash": "str", "scope": "str",
+    "ledger_identity": "str", "acceptance_report_digest": "str",
+    "accepted_by": "str", "accepted_on": "str", "reason": "str", "predecessor": "int",
+}
+
+
+@dataclass(frozen=True)
+class Build:
+    registration: str
+    code_commit: str
+    source_tree_digest: str
+    settings_digest: str
+    review_references: tuple[str, ...]
+    authorized_by: str
+    authorized_on: str
+    sha256: str
+
+
+def load_build(path: str | Path) -> Build:
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != BUILD_SCHEMA:
+        raise PreregError(f"build schema must be {BUILD_SCHEMA!r}")
+    v = _validate(data, _BUILD_SCHEMA, "")
+    return Build(v["registration"], v["code_commit"], v["source_tree_digest"],
+                 v["settings_digest"], v["review_references"], v["authorized_by"],
+                 v["authorized_on"], digest)
+
+
+@dataclass(frozen=True)
+class Vintage:
+    number: int
+    snapshot_digest: str
+    source: str
+    plan: str
+    schema: str
+    retrieval_time: str
+    calendar_hash: str
+    scope: str
+    ledger_identity: str
+    acceptance_report_digest: str
+    accepted_by: str
+    accepted_on: str
+    reason: str
+    predecessor: int = 0
+
+
+@dataclass(frozen=True)
+class VintagesFile:
+    registration: str
+    entries: tuple[Vintage, ...]
+    sha256: str
+
+    @property
+    def newest(self) -> Vintage | None:
+        return self.entries[-1] if self.entries else None
+
+
+def load_vintages(path: str | Path) -> VintagesFile:
+    data, digest = _read_toml(Path(path))
+    if data.get("schema") != VINTAGES_SCHEMA:
+        raise PreregError(f"vintages schema must be {VINTAGES_SCHEMA!r}")
+    registration = data.get("registration")
+    if not isinstance(registration, str) or not registration:
+        raise PreregError("vintages.registration must be a non-empty string")
+    entries_raw = data.get("entry", [])
+    if not isinstance(entries_raw, list):
+        raise PreregError("vintages entry must be a list of tables")
+    entries: list[Vintage] = []
+    for item in entries_raw:
+        v = _validate(item, _VINTAGE_ENTRY_SCHEMA, "entry")
+        if v["scope"] not in ("train-1", "full"):
+            raise PreregError("vintage scope must be 'train-1' or 'full'")
+        entries.append(Vintage(v["number"], v["snapshot_digest"], v["source"], v["plan"],
+                               v["schema"], v["retrieval_time"], v["calendar_hash"], v["scope"],
+                               v["ledger_identity"], v["acceptance_report_digest"],
+                               v["accepted_by"], v["accepted_on"], v["reason"], v["predecessor"]))
+    extra = set(data) - {"schema", "registration", "entry"}
+    if extra:
+        raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
+    # Unique, sequential numbers; each entry names its predecessor (A.10, R19).
+    for i, entry in enumerate(entries, start=1):
+        if entry.number != i:
+            raise PreregError("vintage numbers must be unique and sequential from 1")
+        if entry.predecessor != i - 1:
+            raise PreregError(f"vintage {entry.number} must name predecessor {i - 1}")
+    return VintagesFile(registration, tuple(entries), digest)

@@ -1,13 +1,14 @@
-"""The synthetic backtest runner (C.8).
+"""The backtest runner: synthetic runs and the guarded real-data run (C.8, A.11).
 
-A synthetic run reads no cache and no snapshot and writes no ledger record. It
-builds a seeded history, runs the engine and the SPY benchmark, and reports. The
-selection over all six variants uses the baseline pair (1, 0) training returns
-(A.5, A.6); a stress pair is evaluated with that same winner.
+A synthetic run reads no cache and no snapshot and writes no ledger record. A
+real-data run needs the guard, the accepted vintage and the ledger; it is
+restricted to the first training window and the pair (1, 0). The engine gets a
+physically bounded, verified training input: later rows are never materialized.
 """
 
 from __future__ import annotations
 
+import csv
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -18,7 +19,8 @@ from trada.backtest.benchmark import run_benchmark
 from trada.backtest.engine import VALID_PAIRS, BacktestError, RunSpec, run_backtest
 from trada.backtest.report import build_report
 from trada.config import Limits, TradaConfig
-from trada.data.bars import History, total_return_series
+from trada.data.bars import Bar, History, total_return_series
+from trada.data.cache import BAR_COLUMNS, EVENT_COLUMNS, row_to_bar, rows_to_events
 from trada.data.calendar import ExchangeCalendar, load_calendar
 from trada.data.quality import Resolution, run_quality_checks
 from trada.data.synthetic import build_synthetic_history, load_fixture
@@ -27,6 +29,8 @@ from trada.research.selection import VariantOutcome, select_winner
 
 CALENDAR_PATH = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
 BASELINE_PAIR = (1, 0)
+TRAIN_CUTOFF = date(2011, 2, 1)
+TRAIN_START = date(2006, 2, 1)
 
 
 def load_default_calendar() -> ExchangeCalendar:
@@ -152,3 +156,61 @@ def run_synthetic_all(prereg: Prereg, limits: Limits, sizing, calendar: Exchange
                                               start=start, end=end, variant=selection.winner,
                                               pair=pair)
     return {"selection": selection, "stress_report": stress_report}
+
+
+def read_snapshot(snapshot_dir: Path, calendar: ExchangeCalendar, *, cutoff: date,
+                  files: list[dict] | None = None) -> History:
+    """Read a frozen research snapshot into a History, physically restricted to rows
+    up to ``cutoff`` (A.11 / T77). Later rows are never materialized. ``files`` is the
+    verified manifest file set from the guard; without it the manifest is read."""
+    import json
+    if files is None:
+        manifest = json.loads((snapshot_dir / "manifest.json").read_text("utf-8"))
+        files = manifest["files"]
+    cutoff_text = cutoff.isoformat()
+    bars: dict[str, tuple[Bar, ...]] = {}
+    dividends: dict[str, tuple] = {}
+    splits: dict[str, tuple] = {}
+    terminations: dict[str, Any] = {}
+    for entry in files:
+        symbol, kind = entry["symbol"], entry["kind"]
+        path = snapshot_dir / kind / f"{symbol}.csv"
+        columns = BAR_COLUMNS if kind == "bars" else EVENT_COLUMNS
+        with path.open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            if tuple(reader.fieldnames or ()) != columns:
+                raise BacktestError(f"{symbol} {kind}: wrong columns")
+            if kind == "bars":
+                kept = tuple(row_to_bar(r) for r in reader if r["date"] <= cutoff_text)
+                bars[symbol] = kept
+            else:
+                kept_rows = [r for r in reader if r["ex_date"] <= cutoff_text]
+                divs, spl, terms = rows_to_events(symbol, kept_rows)
+                dividends[symbol] = divs
+                splits[symbol] = spl
+                if terms:
+                    terminations[symbol] = terms[0]
+    start = min((b[0].day for b in bars.values() if b), default=cutoff)
+    return History(calendar=calendar, start=start, bars=bars, dividends=dividends,
+                   splits=splits, terminations=terminations)
+
+
+def run_real_window(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
+                    snapshot_dir: Path, *, variant: int = 1,
+                    resolutions: tuple[Resolution, ...] = (),
+                    files: list[dict] | None = None) -> dict[str, Any]:
+    """The first training window only, the pair (1, 0), rows up to 2011-02-01."""
+    history = read_snapshot(snapshot_dir, calendar, cutoff=TRAIN_CUTOFF, files=files)
+    _quality(history, prereg, required_start=prereg.history_start, required_end=TRAIN_CUTOFF,
+             resolutions=resolutions)
+    params = prereg.variant_params(variant)
+    spec = RunSpec(TRAIN_START, TRAIN_CUTOFF, _param_schedule(calendar, TRAIN_START, params), (1, 0))
+    result = run_backtest(history, prereg, limits, sizing, spec)
+    bench = run_benchmark(history, prereg, sizing, start=TRAIN_START, end=TRAIN_CUTOFF, pair=(1, 0))
+    # Fold 1 starts before SHV exists: the report shows the rate-0 value only (A.9).
+    return build_report(result, bench, registration=prereg.id, registration_sha256=prereg.sha256,
+                        variant=variant, pair=(1, 0), source=prereg.data_source,
+                        start=TRAIN_START.isoformat(), end=TRAIN_CUTOFF.isoformat(),
+                        initial_equity=prereg.initial_equity_usd,
+                        costs_per_side_bps=prereg.costs.per_side * Decimal(10000),
+                        synthetic=False)
