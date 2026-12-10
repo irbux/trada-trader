@@ -19,12 +19,20 @@ from trada.data.events import Dividend, Split, is_known_before_open
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
+# The risk-free proxy SHV inception (design B.1, A.9). Its reference coverage is
+# required from its first session, not from the 2005 traded-fund start (R-6).
+SHV_INCEPTION = date(2007, 1, 5)
 RESOLUTION_KINDS = frozenset({
     "confirm_reported_value", "supply_missing_fact", "correct_fact",
     "document_halt", "document_termination",
 })
 # A confirmation can clear only a flag of check 3, never these errors.
 _CONFIRM_CLEARABLE = frozenset({3})
+# A documented halt explains a missing or no-trade session (check 1) only. It never
+# clears a missing event term such as a payment date (R-4, SME 4).
+_HALT_CLEARABLE = frozenset({1})
+# A documented termination explains the coverage end (checks 1 and 8) only.
+_TERMINATION_CLEARABLE = frozenset({1, 8})
 
 
 @dataclass(frozen=True)
@@ -55,6 +63,38 @@ class Resolution:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
                 and bool(self.independent_source) and bool(self.reviewer)
                 and bool(self.replacement_digest) and self.reviewer != self.author)
+
+
+class CorrectionError(ValueError):
+    """A correction lacks evidence, applicability or a valid replacement."""
+
+
+def verify_issuer_evidence(independent_source: str, acceptance_dir) -> dict[str, str]:
+    """The independent source names a dated issuer document and a saved copy. Verify
+    the date (not pending) and the SHA-256 of the saved copy under acceptance/ (R-4).
+    Shared by the fetch correction path and the guard so both bind the same evidence."""
+    import re
+    from pathlib import Path
+    from trada.canonical import sha256_hex
+    acceptance_dir = Path(acceptance_dir)
+    if not independent_source or independent_source.strip().lower() in {"vendor", "pending", "source pending"}:
+        raise CorrectionError("the correction has no independent issuer evidence")
+    dates = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", independent_source)
+    if not dates:
+        raise CorrectionError("the issuer evidence has no retrieval date")
+    for d in dates:
+        try:
+            date.fromisoformat(d)
+        except ValueError:
+            raise CorrectionError("the issuer evidence date is invalid")
+    shas = re.findall(r"sha256:([0-9a-f]{64})", independent_source)
+    if not shas:
+        raise CorrectionError("the issuer evidence has no saved-copy SHA-256")
+    for sha in shas:
+        copy = acceptance_dir / f"{sha}.txt"
+        if not copy.is_file() or sha256_hex(copy.read_bytes()) != sha:
+            raise CorrectionError("the issuer saved copy is missing or its digest differs")
+    return {"date": dates[0], "sha256": shas[0]}
 
 
 @dataclass(frozen=True)
@@ -109,11 +149,14 @@ class QualityReport:
             if res is not None and issue.is_flag and issue.check in _CONFIRM_CLEARABLE \
                     and res.kind == "confirm_reported_value":
                 continue
-            if res is not None and not issue.is_flag and res.kind in {
-                    "document_halt", "document_termination"}:
-                # A documented halt or termination explains the error without a data
-                # correction, so it clears the named error.
-                continue
+            if res is not None and not issue.is_flag:
+                # A documented halt or termination explains only its own coverage case,
+                # never an unrelated error such as a missing payment date (R-4).
+                clearable = (_HALT_CLEARABLE if res.kind == "document_halt"
+                             else _TERMINATION_CLEARABLE if res.kind == "document_termination"
+                             else frozenset())
+                if issue.check in clearable:
+                    continue
             # A factual correction (supply_missing_fact, correct_fact) makes a new
             # vintage: the corrected record must appear in the accepted data before
             # the stop clears. It does not clear an error still present here (R9/S10).
@@ -127,17 +170,19 @@ class QualityReport:
 
 def _check_coverage(history: History, calendar: ExchangeCalendar, required_start: date,
                     required_end: date, issues: list[QualityIssue],
-                    required_symbols: tuple[str, ...] | None = None) -> None:
+                    required_symbols: tuple[str, ...] | None = None,
+                    symbol_starts: Mapping[str, date] | None = None) -> None:
     symbols = required_symbols if required_symbols is not None else history.symbols
     for symbol in symbols:
         bars = history.bars_of(symbol)
         termination = history.terminations.get(symbol)
         end = termination.day if termination is not None else required_end
+        start = symbol_starts.get(symbol, required_start) if symbol_starts else required_start
         if not bars:
-            issues.append(_issue(1, symbol, required_start,
+            issues.append(_issue(1, symbol, start,
                                  "the registered instrument has no history", is_flag=False))
             continue
-        expected = calendar.sessions_between(required_start, end)
+        expected = calendar.sessions_between(start, end)
         have = {b.day for b in bars}
         expected_set = set(expected)
         for day in expected:
@@ -299,11 +344,16 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                        required_start: date, required_end: date,
                        field_definitions_ok: bool = True,
                        known_through: date | None = None,
-                       required_symbols: tuple[str, ...] | None = None) -> QualityReport:
-    """Run the checks of C.2. ``known_through`` is the decision session for check 11.
-    ``required_symbols`` enforces the registered universe (R13/S14)."""
+                       required_symbols: tuple[str, ...] | None = None,
+                       symbol_starts: Mapping[str, date] | None = None,
+                       notice_check: bool = False) -> QualityReport:
+    """Run the checks of C.2. ``required_symbols`` enforces the registered universe
+    (R13/S14); ``symbol_starts`` gives a series its own applicable start (R-6, SHV).
+    ``notice_check`` runs check 11 at each visible event's own decision session, the
+    session before its ex-date (R-7). ``known_through`` is the legacy single cutoff."""
     issues: list[QualityIssue] = []
-    _check_coverage(history, history.calendar, required_start, required_end, issues, required_symbols)
+    _check_coverage(history, history.calendar, required_start, required_end, issues,
+                    required_symbols, symbol_starts)
     unknown = 0
     for symbol in history.symbols:
         bars = history.bars_of(symbol)
@@ -313,7 +363,23 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
         _check_flags(symbol, bars, divs, spl, thresholds, issues)
         _check_events(symbol, divs, spl, thresholds, issues)
         _check_adjustment(symbol, bars, divs, spl, thresholds, issues)
-        if known_through is not None:
+        if notice_check:
+            for split in spl:
+                if split.ex_date > required_end:
+                    continue
+                d = history.calendar.session_before(split.ex_date)
+                if d is not None and not is_known_before_open(
+                        split.announced_on, split.evidence_kind, d, split.announced_at):
+                    issues.append(_issue(11, symbol, split.ex_date,
+                                         "split not known before the open of its ex-date", is_flag=False))
+            for div in divs:
+                if div.ex_date > required_end:
+                    continue
+                d = history.calendar.session_before(div.ex_date)
+                if d is not None and not is_known_before_open(
+                        div.announced_on, div.evidence_kind, d, div.announced_at):
+                    unknown += 1
+        elif known_through is not None:
             for split in spl:
                 if split.ex_date > known_through and not is_known_before_open(
                         split.announced_on, split.evidence_kind, known_through):

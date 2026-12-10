@@ -142,6 +142,8 @@ class Ledger:
                     return False, f"run {seq} completed but has no run_started record"
                 if seq in failed:
                     return False, f"run {seq} has both a failed and a completed record"
+                if seq in completed:
+                    return False, f"run {seq} has more than one run_completed record"
                 completed[seq] = digest
             elif record["type"] == "run_failed":
                 seq = record["data"].get("sequence")
@@ -152,6 +154,8 @@ class Ledger:
                     return False, f"run {seq} failed but has no run_started record"
                 if seq in completed:
                     return False, f"run {seq} has both a completed and a failed record"
+                if seq in failed:
+                    return False, f"run {seq} has more than one run_failed record"
                 failed.add(seq)
         # A start with no completion or failure receipt is an unfinished attempt, not a
         # success: verification distinguishes completed, failed and unfinished (SME 11).

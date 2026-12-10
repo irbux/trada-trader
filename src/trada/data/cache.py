@@ -193,6 +193,13 @@ def event_content_digest(rows: list[dict[str, str]], columns: tuple[str, ...] = 
     return hash_canonical(covered)
 
 
+def event_record_identity(symbol: str, row: dict[str, str],
+                          columns: tuple[str, ...] = EVENT_COLUMNS) -> str:
+    """The identity of one event record includes its symbol (R-4): a correction binds
+    to one fund's row, not to identical rows of other funds."""
+    return hash_canonical({"symbol": symbol, "row": {k: row.get(k, "") for k in columns}})
+
+
 def _file_entry(symbol: str, kind: str, rows: list[dict[str, str]], raw: bytes,
                 columns: tuple[str, ...]) -> dict[str, Any]:
     dates = [r.get("date") or r.get("ex_date") for r in rows]

@@ -12,10 +12,11 @@ from __future__ import annotations
 import json
 import os
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Protocol
+from zoneinfo import ZoneInfo
 
 import trada.data
 from trada.data.bars import Bar
@@ -147,6 +148,19 @@ class EodhdSource(_Adapter):
     name = "eodhd"
     data_host = "eodhd.com"
 
+    def __init__(self, opener: Opener | None = None, *, retrieval_time: datetime | None = None) -> None:
+        super().__init__(opener)
+        # The retrieval time bounds which sessions have closed (review 11). An aware
+        # datetime; tests inject one, production uses the current UTC time.
+        self._retrieval_time = retrieval_time
+
+    def _closed(self, day: date, cal) -> bool:
+        rt = self._retrieval_time or datetime.now(timezone.utc)
+        if rt.tzinfo is None:
+            rt = rt.replace(tzinfo=timezone.utc)
+        close = datetime.combine(day, cal.close_time(day), tzinfo=ZoneInfo(cal.timezone))
+        return close <= rt
+
     def fetch_bars(self, symbol: str, start: date, end: date) -> tuple[Bar, ...]:
         url = _with_token(f"https://{self.data_host}/api/eod/{symbol}"
                           f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
@@ -162,6 +176,8 @@ class EodhdSource(_Adapter):
                 raise SourceError(f"{symbol}: a returned date is outside the requested range")
             if not cal.is_session_day(day):
                 raise SourceError(f"{symbol}: a returned date is not an exchange session")
+            if not self._closed(day, cal):
+                raise SourceError(f"{symbol}: a returned session has not closed at retrieval time")
             bars.append(_classify_bar(row))
         return tuple(bars)
 
@@ -169,18 +185,23 @@ class EodhdSource(_Adapter):
         url = _with_token(f"https://{self.data_host}/api/div/{symbol}"
                           f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
         rows = json.loads(self._get(url).decode("utf-8"))
+        cal = _calendar()
         divs: list[Dividend] = []
         for row in rows:
             ex = date.fromisoformat(row["date"])
             if not start <= ex <= end:
                 raise SourceError(f"{symbol}: a dividend date is outside the requested range")
+            if not cal.is_session_day(ex):
+                raise SourceError(f"{symbol}: a dividend ex-date is not an exchange session")
             announced = row.get("declarationDate") or row.get("announced_on")
             # The as-traded book uses the historical amount as paid on the ex-date
             # basis, not the vendor value restated for later splits (S3). EODHD
             # documents it in unadjustedValue and the payment currency in currency.
+            # A settlement currency must be established before crediting dollar cash;
+            # an absent currency is not assumed USD (SME 13).
             currency = row.get("currency")
-            if currency is not None and currency != "USD":
-                raise SourceError(f"{symbol}: dividend currency {currency!r} is not USD")
+            if currency != "USD":
+                raise SourceError(f"{symbol}: dividend currency {currency!r} is not verified USD")
             amount = row.get("unadjustedValue")
             if amount is None:
                 raise SourceError(f"{symbol}: dividend has no unadjustedValue (as-paid amount)")
@@ -198,8 +219,15 @@ class EodhdSource(_Adapter):
             ex = date.fromisoformat(row["date"])
             if not start <= ex <= end:
                 raise SourceError(f"{symbol}: a split date is outside the requested range")
+            if not cal.is_session_day(ex):
+                raise SourceError(f"{symbol}: a split ex-date is not an exchange session")
             new, old = str(row["split"]).split("/")
-            splits.append(Split(symbol, ex, Decimal(new), Decimal(old)))
+            # Collect the split announcement evidence the source gives (R-7). Without
+            # a notice the event is unknown before its open and check 11 flags it.
+            s_announced = row.get("declarationDate") or row.get("announced_on")
+            splits.append(Split(symbol, ex, Decimal(new), Decimal(old),
+                                date.fromisoformat(s_announced) if s_announced else None,
+                                "date_only" if s_announced else None))
         return tuple(divs), tuple(splits)
 
 

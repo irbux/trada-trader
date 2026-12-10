@@ -25,9 +25,37 @@ The fetcher writes all bars, all events and the manifest into a new generation
 folder. Then it replaces `CURRENT` with one atomic rename. A reader reads
 `CURRENT` one time and then reads only that folder. So a reader can never combine
 a new bar file with an old split file. The fetcher keeps old generations for 7
-days. Readers open the cache read-only; only the fetcher writes. The `trada fetch`
-command that writes a generation is a deferred PR B component, not available in
-this synthetic-only build.
+days. Readers open the cache read-only; only the fetcher writes.
+
+## Fetch commands
+
+`trada fetch` ships three commands. They run in this order:
+
+1. `trada fetch bars` writes one generation. It fetches the nine traded funds
+   from the registered start and the risk-free proxy SHV from its first session
+   (2007-01-05). It compares the new generation with the prior one and records
+   the visible revisions; later revisions stay sealed.
+2. `trada fetch check` runs the quality checks on the bounded train-1 rows (up to
+   2011-02-01). It applies the valid committed resolutions first, verifies the
+   dated vendor field evidence, and writes an acceptance report and a ledger
+   `acceptance_report` receipt. A failed recheck records a non-passing receipt
+   that invalidates an earlier pass.
+3. `trada fetch snapshot` is the owner's acceptance act. It refuses unless the
+   newest recorded check for the current generation is a pass whose digest equals
+   the report file. It writes the read-only `snapshots/vintage-N` with exactly the
+   resolved bounded rows, stages them privately and publishes with one atomic
+   rename, records `vintage_accepted`, and prints the `vintages.toml` entry.
+
+Prerequisites for every fetch command: the committed approval (commit 2), the
+committed reviewed build (commit 3) whose source-tree and settings digests match
+the running package, and a ledger whose genesis matches the registration. The
+working authorization files must equal their committed bytes at HEAD. A vintage
+is not a prerequisite for `bars` or `check`. `check` also needs
+`TRADA_FIELD_EVIDENCE`, the dated vendor field documentation with saved copies.
+
+After `fetch snapshot` prints the entry, the owner commits it as
+`prereg/base-trend-001.vintages.toml` (commit 4). Only then can the guarded
+real-data run use the accepted vintage.
 
 ## Bar rows
 

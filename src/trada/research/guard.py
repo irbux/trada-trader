@@ -177,7 +177,7 @@ def settings_digest(prereg: Prereg, limits: Limits | None = None,
 
 
 def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalendar
-                     ) -> tuple[list[dict], str]:
+                     ) -> tuple[list[dict], str, History, dict]:
     """Recompute the manifest, calendar, file set and every file digest (R4/S3)."""
     manifest = json.loads((snapshot_dir / "manifest.json").read_text("utf-8"))
     if generation_digest(manifest) != manifest.get("generation_digest"):
@@ -241,7 +241,7 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
     start = min((b[0].day for b in bars.values() if b), default=TRAIN_CUTOFF)
     history = History(calendar=calendar, start=start, bars=bars, dividends=dividends,
                       splits=splits, terminations=terminations)
-    return manifest["files"], snap_digest, history
+    return manifest["files"], snap_digest, history, manifest
 
 
 def check_fetch_authorization(*, repo_dir: str | Path, prereg_dir: str | Path,
@@ -459,17 +459,37 @@ def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | 
                 if not snapshot_dir.is_dir():
                     errors.append("the research snapshot is missing")
                 else:
-                    verified_files, _, history = _verify_snapshot(snapshot_dir, vintage, calendar)
+                    verified_files, _, history, snap_manifest = _verify_snapshot(snapshot_dir, vintage, calendar)
                     files = tuple(verified_files)
-                    # Every applied correction must have a valid matching resolution (Q-A).
-                    # A resolution with no matching applied record has no effect (T43).
-                    snap_manifest = json.loads((snapshot_dir / "manifest.json").read_text("utf-8"))
-                    applicable = {r.record_digest: r for r in resolutions.entries
-                                  if r.valid() and r.independent_source != "vendor"}
+                    # Every applied correction must bind to a valid committed resolution,
+                    # its kind, verified issuer evidence and the actual replacement row
+                    # in the verified History (Q-A, review 6 / SME 3). No file is reopened.
+                    from trada.data.quality import verify_issuer_evidence, CorrectionError
+                    from trada.data.cache import events_to_rows
+                    applicable = {r.record_digest: r for r in resolutions.entries if r.valid()}
                     for a in snap_manifest.get("resolutions_applied", []):
                         r = applicable.get(a.get("record_digest"))
-                        if r is None or r.replacement_digest != a.get("replacement_digest"):
+                        if r is None or r.kind != a.get("kind"):
                             errors.append("a snapshot correction has no valid matching resolution (Q-A)")
+                            continue
+                        try:
+                            verify_issuer_evidence(r.independent_source, research / "acceptance")
+                        except CorrectionError as exc:
+                            errors.append(f"snapshot correction issuer evidence: {exc}")
+                            continue
+                        sym = a.get("symbol")
+                        if r.kind in {"supply_missing_fact", "correct_fact"}:
+                            if r.replacement_digest != a.get("replacement_digest"):
+                                errors.append("a snapshot correction replacement digest differs (Q-A)")
+                                continue
+                            terms = (history.terminations[sym],) if sym in history.terminations else ()
+                            rows = events_to_rows(history.dividends.get(sym, ()),
+                                                  history.splits.get(sym, ()), terms)
+                            if not any(event_content_digest([row]) == r.replacement_digest for row in rows):
+                                errors.append("a snapshot correction replacement row is absent (Q-A)")
+                        elif r.kind == "document_termination":
+                            if sym not in history.terminations:
+                                errors.append("a documented termination is absent from the snapshot (R-10)")
                     acceptance_path = research / "acceptance" / f"vintage-{vintage.number}" / "report.json"
                     if not acceptance_path.is_file():
                         errors.append("the acceptance report is missing")

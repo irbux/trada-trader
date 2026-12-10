@@ -301,6 +301,10 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
                   package_dir, window, pair, snapshot_digest, guard=None) -> dict:
     from trada.research.guard import settings_digest, source_tree_digest
     from trada.canonical import hash_canonical
+    from trada.data.quality import SHV_INCEPTION
+    series = list(prereg.symbols)
+    if prereg.risk_free_proxy and prereg.risk_free_proxy not in series:
+        series = series + [prereg.risk_free_proxy]
     body = {
         "registration": prereg.id,
         "registration_sha256": prereg.sha256,
@@ -320,6 +324,10 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "universe": list(prereg.symbols),
         "benchmark": prereg.benchmark,
         "risk_free_proxy": prereg.risk_free_proxy,
+        # Bind the actual source of each series and the rate-0 train-1 convention (SME 14).
+        "series_sources": {s: prereg.data_source for s in series},
+        "risk_free_proxy_first_session": SHV_INCEPTION.isoformat(),
+        "risk_free_train1_convention": "rate_zero_before_proxy_inception",
         "calendar": {"name": calendar.name, "version": calendar.version, "sha256": calendar.sha256},
         "vintage": vintage.number,
         "snapshot_digest": snapshot_digest,

@@ -267,7 +267,13 @@ class _SyntheticSource:
 
     def __init__(self, prereg, *, spike_day=None, spike_price=D(1000)):
         from trada.data.synthetic import build_synthetic_history
-        fixture = {"schema": "trada/synthetic/1", "seed": 3, "symbols": list(prereg.symbols),
+        from trada.data.quality import SHV_INCEPTION
+        self.risk_free = prereg.risk_free_proxy
+        self.shv_start = SHV_INCEPTION
+        symbols = list(prereg.symbols)
+        if self.risk_free and self.risk_free not in symbols:
+            symbols = symbols + [self.risk_free]
+        fixture = {"schema": "trada/synthetic/1", "seed": 3, "symbols": symbols,
                    "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
         self.hist = build_synthetic_history(fixture, CAL, start=prereg.history_start,
                                             end=prereg.history_end)
@@ -277,6 +283,9 @@ class _SyntheticSource:
     def fetch_bars(self, symbol, start, end):
         from trada.data.bars import regular_bar
         bars = [b for b in self.hist.bars_of(symbol) if start <= b.day <= end]
+        # SHV exists only from its inception (R-6); the vendor returns no earlier bar.
+        if symbol == self.risk_free:
+            bars = [b for b in bars if b.day >= self.shv_start]
         if self.spike_day is not None and start <= self.spike_day <= end:
             bars = [regular_bar(b.day, self.spike_price, self.spike_price, self.spike_price,
                                 self.spike_price, b.volume, self.spike_price)
@@ -312,7 +321,8 @@ def _field_evidence(research, prereg, *, fee=False, drop=None, range_start=None)
                         "copy": copy, "quoted": fd[name], "registered": fd[name]}
     evidence = {"schema": "trada/field-evidence/1",
                 "range_start": range_start or prereg.history_start.isoformat(),
-                "range_end": prereg.history_end.isoformat(), "fields": fields}
+                "range_end": prereg.history_end.isoformat(),
+                "close_form": fd["close_accepted_forms"][0], "fields": fields}
     path = research / "field-evidence.json"
     path.write_text(json.dumps(evidence), encoding="utf-8")
     return path
