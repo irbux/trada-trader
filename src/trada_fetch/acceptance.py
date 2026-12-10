@@ -15,7 +15,7 @@ from typing import Any
 
 from trada.canonical import hash_canonical
 from trada.data.bars import History
-from trada.data.quality import QualityThresholds, run_quality_checks
+from trada.data.quality import QualityReport, QualityThresholds, run_quality_checks
 
 SEAL_AFTER = date(2011, 2, 1)
 REJECTED_CLOSE_FORMS = frozenset({"single_venue", "with_extended_hours_trades",
@@ -51,20 +51,11 @@ def verify_field_definitions(doc: FieldDoc, field_definitions: dict[str, Any]) -
         raise AcceptanceError("the volume definition differs from the registration")
 
 
-def run_acceptance(history: History, thresholds: QualityThresholds, *,
-                   required_start: date, required_end: date,
-                   field_doc: FieldDoc, field_definitions: dict[str, Any],
-                   seal_after: date = SEAL_AFTER) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return (visible report, sealed detail). The visible report holds no count,
-    date, symbol or diagnostic for a session after the seal; the later detail is a
-    separate artifact whose digest the ledger records (A.11, R6/S12)."""
-    verify_field_definitions(field_doc, field_definitions)
-    report = run_quality_checks(history, thresholds, required_start=required_start,
-                                required_end=required_end)
+def _visible_report(report, field_doc: FieldDoc, sealed: list[dict[str, Any]],
+                    seal_after: date) -> dict[str, Any]:
     visible = [i.to_data() for i in report.issues if i.day is None or i.day <= seal_after]
-    sealed = [i.to_data() for i in report.issues if i.day is not None and i.day > seal_after]
     sealed_digest = hash_canonical(sealed)
-    visible_report = {
+    return {
         "schema": "trada/acceptance/1",
         "field_definitions_ok": report.field_definitions_ok,
         "field_document": {"sha256": field_doc.document_sha256, "date": field_doc.document_date,
@@ -75,4 +66,25 @@ def run_acceptance(history: History, thresholds: QualityThresholds, *,
         "sealed_digest": sealed_digest,
         "unknown_distribution_count": report.unknown_distribution_count,
     }
-    return visible_report, sealed
+
+
+def blocking_issues(report, resolutions, seal_after: date = SEAL_AFTER):
+    """The visible-range errors and flags without a valid resolution. Any of these
+    fails the train-1 acceptance (finding 2 / SME 2). Later issues do not block."""
+    visible = tuple(i for i in report.issues if i.day is None or i.day <= seal_after)
+    return QualityReport(visible, report.field_definitions_ok).unresolved(resolutions)
+
+
+def run_acceptance(history: History, thresholds: QualityThresholds, *,
+                   required_start: date, required_end: date,
+                   field_doc: FieldDoc, field_definitions: dict[str, Any],
+                   required_symbols: tuple[str, ...] | None = None,
+                   seal_after: date = SEAL_AFTER) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return (visible report, sealed detail). The visible report holds no count,
+    date, symbol or diagnostic for a session after the seal; the later detail is a
+    separate artifact whose digest the ledger records (A.11, R6/S12)."""
+    verify_field_definitions(field_doc, field_definitions)
+    report = run_quality_checks(history, thresholds, required_start=required_start,
+                                required_end=required_end, required_symbols=required_symbols)
+    sealed = [i.to_data() for i in report.issues if i.day is not None and i.day > seal_after]
+    return _visible_report(report, field_doc, sealed, seal_after), sealed

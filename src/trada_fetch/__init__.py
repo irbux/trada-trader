@@ -127,13 +127,19 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
 
 def _fetch_check(prereg, cache: Path, research: Path) -> int:
     from trada.canonical import canonical_dumps, hash_canonical
-    from trada.data.cache import PinnedReader
+    from trada.data.cache import PinnedReader, read_current
     from trada.data.bars import History
     from trada.data.calendar import load_calendar
-    from trada_fetch.acceptance import FieldDoc, run_acceptance
+    from trada.data.quality import run_quality_checks
+    from trada.prereg import load_resolutions
+    from trada_fetch.acceptance import FieldDoc, blocking_issues, _visible_report, verify_field_definitions
+    from trada_fetch.field_evidence import verify_field_evidence, FieldEvidenceError
     import trada.data
+    import json
     calendar = load_calendar(Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json")
-    reader = PinnedReader(cache, prereg.data_source)
+    gen_id = read_current(cache, prereg.data_source)
+    reader = PinnedReader(cache, prereg.data_source, gen_id)
+    gen_digest = reader.manifest["generation_digest"]
     bars = {s: reader.bars(s) for s in reader.symbols()}
     dividends, splits, terminations = {}, {}, {}
     for s in reader.symbols():
@@ -145,50 +151,160 @@ def _fetch_check(prereg, cache: Path, research: Path) -> int:
     end = max((b[-1].day for b in bars.values() if b), default=calendar.end)
     history = History(calendar=calendar, start=start, bars=bars, dividends=dividends,
                       splits=splits, terminations=terminations)
+    acceptance_dir = research / "acceptance"
+    acceptance_dir.mkdir(parents=True, exist_ok=True)
+    # Dated vendor field-definition evidence, never the fee schedule (finding 2 / SME 2).
+    evidence_path = os.environ.get("TRADA_FIELD_EVIDENCE")
+    if not evidence_path:
+        print("refused: TRADA_FIELD_EVIDENCE is required (dated vendor field documentation)")
+        return 64
+    try:
+        evidence = json.loads(Path(evidence_path).read_text("utf-8"))
+        verify_field_evidence(evidence, prereg.field_definitions,
+                              fee_sha256=prereg.fees.document_sha256,
+                              fee_address=prereg.raw["fees"]["schedule"],
+                              history_start=prereg.history_start.isoformat(),
+                              history_end=prereg.history_end.isoformat(),
+                              acceptance_dir=acceptance_dir)
+    except (FieldEvidenceError, OSError, ValueError) as exc:
+        print(f"refused: field evidence: {exc}")
+        return 64
     fd = prereg.field_definitions
     doc = FieldDoc(fd["open"], fd["close"], fd["close_accepted_forms"][0], fd["volume"],
-                   prereg.fees.document_sha256, "2026-12-08")
-    report, sealed = run_acceptance(history, prereg.quality, required_start=start, required_end=end,
-                                    field_doc=doc, field_definitions=fd)
-    acceptance_dir = research / "acceptance" / "current"
-    acceptance_dir.mkdir(parents=True, exist_ok=True)
-    (acceptance_dir / "report.json").write_text(canonical_dumps(report), encoding="utf-8")
+                   hash_canonical(evidence), evidence.get("retrieved_on", "2026-12-08"))
+    try:
+        verify_field_definitions(doc, fd)
+    except Exception as exc:
+        print(f"refused: field definitions: {exc}")
+        return 64
+    # The registered span and instruments, not the observed rows (finding 2 / SME 2).
+    report = run_quality_checks(history, prereg.quality, required_start=prereg.history_start,
+                                required_end=prereg.history_end, required_symbols=prereg.symbols)
+    prereg_dir = Path(os.environ.get("TRADA_PREREG_DIR", "prereg"))
+    resolutions = load_resolutions(prereg_dir / "base-trend-001.resolutions.toml").entries
+    blocking = blocking_issues(report, resolutions, SEAL_AFTER)
+    if not report.field_definitions_ok or blocking:
+        # Any visible error or unresolved flag fails the check: no passing report, no snapshot.
+        print(f"refused: acceptance: {len(blocking)} unresolved visible issue(s)")
+        for i in blocking[:10]:
+            print(f"  {i.symbol} {i.day} {i.detail}")
+        return 64
+    sealed = [i.to_data() for i in report.issues if i.day is not None and i.day > SEAL_AFTER]
+    visible_report = _visible_report(report, doc, sealed, SEAL_AFTER)
+    visible_report["generation_id"] = gen_id
+    visible_report["generation_digest"] = gen_digest
+    visible_report["passing"] = True
+    (acceptance_dir / "current").mkdir(parents=True, exist_ok=True)
+    (acceptance_dir / "current" / "report.json").write_text(canonical_dumps(visible_report), encoding="utf-8")
     ledger = _ledger(research)
-    ledger.append("acceptance_report", {"digest": hash_canonical(report)})
+    ledger.append("acceptance_report", {"digest": hash_canonical(visible_report),
+                                        "generation_id": gen_id, "generation_digest": gen_digest,
+                                        "passing": True})
     if sealed:
         sealed_dir = research / "sealed"
         sealed_dir.mkdir(parents=True, exist_ok=True)
-        digest = report["sealed_digest"]
+        digest = visible_report["sealed_digest"]
         (sealed_dir / f"acceptance-{digest.split(':')[-1][:12]}.json").write_text(
             canonical_dumps(sealed), encoding="utf-8")
         ledger.append("sealed_detail", {"digest": digest})
-    print(f"fetch check: acceptance report written ({report['visible_count']} visible issues)")
-    print("later sessions: sealed " + report["sealed_digest"])
+    print(f"fetch check: acceptance report written ({visible_report['visible_count']} visible issues)")
+    print("later sessions: sealed " + visible_report["sealed_digest"])
     return 0
 
 
 def _fetch_snapshot(prereg, cache: Path, research: Path) -> int:
-    from trada.data.cache import read_current
+    """The owner's acceptance act (A.11 step 7, finding 3 / SME 6). It refuses unless a
+    passing acceptance report exists for the current generation digest. It builds the
+    read-only train-1 snapshot ``snapshots/vintage-N`` (rows up to 2011-02-01 only),
+    copies the report to ``acceptance/vintage-N``, records ``vintage_accepted`` and prints
+    the exact ``vintages.toml`` entry the owner commits (commit 4)."""
+    from trada.canonical import canonical_dumps, hash_canonical
+    from trada.data.cache import (PinnedReader, read_current, BAR_COLUMNS, EVENT_COLUMNS,
+                                  bar_to_row, events_to_rows, _csv_bytes, _file_entry,
+                                  generation_digest, CACHE_SCHEMA)
+    from trada.data.calendar import load_calendar
     import trada.data
+    import json
+    calendar = load_calendar(Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json")
     gen_id = read_current(cache, prereg.data_source)
-    gen = cache / "v1" / prereg.data_source / "generations" / gen_id
-    snap = research / "snapshots" / gen_id
-    if snap.exists():
-        print(f"refused: snapshot {gen_id} already exists")
+    reader = PinnedReader(cache, prereg.data_source, gen_id)
+    gen_digest = reader.manifest["generation_digest"]
+    report_path = research / "acceptance" / "current" / "report.json"
+    if not report_path.is_file():
+        print("refused: no acceptance report; run fetch check first")
         return 64
-    snap.mkdir(parents=True)
-    shutil.copytree(gen / "bars", snap / "bars")
-    shutil.copytree(gen / "events", snap / "events")
-    shutil.copy(gen / "manifest.json", snap / "manifest.json")
+    report = json.loads(report_path.read_text("utf-8"))
+    if not report.get("passing") or report.get("generation_digest") != gen_digest:
+        print("refused: no passing acceptance report for the current generation digest")
+        return 64
+    ledger = _ledger(research)
+    records = ledger.records()
+    frozen = any(r["type"] == "runner_frozen" for r in records)
+    # Before runner_frozen the scope is always train-1; PR B has no promotion (trada-0005).
+    scope = "train-1"
+    cutoff = SEAL_AFTER
+    accepted = [r["data"]["number"] for r in records if r["type"] == "vintage_accepted"]
+    number = (max(accepted) + 1) if accepted else 1
+    predecessor = number - 1
+    snap = research / "snapshots" / f"vintage-{number}"
+    if snap.exists():
+        print(f"refused: snapshot vintage-{number} already exists")
+        return 64
+    (snap / "bars").mkdir(parents=True)
+    (snap / "events").mkdir(parents=True)
+    files: list[dict] = []
+    cutoff_text = cutoff.isoformat()
+    for symbol in reader.symbols():
+        bars = tuple(b for b in reader.bars(symbol) if b.day <= cutoff)
+        rows = [bar_to_row(b) for b in bars]
+        raw = _csv_bytes(BAR_COLUMNS, rows)
+        (snap / "bars" / f"{symbol}.csv").write_bytes(raw)
+        files.append(_file_entry(symbol, "bars", rows, raw, BAR_COLUMNS))
+        d, sp, t = reader.events(symbol)
+        ev_rows = [r for r in events_to_rows(d, sp, t) if r["ex_date"] <= cutoff_text]
+        raw = _csv_bytes(EVENT_COLUMNS, ev_rows)
+        (snap / "events" / f"{symbol}.csv").write_bytes(raw)
+        files.append(_file_entry(symbol, "events", ev_rows, raw, EVENT_COLUMNS))
+    manifest = {"schema": CACHE_SCHEMA, "source": prereg.data_source, "plan": prereg.data_plan,
+                "terms_version": reader.manifest["terms_version"],
+                "retrieval_time": reader.manifest["retrieval_time"],
+                "cutoff_session": cutoff_text, "scope": scope,
+                "calendar_name": calendar.name, "calendar_version": calendar.version,
+                "calendar_sha256": calendar.sha256, "generation_id": f"vintage-{number}",
+                "files": files}
+    manifest["generation_digest"] = generation_digest(manifest)
+    (snap / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="utf-8")
     shutil.copy(Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json",
                 snap / "calendar.json")
+    acc_dir = research / "acceptance" / f"vintage-{number}"
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    acc_report = {**report, "scope": scope, "vintage": number}
+    (acc_dir / "report.json").write_text(canonical_dumps(acc_report), encoding="utf-8")
+    acc_digest = hash_canonical(acc_report)
+    snap_digest = hash_canonical({"generation_digest": manifest["generation_digest"],
+                                  "calendar_sha256": calendar.sha256})
     for path in snap.rglob("*"):
         if path.is_file():
             path.chmod(0o444)
-    ledger = _ledger(research)
-    ledger.append("fetch", {"snapshot": gen_id})
-    print(f"fetch snapshot: {gen_id} copied to the research folder (read-only)")
-    print("the owner accepts the snapshot digest as a vintage (commit 4)")
+    ledger.append("vintage_accepted", {"number": number, "snapshot_digest": snap_digest,
+                                       "acceptance_report_digest": acc_digest, "scope": scope})
+    print(f"fetch snapshot: vintage-{number} accepted (scope {scope}, read-only, rows <= {cutoff_text})")
+    print("the owner commits this entry as prereg/base-trend-001.vintages.toml (commit 4):")
+    print("[[entry]]")
+    print(f"number = {number}")
+    print(f'snapshot_digest = "{snap_digest}"')
+    print(f'source = "{prereg.data_source}"')
+    print(f'plan = "{prereg.data_plan}"')
+    print(f'schema = "{CACHE_SCHEMA}"')
+    print(f'retrieval_time = "{reader.manifest["retrieval_time"]}"')
+    print(f'calendar_hash = "{calendar.sha256}"')
+    print(f'scope = "{scope}"')
+    print(f'ledger_identity = "{ledger.identity()}"')
+    print(f'acceptance_report_digest = "{acc_digest}"')
+    print('accepted_by = "<owner>"')
+    print('accepted_on = "<YYYY-MM-DD>"')
+    print('reason = "<owner reason>"')
+    print(f"predecessor = {predecessor}")
     return 0
 
 

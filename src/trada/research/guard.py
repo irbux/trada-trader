@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,11 @@ from trada.prereg import (Approval, Prereg, PreregError, VintagesFile, check_fol
 
 class GuardError(ValueError):
     """A real-data run is not authorized."""
+
+
+# The first training window and its warm-up end here (A.11). A train-1 snapshot is
+# physically bounded to sessions up to and including this date (finding 5 / D.11).
+TRAIN_CUTOFF = date(2011, 2, 1)
 
 
 @dataclass(frozen=True)
@@ -151,6 +157,12 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
             present.add((path.stem, kind))
     if present != listed:
         raise GuardError("the snapshot file set differs from the manifest")
+    if manifest.get("scope") != vintage.scope:
+        raise GuardError("the snapshot scope differs from the vintage entry")
+    cutoff = manifest.get("cutoff_session")
+    bounded = vintage.scope == "train-1"
+    if bounded and cutoff != TRAIN_CUTOFF.isoformat():
+        raise GuardError("the train-1 snapshot cutoff is not 2011-02-01")
     for entry in manifest["files"]:
         symbol, kind = entry["symbol"], entry["kind"]
         path = snapshot_dir / kind / f"{symbol}.csv"
@@ -164,6 +176,12 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
             raise GuardError(f"{symbol} {kind}: content digest does not match the manifest")
         if len(rows) != entry["row_count"]:
             raise GuardError(f"{symbol} {kind}: row count differs from the manifest")
+        if bounded:
+            # The training input is physically bounded: no later row is present (D.11).
+            date_key = "date" if kind == "bars" else "ex_date"
+            for row in rows:
+                if row[date_key] > cutoff:
+                    raise GuardError(f"{symbol} {kind}: a row after the cutoff is present")
     snap_digest = hash_canonical({"generation_digest": manifest["generation_digest"],
                                   "calendar_sha256": calendar_hash})
     if snap_digest != vintage.snapshot_digest:
@@ -387,15 +405,26 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
             errors.append(f"the ledger chain is broken: {detail}")
         if vintage is not None and ledger.identity() != vintage.ledger_identity:
             errors.append("the ledger identity differs from the vintage entry")
+        records = ledger.records()
+        frozen = any(r["type"] == "runner_frozen" for r in records)
+        if vintage is not None and vintage.scope != "train-1" and not frozen:
+            errors.append("a non-train-1 vintage needs a runner_frozen record (SME 6)")
         if vintage is not None:
-            receipt = next((r for r in ledger.records()
+            receipt = next((r for r in records
                             if r["type"] == "vintage_accepted"
                             and r["data"].get("number") == vintage.number), None)
             if receipt is None:
                 errors.append("the ledger has no vintage_accepted record for this vintage")
-            elif (receipt["data"].get("snapshot_digest") != vintage.snapshot_digest
-                  or receipt["data"].get("acceptance_report_digest") != vintage.acceptance_report_digest):
-                errors.append("the vintage_accepted receipt does not match the vintage snapshot and report")
+            else:
+                data = receipt["data"]
+                if (data.get("snapshot_digest") != vintage.snapshot_digest
+                        or data.get("acceptance_report_digest") != vintage.acceptance_report_digest
+                        or data.get("scope") != vintage.scope):
+                    errors.append("the vintage_accepted receipt does not match the vintage snapshot, report and scope")
+                # T62: the first run_started is later than the vintage acceptance.
+                starts = [r["seq"] for r in records if r["type"] == "run_started"]
+                if starts and min(starts) <= receipt["seq"]:
+                    errors.append("a run_started precedes the vintage_accepted record (T62)")
     except Exception as exc:
         errors.append(f"ledger check failed: {exc}")
 

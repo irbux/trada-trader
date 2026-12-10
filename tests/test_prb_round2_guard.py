@@ -174,3 +174,16 @@ def test_f4_build_must_be_a_distinct_commit(tmp_path, monkeypatch):
     result = _auth(repo, research, p, limits=limits, sizing=sizing)
     assert not result.ok
     assert any("distinct commit after the approval" in e for e in result.errors)
+
+
+def test_sme6_guard_refuses_a_full_scope_vintage_without_runner_frozen(tmp_path, monkeypatch):
+    # Before a runner_frozen record the guard refuses any vintage whose scope is not
+    # train-1 (SME 6). PR B has no promotion command.
+    repo, research, p = _complete_scenario(tmp_path)
+    vf = repo / "prereg" / "base-trend-001.vintages.toml"
+    vf.write_text(vf.read_text().replace('scope = "train-1"', 'scope = "full"'), encoding="utf-8")
+    _commit(repo, "full scope vintage")
+    _provenance(monkeypatch, repo)
+    result = _auth(repo, research, p)
+    assert not result.ok
+    assert any("runner_frozen" in e for e in result.errors)

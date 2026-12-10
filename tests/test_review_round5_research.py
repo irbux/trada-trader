@@ -257,6 +257,77 @@ def _fetch_env(tmp_path, monkeypatch, *, with_build=True, with_ledger=True):
     return repo, research
 
 
+class _SyntheticSource:
+    """A fake vendor source backed by the registered synthetic walk over the whole
+    registered span, so a delivery can pass the registered coverage check."""
+    name = "eodhd"
+    data_host = "eodhd.com"
+
+    def __init__(self, prereg, *, spike_day=None, spike_price=D(1000)):
+        from trada.data.synthetic import build_synthetic_history
+        fixture = {"schema": "trada/synthetic/1", "seed": 3, "symbols": list(prereg.symbols),
+                   "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
+        self.hist = build_synthetic_history(fixture, CAL, start=prereg.history_start,
+                                            end=prereg.history_end)
+        self.spike_day = spike_day
+        self.spike_price = spike_price
+
+    def fetch_bars(self, symbol, start, end):
+        from trada.data.bars import regular_bar
+        bars = [b for b in self.hist.bars_of(symbol) if start <= b.day <= end]
+        if self.spike_day is not None and start <= self.spike_day <= end:
+            bars = [regular_bar(b.day, self.spike_price, self.spike_price, self.spike_price,
+                                self.spike_price, b.volume, self.spike_price)
+                    if b.day == self.spike_day else b for b in bars]
+        return tuple(bars)
+
+    def fetch_events(self, symbol, start, end):
+        return (), ()
+
+
+def _field_evidence(research, prereg, *, fee=False, drop=None, range_start=None):
+    """Write dated vendor field evidence + saved copies under acceptance/ (finding 2).
+    ``fee`` reuses the fee schedule digest; ``drop`` omits a field; ``range_start``
+    shortens the documented coverage."""
+    import hashlib
+    from trada.canonical import sha256_hex
+    acc = research / "acceptance"
+    acc.mkdir(parents=True, exist_ok=True)
+    fd = prereg.field_definitions
+    fields = {}
+    for name in ("open", "close", "volume"):
+        if drop == name:
+            continue
+        copy = f"field-{name}.txt"
+        body = f"vendor {name} definition: {fd[name]}".encode()
+        (acc / copy).write_bytes(body)
+        sha = hashlib.sha256(body).hexdigest()
+        address = f"https://vendor.example/doc#{name}"
+        if fee:
+            sha = prereg.fees.document_sha256
+            address = prereg.raw["fees"]["schedule"]
+        fields[name] = {"address": address, "retrieved_on": "2026-12-08", "sha256": sha,
+                        "copy": copy, "quoted": fd[name], "registered": fd[name]}
+    evidence = {"schema": "trada/field-evidence/1",
+                "range_start": range_start or prereg.history_start.isoformat(),
+                "range_end": prereg.history_end.isoformat(), "fields": fields}
+    path = research / "field-evidence.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    return path
+
+
+def _passing_fetch_env(tmp_path, monkeypatch, *, spike_day=None):
+    """A fetch environment whose delivery passes the train-1 acceptance: the whole
+    registered span and instruments, dated vendor field evidence, no visible issue."""
+    from trada.prereg import load_registration
+    repo, research = _fetch_env(tmp_path, monkeypatch)
+    p = load_registration(repo / "prereg" / "base-trend-001.toml")
+    src = _SyntheticSource(p, spike_day=spike_day)
+    evidence = _field_evidence(research, p)
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(evidence))
+    return repo, research, src, p
+
+
 def test_r7_s13_fetch_refuses_without_build_or_ledger_not_vintage(tmp_path, monkeypatch, capsys):
     import trada_fetch
     _fetch_env(tmp_path, monkeypatch, with_build=False)
@@ -275,18 +346,21 @@ def test_r7_s13_fetch_refuses_without_build_or_ledger_not_vintage(tmp_path, monk
 
 def test_r7_s13_fetch_check_and_snapshot_produce_artifacts(tmp_path, monkeypatch, capsys):
     import trada_fetch
-    repo, research = _fetch_env(tmp_path, monkeypatch)
-    src = _FakeSource(["SPY"])
-    assert trada_fetch.main("bars", source_obj=src, start=date(2005, 1, 3), end=date(2005, 1, 10)) == 0
+    repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
+    assert trada_fetch.main("bars", source_obj=src) == 0
     assert trada_fetch.main("check", source_obj=src) == 0
     assert trada_fetch.main("snapshot", source_obj=src) == 0
     capsys.readouterr()
-    assert (research / "acceptance" / "current" / "report.json").is_file()
-    assert list((research / "snapshots").iterdir())
+    report = json.loads((research / "acceptance" / "current" / "report.json").read_text())
+    assert report["passing"] is True and report["generation_digest"]
+    # The owner acceptance binds the checked generation to the numbered vintage (finding 3).
+    assert (research / "snapshots" / "vintage-1" / "manifest.json").is_file()
+    assert (research / "acceptance" / "vintage-1" / "report.json").is_file()
     ledger = Ledger(research, FixedClock(NOW))
     types = [r["type"] for r in ledger.records()]
-    assert "acceptance_report" in types
-    assert types.count("fetch") >= 2  # bars and snapshot
+    assert "acceptance_report" in types and "vintage_accepted" in types
+    accepted = [r for r in ledger.records() if r["type"] == "vintage_accepted"][-1]
+    assert accepted["data"]["number"] == 1 and accepted["data"]["scope"] == "train-1"
 
 
 def test_r8_adapter_supplies_adjusted_close_splits_and_classes():
@@ -344,11 +418,9 @@ class _SpikeSource:
 
 def test_r6_s12_t77_planted_later_flag_is_sealed_and_excluded(tmp_path, monkeypatch, capsys):
     import trada_fetch
-    from trada.canonical import hash_canonical
     from trada.research.runner import read_snapshot
-    repo, research = _fetch_env(tmp_path, monkeypatch)
-    src = _SpikeSource(["SPY"])
-    assert trada_fetch.main("bars", source_obj=src, start=date(2005, 1, 3), end=date(2011, 6, 1)) == 0
+    repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch, spike_day=date(2011, 3, 1))
+    assert trada_fetch.main("bars", source_obj=src) == 0
     assert trada_fetch.main("check", source_obj=src) == 0
     assert trada_fetch.main("snapshot", source_obj=src) == 0
     capsys.readouterr()
@@ -363,8 +435,8 @@ def test_r6_s12_t77_planted_later_flag_is_sealed_and_excluded(tmp_path, monkeypa
     assert all(i["day"] is None or i["day"] <= "2011-02-01" for i in report["visible_issues"])
     sealed_rec = [r for r in ledger.records() if r["type"] == "sealed_detail"][-1]
     assert sealed_rec["data"]["digest"] == report["sealed_digest"]
-    # The training reader physically excludes the planted later row.
-    snap = next((research / "snapshots").iterdir())
+    # The accepted train-1 snapshot is physically bounded: the planted later row is absent.
+    snap = research / "snapshots" / "vintage-1"
     hist = read_snapshot(snap, CAL, cutoff=date(2011, 2, 1))
     assert all(b.day <= date(2011, 2, 1) for b in hist.bars_of("SPY"))
     assert not any(b.day == date(2011, 3, 1) for b in hist.bars_of("SPY"))

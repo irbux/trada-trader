@@ -200,10 +200,17 @@ def _complete_scenario(tmp_path):
     gen = cache / "v1" / "eodhd" / "generations" / "g1"
     shutil.copytree(gen / "bars", snap / "bars")
     shutil.copytree(gen / "events", snap / "events")
-    shutil.copy(gen / "manifest.json", snap / "manifest.json")
     cal_path = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
     shutil.copy(cal_path, snap / "calendar.json")
-    snap_digest = hash_canonical({"generation_digest": manifest["generation_digest"],
+    # The accepted train-1 snapshot is physically bounded and tags its scope (finding 5).
+    from trada.data.cache import generation_digest
+    snap_manifest = json.loads((gen / "manifest.json").read_text("utf-8"))
+    snap_manifest["scope"] = "train-1"
+    snap_manifest["cutoff_session"] = "2011-02-01"
+    snap_manifest["generation_id"] = "vintage-1"
+    snap_manifest["generation_digest"] = generation_digest(snap_manifest)
+    (snap / "manifest.json").write_text(json.dumps(snap_manifest, sort_keys=True, indent=1), encoding="utf-8")
+    snap_digest = hash_canonical({"generation_digest": snap_manifest["generation_digest"],
                                   "calendar_sha256": CAL.sha256})
     acceptance = {"schema": "trada/acceptance/1", "field_definitions_ok": True,
                   "visible_issues": [], "visible_count": 0, "later_sessions": "sealed",
@@ -217,7 +224,7 @@ def _complete_scenario(tmp_path):
     genesis = init_ledger(research, clock, p.id, p.sha256)
     ledger = Ledger(research, clock)
     ledger.append("vintage_accepted", {"number": 1, "snapshot_digest": snap_digest,
-                                       "acceptance_report_digest": acc_digest})
+                                       "acceptance_report_digest": acc_digest, "scope": "train-1"})
     (repo / "prereg" / "base-trend-001.vintages.toml").write_text(
         'schema = "trada/prereg-vintages/1"\nregistration = "base-trend-001"\n'
         '[[entry]]\nnumber = 1\n'
