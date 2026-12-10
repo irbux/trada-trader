@@ -16,7 +16,7 @@ from trada.broker import make_broker
 from trada.canonical import canonical_dumps
 from trada.certificate import basic_certificate_check
 from trada.clock import FixedClock, SystemClock, WeekdayCalendar
-from trada.config import ConfigError, TradaConfig, load_config, load_limits
+from trada.config import ConfigError, TradaConfig, load_config, load_limits, resolve_config_path
 from trada.data.synthetic import SyntheticError
 from trada.journal import Journal, verify
 from trada.killswitch import KillSwitchError, engage, is_engaged, release
@@ -82,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     backtest.add_argument("--prereg", metavar="FILE", required=True, help="registration TOML")
     bsource = backtest.add_mutually_exclusive_group(required=True)
     bsource.add_argument("--synthetic", metavar="FILE", help="seeded synthetic fixture")
-    bsource.add_argument("--window", choices=["train-1"], help="real-data window (guarded)")
+    bsource.add_argument("--window", help="real-data window (guarded); only train-1")
     backtest.add_argument("--start", metavar="YYYY-MM-DD", help="synthetic start")
     backtest.add_argument("--end", metavar="YYYY-MM-DD", help="synthetic end")
     backtest.add_argument("--variant", default="all", help="grid order number or 'all'")
@@ -316,6 +316,29 @@ def _record_refused_real_run(research_dir: str | None, reason: str, *,
         pass
 
 
+def _record_parse_refusal(argv: Sequence[str]) -> None:
+    """An identifiable real-backtest request that fails argument parsing records one
+    run_failed when the ledger exists (S3, review 5 / SME 3): a missing value after
+    --pair, an unknown option. The window itself is validated inside the handler."""
+    has_window = any(a == "--window" or a.startswith("--window=") for a in argv)
+    if "backtest" not in argv or not has_window or "--synthetic" in argv:
+        return
+
+    def value(name: str, default=None):
+        for i, a in enumerate(argv):
+            if a == name:
+                nxt = argv[i + 1] if i + 1 < len(argv) else None
+                return nxt if nxt is not None and not nxt.startswith("--") else None
+            if a.startswith(name + "="):
+                return a.split("=", 1)[1]
+        return default
+
+    _record_refused_real_run(os.environ.get("TRADA_RESEARCH_DIR"),
+                             "the backtest arguments could not be parsed",
+                             variant=value("--variant", "all"), window=value("--window"),
+                             pair=value("--pair", "1,0"))
+
+
 def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_config,
                   package_dir, window, pair, snapshot_digest, guard=None) -> dict:
     from trada.research.guard import settings_digest, source_tree_digest
@@ -331,8 +354,8 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "build_sha256": build.sha256,
         "registration_commit": approval.proposal_commit,
         "code_commit": build.code_commit,
-        # The run identity records TRADA_CODE_COMMIT of the image (item 3).
-        "image_code_commit": os.environ.get("TRADA_CODE_COMMIT") or "unknown",
+        # The run identity records TRADA_CODE_COMMIT of the image (item 3), trimmed.
+        "image_code_commit": (os.environ.get("TRADA_CODE_COMMIT") or "").strip() or "unknown",
         "strategy": dict(prereg.raw["strategy"]),
         "grid_order": [list(g) for g in prereg.grid_order],
         "window": window,
@@ -383,7 +406,10 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         return ExitCode.USAGE
 
     try:
-        config = _config(args)
+        # One config lookup rule for init, preview, snapshot and run (L-9, SME 5):
+        # the selected --config, else TRADA_CONFIG, else the config beside the prereg.
+        config = load_config(resolve_config_path(getattr(args, "config", None),
+                                                 Path(args.prereg).resolve().parent.parent))
         limits, _ = load_limits(config.limits_path)
         prereg = load_registration(args.prereg)
         calendar = runner.load_default_calendar()
@@ -458,14 +484,39 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             return _refuse("real data allows only the pair (1, 0)")
         if args.start or args.end:
             return _refuse("real data takes no date options; the window is registered")
+        # The window is validated here, not by argparse choices, so a mistyped window
+        # records one refusal like every other real-request error (S3, SME 3).
+        if args.window != "train-1":
+            return _refuse(f"window {args.window!r} is not the registered real-data window train-1")
         if not research_dir:
             _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
             return ExitCode.USAGE
         # A real run must be traceable to the deployed build (review 12 / SME 12). The
-        # placeholder "unknown" is not a populated image commit identifier.
-        image_commit = os.environ.get("TRADA_CODE_COMMIT")
+        # placeholder "unknown" and whitespace are not a populated image commit (S5).
+        image_commit = (os.environ.get("TRADA_CODE_COMMIT") or "").strip()
         if not image_commit or image_commit == "unknown":
             return _refuse("a real-data run requires a populated image commit identifier TRADA_CODE_COMMIT")
+        import trada.research.guard as guard
+        import trada as _trada
+        package_dir = Path(_trada.__file__).resolve().parent
+        # The registration and authorizations come from the --prereg folder. The addendum
+        # removes the fixed checkout path and the git proofs; the guard binds the hashes.
+        prereg_dir = Path(args.prereg).resolve().parent
+        result = guard.authorize_real_run(prereg_dir=prereg_dir,
+                                          limits=limits, sizing_config=config.sizing,
+                                          allowed_symbols=limits.allowed_symbols, calendar=calendar,
+                                          research_dir=research_dir, package_dir=package_dir,
+                                          window=args.window, pair=pair,
+                                          requested_path=args.prereg)
+        if not result.ok:
+            for error in result.errors:
+                _err(f"guard: {error}")
+            return _refuse("; ".join(result.errors))
+        # The guard authorized the run: use the inputs it verified, parsed once (R3, R-8).
+        # The variant list, trial count and sizing come only from this registration;
+        # a --prereg that differs from the approved bytes was refused above (B1).
+        prereg = result.registration
+        sizing = runner._sizing_from_config(config, prereg)
         # The requested variant must be in the registered grid before any start record.
         if args.variant != "all":
             try:
@@ -477,23 +528,6 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             variants = [requested_variant]
         else:
             variants = list(range(1, prereg.trials + 1))
-        import trada.research.guard as guard
-        import trada as _trada
-        package_dir = Path(_trada.__file__).resolve().parent
-        # The registration and authorizations come from the --prereg folder. The addendum
-        # removes the fixed checkout path and the git proofs; the guard binds the hashes.
-        prereg_dir = Path(args.prereg).resolve().parent
-        result = guard.authorize_real_run(prereg_dir=prereg_dir,
-                                          limits=limits, sizing_config=config.sizing,
-                                          allowed_symbols=limits.allowed_symbols, calendar=calendar,
-                                          research_dir=research_dir, package_dir=package_dir,
-                                          window=args.window, pair=pair)
-        if not result.ok:
-            for error in result.errors:
-                _err(f"guard: {error}")
-            return _refuse("; ".join(result.errors))
-        # The guard authorized the run: use the inputs it verified, parsed once (R3, R-8).
-        prereg = result.registration
         vintage = result.vintage
         approval = result.approval
         build = result.build
@@ -591,13 +625,11 @@ def cmd_research(args: argparse.Namespace) -> int:
         from trada.config import load_config, load_limits
         import trada as _trada
         prereg_dir = prereg_path.resolve().parent
-        repo = prereg_dir.parent
         # The effective settings come from the operative config (the selected --config),
-        # not the registration (review 7 / SME 11, ruling L-9). The same approved inputs
-        # gate init, fetch and the run. A missing [sizing] table is refused.
-        config_path = getattr(args, "config", None) or os.environ.get("TRADA_CONFIG")
+        # not the registration (review 7 / SME 11, ruling L-9). The same lookup rule as
+        # preview, snapshot and run (SME 5). A missing [sizing] table is refused.
         try:
-            config = load_config(config_path or (repo / "config" / "trada.toml"))
+            config = load_config(resolve_config_path(getattr(args, "config", None), prereg_dir.parent))
             limits, _ = load_limits(config.limits_path)
             sizing = config.sizing
         except Exception as exc:
@@ -606,11 +638,13 @@ def cmd_research(args: argparse.Namespace) -> int:
         if sizing is None:
             _err("research init: the operative config has no [sizing] table; the registered sizing is required")
             return ExitCode.USAGE
+        # The selected --prereg must resolve to the approved bytes; the ledger genesis
+        # names only that registration (B1, review 1 / SME 2).
         errors = check_fetch_authorization(prereg_dir=prereg_dir,
                                            research_dir=research_dir,
                                            package_dir=Path(_trada.__file__).resolve().parent,
                                            limits=limits, sizing_config=sizing,
-                                           need_ledger=False)
+                                           need_ledger=False, requested_path=prereg_path)
         if errors:
             for error in errors:
                 _err(f"research init: {error}")
@@ -653,10 +687,14 @@ COMMANDS: dict[str, Any] = {
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else int(ExitCode.USAGE)
+        code = int(exc.code) if isinstance(exc.code, int) else int(ExitCode.USAGE)
+        if code == int(ExitCode.USAGE):
+            _record_parse_refusal(argv)
+        return code
     try:
         if args.command == "journal":
             return int(cmd_journal_verify(args))

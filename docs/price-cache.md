@@ -64,6 +64,21 @@ Only `confirm_reported_value` resolutions are applied. A confirmation clears one
 check-3 flag (a large move, a large dividend or repeated equal closes); it changes no
 data. Any other resolution kind stops the check.
 
+### The vendor credential and the data host
+
+The paid-plan credential is read from the environment variable `EODHD_API_TOKEN`. The
+code holds no key. The owner keeps the key in a private env file and passes it to the
+fetch container with `--env-file` only; the file is never committed, printed or logged.
+
+The data host is fixed in code (`eodhd.com`, one data host). The optional variable
+`EODHD_API_URL` names the end-of-day endpoint base. When it is set, the fetch accepts it
+only as exactly `https://eodhd.com/api/eod` (an optional trailing slash is allowed); any
+other value refuses the fetch with an error that does not print the key. When it is
+absent, the fixed host is used. Dividends and splits keep their own fixed paths
+(`/api/div/`, `/api/splits/`) on the same host. A request URL carries the credential as
+`api_token`; no log, error, report, ledger record or exception text prints the key or the
+full request URL.
+
 ### The SME PASS step and the owner commit
 
 The acceptance report names the checked snapshot digest, the approved build and
