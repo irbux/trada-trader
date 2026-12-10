@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Mapping
 
 from trada.data.calendar import ExchangeCalendar
@@ -125,12 +126,13 @@ class History:
                  terminations: Mapping[str, Termination] | None = None) -> None:
         self.calendar = calendar
         self.start = start
-        self.bars = {s: tuple(sorted(b, key=lambda x: x.day)) for s, b in bars.items()}
-        self.dividends = {s: tuple(sorted(d, key=lambda x: x.ex_date))
-                          for s, d in (dividends or {}).items()}
-        self.splits = {s: tuple(sorted(x, key=lambda x: x.ex_date))
-                       for s, x in (splits or {}).items()}
-        self.terminations = dict(terminations or {})
+        # The shared verified input is read-only: no run or report may alter it (R-8).
+        self.bars = MappingProxyType({s: tuple(sorted(b, key=lambda x: x.day)) for s, b in bars.items()})
+        self.dividends = MappingProxyType({s: tuple(sorted(d, key=lambda x: x.ex_date))
+                                           for s, d in (dividends or {}).items()})
+        self.splits = MappingProxyType({s: tuple(sorted(x, key=lambda x: x.ex_date))
+                                        for s, x in (splits or {}).items()})
+        self.terminations = MappingProxyType(dict(terminations or {}))
         for symbol, series in self.bars.items():
             if any(b.day <= a.day for a, b in zip(series, series[1:])):
                 raise DataError(f"{symbol}: bar dates must increase with no duplicate")

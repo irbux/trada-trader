@@ -1,17 +1,22 @@
-"""The one real-data guard (design C.8, A.11).
+"""The one real-data guard (design C.8, A.11, addendum items 2, 3, 5).
 
-Only this function authorizes a real-data run and opens a research snapshot.
-It checks the 8 conditions of C.8 and binds the run to one immutable input: the
-authorized registration, the reviewed code and effective settings, the
-checksummed snapshot files, the accepted report and the ordered ledger records.
+Only this function authorizes a real-data run and opens a research snapshot. It checks
+the registration, evidence and initial resolutions hashes against the approval file,
+the running build and effective settings against the newest build authorization, the
+registered sizing/limits and fold dates, the window ``train-1`` and the pair (1, 0),
+the newest committed vintage entry against the snapshot, its report and the ledger
+``vintage_accepted`` record, and the ledger chain. It reads each snapshot file one time
+and builds the History from those exact bytes; the runner never opens a snapshot.
+
+The addendum removes the read-only mount, the git HEAD/blob/history proofs, the fixed
+checkout path and the approval-commit forensics. The threat model is mistakes (wrong
+data, code or window) and peeking, not a person with write access on our own host.
 If any condition is false, the command exits with code 64 and prints no result.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -21,10 +26,10 @@ from trada.canonical import hash_canonical, sha256_hex
 from trada.config import Limits, SizingConfig
 from trada.data.bars import History
 from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_content_digest,
-                              event_content_digest, generation_digest, _read_csv,
+                              event_content_digest, generation_digest, _parse_csv_bytes,
                               row_to_bar, rows_to_events)
 from trada.data.calendar import ExchangeCalendar
-from trada.prereg import (Approval, Prereg, PreregError, VintagesFile, check_fold_dates,
+from trada.prereg import (Approval, Prereg, PreregError, check_fold_dates,
                           check_limits_and_sizing, load_approval, load_build, load_registration,
                           load_resolutions, load_vintages)
 
@@ -34,7 +39,7 @@ class GuardError(ValueError):
 
 
 # The first training window and its warm-up end here (A.11). A train-1 snapshot is
-# physically bounded to sessions up to and including this date (finding 5 / D.11).
+# physically bounded to sessions up to and including this date.
 TRAIN_CUTOFF = date(2011, 2, 1)
 
 
@@ -50,92 +55,11 @@ class GuardResult:
     resolutions_sha256: str | None = None
     evidence_sha256: str | None = None
     vintages_sha256: str | None = None
-    approval_commit: str | None = None
     initial_state_digest: str | None = None
     history: Any = None
     resolutions: tuple = ()
     approval: Any = None
     build: Any = None
-
-
-def _git(repo_dir: Path, *args: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo_dir), *args],
-                            capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        raise GuardError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
-    return result.stdout.strip()
-
-
-def _git_bytes(repo_dir: Path, *args: str) -> bytes:
-    result = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, check=False)
-    if result.returncode != 0:
-        raise GuardError(f"git {' '.join(args)} failed: {result.stderr.decode().strip()}")
-    return result.stdout
-
-
-def _is_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
-    result = subprocess.run(["git", "-C", str(repo_dir), "merge-base", "--is-ancestor",
-                             ancestor, descendant], capture_output=True, check=False)
-    return result.returncode == 0
-
-
-def _added_commit(repo_dir: Path, rel_path: str) -> str:
-    out = _git(repo_dir, "log", "--diff-filter=A", "--format=%H", "--", rel_path)
-    lines = [l for l in out.splitlines() if l]
-    if not lines:
-        raise GuardError(f"{rel_path} is not committed")
-    return lines[-1]
-
-
-# The image mounts the deploy checkout read-only at this one fixed container path
-# (R-1). It is a container path, not a host path, so the package holds no host path.
-# No environment variable and no option can change it; the host mount path appears only
-# in the run instructions (docs). Tests override the constant with a temporary repo.
-CHECKOUT = Path("/trada/checkout")
-
-
-def _checkout_readonly(repo: Path) -> bool:
-    """The checkout must be a read-only mount (R-1)."""
-    return not os.access(repo, os.W_OK)
-
-
-def _working_matches_commit(repo: Path, commit: str, rel_path: str, working: Path) -> bool:
-    """The working file bytes must equal the authorizing committed blob (R-2)."""
-    try:
-        committed = _git_bytes(repo, "show", f"{commit}:{rel_path}")
-        return working.read_bytes() == committed
-    except (GuardError, OSError):
-        return False
-
-
-def _newest_commit(repo: Path, rel_path: str) -> str:
-    """The newest commit that touched the path (R-2: not the first addition)."""
-    out = _git(repo, "log", "-1", "--format=%H", "--", rel_path)
-    if not out:
-        raise GuardError(f"{rel_path} is not committed")
-    return out
-
-
-def head_source_tree_digest(repo: Path) -> tuple[str, int]:
-    """The digest of the package files read from HEAD with git (blobs, not working
-    files), in the same form as source_tree_digest (R-1). Returns (digest, count)."""
-    names = _git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
-    trada: list[tuple[str, str]] = []
-    fetch: list[tuple[str, str]] = []
-    for name in names:
-        if not name.endswith(".py") or "__pycache__" in name:
-            continue
-        if name.startswith("src/trada/"):
-            trada.append((name[len("src/trada/"):], name))
-        elif name.startswith("src/trada_fetch/"):
-            fetch.append((name[len("src/trada_fetch/"):], name))
-    entries = []
-    for rel, name in sorted(trada):
-        entries.append({"path": rel, "sha256": sha256_hex(_git_bytes(repo, "show", f"HEAD:{name}"))})
-    for rel, name in sorted(fetch):
-        entries.append({"path": "trada_fetch/" + rel,
-                        "sha256": sha256_hex(_git_bytes(repo, "show", f"HEAD:{name}"))})
-    return hash_canonical(entries), len(entries)
 
 
 def source_tree_digest(package_dir: str | Path) -> str:
@@ -176,9 +100,48 @@ def settings_digest(prereg: Prereg, limits: Limits | None = None,
                            "schedule": raw["schedule"], "execution": raw["execution"]})
 
 
+def _approved_inputs_errors(pdir: Path, prereg: Prereg, approval: Approval) -> list[str]:
+    """The registration, evidence and initial resolutions hashes equal the approval
+    file (item 2). The resolutions file may grow by valid confirmations, so only its
+    initial content is fixed."""
+    errors: list[str] = []
+    try:
+        if prereg.sha256 != approval.registration_sha256:
+            errors.append("the registration differs from the approved hash")
+        evidence_sha = sha256_hex((pdir / "base-trend-001.evidence.md").read_bytes())
+        if evidence_sha != approval.evidence_sha256:
+            errors.append("the evidence file differs from the approved hash")
+        resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
+        if sha256_hex(resolutions.initial_bytes) != approval.resolutions_initial_sha256:
+            errors.append("the initial resolutions differ from the approved hash")
+    except (OSError, PreregError) as exc:
+        errors.append(f"an approved input is missing or invalid: {exc}")
+    return errors
+
+
+def _build_errors(prereg: Prereg, pdir: Path, package_dir: Path,
+                  limits: Limits | None, sizing_config: SizingConfig | None) -> tuple[list[str], Any]:
+    """The running source tree and effective settings equal the newest build entry
+    (item 3, condition 3). A later reviewed build does not invalidate an unchanged
+    vintage; each entry stands on its own digest (review 12)."""
+    errors: list[str] = []
+    build = None
+    try:
+        build = load_build(pdir / "base-trend-001.build.toml")
+        if source_tree_digest(package_dir) != build.source_tree_digest:
+            errors.append("the running source tree differs from the reviewed build")
+        if limits is not None and sizing_config is not None:
+            if settings_digest(prereg, limits, sizing_config) != build.settings_digest:
+                errors.append("the effective settings differ from the reviewed build")
+    except (PreregError, FileNotFoundError, OSError) as exc:
+        errors.append(f"the build authorization is missing or invalid: {exc}")
+    return errors, build
+
+
 def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalendar
                      ) -> tuple[list[dict], str, History, dict]:
-    """Recompute the manifest, calendar, file set and every file digest (R4/S3)."""
+    """Recompute the manifest, calendar, file set and every file digest. Read each file
+    one time and parse the exact bytes that were hashed (item 5, R-8)."""
     manifest = json.loads((snapshot_dir / "manifest.json").read_text("utf-8"))
     if generation_digest(manifest) != manifest.get("generation_digest"):
         raise GuardError("the snapshot generation digest does not match the manifest")
@@ -195,10 +158,8 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
     if manifest.get("scope") != vintage.scope:
         raise GuardError("the snapshot scope differs from the vintage entry")
     cutoff = manifest.get("cutoff_session")
-    bounded = vintage.scope == "train-1"
-    if bounded and cutoff != TRAIN_CUTOFF.isoformat():
+    if vintage.scope == "train-1" and cutoff != TRAIN_CUTOFF.isoformat():
         raise GuardError("the train-1 snapshot cutoff is not 2011-02-01")
-    # Cross-check the manifest metadata against the committed vintage entry (SME 14).
     for key, expected in (("source", vintage.source), ("plan", vintage.plan),
                           ("schema", vintage.schema), ("retrieval_time", vintage.retrieval_time)):
         if manifest.get(key) != expected:
@@ -209,24 +170,21 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
     terminations: dict[str, Any] = {}
     for entry in manifest["files"]:
         symbol, kind = entry["symbol"], entry["kind"]
-        path = snapshot_dir / kind / f"{symbol}.csv"
-        raw = path.read_bytes()
+        raw = (snapshot_dir / kind / f"{symbol}.csv").read_bytes()
         if sha256_hex(raw) != entry["sha256"]:
             raise GuardError(f"{symbol} {kind}: file digest does not match the manifest")
         columns = BAR_COLUMNS if kind == "bars" else EVENT_COLUMNS
-        rows = _read_csv(path, columns)
+        rows = _parse_csv_bytes(raw, columns, f"{symbol} {kind}")
         content = bar_content_digest(rows) if kind == "bars" else event_content_digest(rows)
         if content != entry["content_digest"]:
             raise GuardError(f"{symbol} {kind}: content digest does not match the manifest")
         if len(rows) != entry["row_count"]:
             raise GuardError(f"{symbol} {kind}: row count differs from the manifest")
-        if bounded:
-            # The training input is physically bounded: no later row is present (D.11).
+        if vintage.scope == "train-1":
             date_key = "date" if kind == "bars" else "ex_date"
             for row in rows:
                 if row[date_key] > cutoff:
                     raise GuardError(f"{symbol} {kind}: a row after the cutoff is present")
-        # Build the verified input from the exact bytes just hashed (R-8). No reopen.
         if kind == "bars":
             bars[symbol] = tuple(row_to_bar(r) for r in rows)
         else:
@@ -244,47 +202,56 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
     return manifest["files"], snap_digest, history, manifest
 
 
-def check_fetch_authorization(*, repo_dir: str | Path, prereg_dir: str | Path,
-                              research_dir: str | Path, package_dir: str | Path,
-                              limits: Limits | None = None,
+def _quality_errors(history: History, prereg: Prereg, resolutions, research: Path) -> list[str]:
+    """The same bounded quality checks as acceptance, including the SHV start, check 11
+    with the calendar close, and verified confirmations (review 8 / SME 5, 9)."""
+    from trada.data.quality import run_quality_checks, verify_confirmations, SHV_INCEPTION
+    errors: list[str] = []
+    required_symbols = tuple(prereg.symbols)
+    symbol_starts: dict[str, date] = {}
+    shv = prereg.risk_free_proxy
+    if shv:
+        if shv not in required_symbols:
+            required_symbols = required_symbols + (shv,)
+        sessions = history.calendar.sessions_between(SHV_INCEPTION, TRAIN_CUTOFF)
+        symbol_starts[shv] = sessions[0] if sessions else SHV_INCEPTION
+    try:
+        report = run_quality_checks(history, prereg.quality, required_start=prereg.history_start,
+                                    required_end=TRAIN_CUTOFF, required_symbols=required_symbols,
+                                    symbol_starts=symbol_starts, notice_check=True)
+        verified, conf_errors = verify_confirmations(resolutions, report, history,
+                                                     research / "acceptance", cutoff=TRAIN_CUTOFF)
+        errors.extend(conf_errors)
+        unresolved = report.unresolved(verified)
+        if not report.field_definitions_ok or unresolved:
+            errors.append(f"data quality: {[i.detail for i in unresolved]}")
+    except Exception as exc:
+        errors.append(f"the quality check failed: {exc}")
+    return errors
+
+
+def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Path,
+                              package_dir: str | Path, limits: Limits | None = None,
                               sizing_config: SizingConfig | None = None,
                               need_ledger: bool = True) -> list[str]:
-    """A.11 / Q1: fetch needs the committed approval (commit 2), the committed reviewed
-    build (commit 3) and a ledger whose genesis matches the registration. It does NOT
-    need a vintage. The build must be a valid, committed authorization, not an empty or
-    uncommitted file (finding 1 / SME 6)."""
+    """A.11 / Q1: fetch needs the approval (commit 2), the reviewed build (commit 3) and
+    a ledger whose genesis matches the registration. It does NOT need a vintage. The
+    registration, evidence and initial resolutions hashes must equal the approval, and
+    the running build and effective settings must equal the newest build entry (item 12,
+    review 7 / SME 11)."""
     errors: list[str] = []
-    repo, pdir, research = Path(repo_dir), Path(prereg_dir), Path(research_dir)
+    pdir, research = Path(prereg_dir), Path(research_dir)
     try:
         prereg = load_registration(pdir / "base-trend-001.toml")
     except (PreregError, OSError) as exc:
         return [f"the registration is missing or invalid: {exc}"]
     try:
-        head = _git(repo, "rev-parse", "HEAD")
         approval = load_approval(pdir / "base-trend-001.approval.toml")
-        if not _is_ancestor(repo, approval.proposal_commit, head):
-            errors.append("the approval does not come after the proposal commit")
-        # R-2: the authorization working files equal their committed bytes at HEAD.
-        for name in ("base-trend-001.approval.toml", "base-trend-001.build.toml"):
-            wf = pdir / name
-            if not wf.is_file() or not _working_matches_commit(repo, "HEAD", f"prereg/{name}", wf):
-                errors.append(f"{name} differs from its committed bytes at HEAD (R-2)")
-        approval_commit = _added_commit(repo, "prereg/base-trend-001.approval.toml")
-        build = load_build(pdir / "base-trend-001.build.toml")
-        build_commit = _newest_commit(repo, "prereg/base-trend-001.build.toml")
-        if approval_commit == build_commit:
-            errors.append("the approval and the build must be distinct commits")
-        elif not _is_ancestor(repo, approval_commit, build_commit):
-            errors.append("the build authorization does not follow the approval commit")
-        if not _is_ancestor(repo, build.code_commit, head):
-            errors.append("the reviewed code commit is not in the history")
-        if source_tree_digest(package_dir) != build.source_tree_digest:
-            errors.append("the running source tree differs from the reviewed build")
-        if limits is not None and sizing_config is not None:
-            if settings_digest(prereg, limits, sizing_config) != build.settings_digest:
-                errors.append("the effective settings differ from the reviewed build")
-    except (GuardError, PreregError, FileNotFoundError, OSError) as exc:
-        errors.append(f"the build authorization is missing, uncommitted or invalid: {exc}")
+        errors.extend(_approved_inputs_errors(pdir, prereg, approval))
+    except (PreregError, OSError) as exc:
+        errors.append(f"the approval is missing or invalid: {exc}")
+    build_errors, _ = _build_errors(prereg, pdir, Path(package_dir), limits, sizing_config)
+    errors.extend(build_errors)
     if need_ledger:
         try:
             from trada.research.ledger import Ledger
@@ -305,17 +272,16 @@ def check_fetch_authorization(*, repo_dir: str | Path, prereg_dir: str | Path,
     return errors
 
 
-def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | Path,
-                       limits: Limits, sizing_config: SizingConfig | None,
+def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
+                       sizing_config: SizingConfig | None,
                        allowed_symbols: tuple[str, ...], calendar: ExchangeCalendar,
                        research_dir: str | Path, package_dir: str | Path,
                        window: str, pair: tuple[int, int]) -> GuardResult:
     errors: list[str] = []
-    repo = Path(repo_dir) if repo_dir is not None else CHECKOUT
     pdir = Path(prereg_dir)
     research = Path(research_dir)
 
-    # R-11: the guard itself enforces the PR B window and pair.
+    # The guard itself enforces the PR B window and pair (item 2, R-11).
     if window != "train-1":
         errors.append("the real-data path authorizes only the train-1 window (R-11)")
     if tuple(pair) != (1, 0):
@@ -324,7 +290,6 @@ def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | 
     prereg = load_registration(pdir / "base-trend-001.toml")
     approval = load_approval(pdir / "base-trend-001.approval.toml")
     resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
-    # The exact inputs the run identity is bound to (A.10, finding 11 / SME 11).
     resolutions_sha256 = resolutions.sha256
     try:
         evidence_sha256 = sha256_hex((pdir / "base-trend-001.evidence.md").read_bytes())
@@ -334,90 +299,17 @@ def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | 
                                            "positions": {}, "receivables": [], "pending": []})
     vintages_sha256 = None
 
-    # 1. The 3 files are committed and unchanged; the approval names their hashes
-    #    and comes after the proposal commit. The approval, build and vintage are
-    #    committed authorizations in the required order (R5/S3).
-    head = ""
-    try:
-        head = _git(repo, "rev-parse", "HEAD")
-        # Image provenance (finding 4): the checkout HEAD equals TRADA_CODE_COMMIT and
-        # the checkout is clean. No baked manifest replaces git.
-        code_commit_env = os.environ.get("TRADA_CODE_COMMIT")
-        if code_commit_env is None:
-            errors.append("TRADA_CODE_COMMIT is not set; a real run needs the image code commit")
-        elif head != code_commit_env:
-            errors.append("the checkout HEAD differs from TRADA_CODE_COMMIT")
-        if _git(repo, "status", "--porcelain"):
-            errors.append("the checkout is not clean")
-        if not _checkout_readonly(repo):
-            errors.append("the checkout is writable; it must be a read-only mount (R-1)")
-        # R-2: every authorization working file equals its committed blob at HEAD.
-        for name in ("base-trend-001.approval.toml", "base-trend-001.build.toml",
-                     "base-trend-001.vintages.toml", "base-trend-001.resolutions.toml"):
-            wf = pdir / name
-            if wf.is_file() and not _working_matches_commit(repo, "HEAD", f"prereg/{name}", wf):
-                errors.append(f"{name} differs from its committed bytes at HEAD (R-2)")
-        if not _is_ancestor(repo, approval.proposal_commit, head):
-            errors.append("the approval does not come after the proposal commit")
-        named = {"base-trend-001.toml": approval.registration_sha256,
-                 "base-trend-001.evidence.md": approval.evidence_sha256,
-                 "base-trend-001.resolutions.toml": approval.resolutions_initial_sha256}
-        for name, expected in named.items():
-            at_commit = sha256_hex(_git_bytes(repo, "show", f"{approval.proposal_commit}:prereg/{name}"))
-            if at_commit != expected:
-                errors.append(f"{name} at the proposal commit differs from the approved hash")
-            # The registration and evidence are frozen. The resolutions file may grow
-            # by valid additions, so only its committed initial bytes are fixed (R18).
-            if name != "base-trend-001.resolutions.toml":
-                working = sha256_hex((pdir / name).read_bytes())
-                if working != expected:
-                    errors.append(f"{name} differs from the approved hash")
-        # The resolutions file still starts with its committed initial content.
-        initial_at_proposal = _git_bytes(repo, "show",
-                                         f"{approval.proposal_commit}:prereg/base-trend-001.resolutions.toml")
-        if not (pdir / "base-trend-001.resolutions.toml").read_bytes().startswith(initial_at_proposal):
-            errors.append("the resolutions file no longer starts with its initial content")
-        approval_commit = _added_commit(repo, "prereg/base-trend-001.approval.toml")
-        if approval_commit == approval.proposal_commit:
-            errors.append("the approval must be a distinct commit after the proposal")
-        elif not _is_ancestor(repo, approval.proposal_commit, approval_commit):
-            errors.append("the approval commit does not follow the proposal commit")
-    except GuardError as exc:
-        errors.append(str(exc))
-        approval_commit = None
+    # 1. The registration, evidence and initial resolutions hashes equal the approval.
+    errors.extend(_approved_inputs_errors(pdir, prereg, approval))
 
-    # 2. Each later resolution entry meets the rules of C.2.
+    # 2. PR B applies only confirm_reported_value; any other kind stops (item 7).
     for entry in resolutions.entries:
-        if not entry.valid():
-            errors.append(f"resolution {entry.record_digest} is not valid")
+        if entry.kind != "confirm_reported_value":
+            errors.append(f"resolution {entry.record_digest}: kind {entry.kind!r} is not applied in PR B")
 
-    # 3. The running source tree, the HEAD source blobs and the effective settings equal
-    #    the newest committed build entry (R-1, R-2).
-    build_commit = None
-    build = None
-    try:
-        build = load_build(pdir / "base-trend-001.build.toml")
-        running_digest = source_tree_digest(package_dir)
-        if running_digest != build.source_tree_digest:
-            errors.append("the running source tree differs from the reviewed build")
-        head_digest, head_count = head_source_tree_digest(repo)
-        if head_count == 0:
-            errors.append("zero tracked package files at HEAD (R-1)")
-        elif head_digest != build.source_tree_digest:
-            errors.append("the HEAD source files differ from the reviewed build (R-1)")
-        elif head_digest != running_digest:
-            errors.append("the running package differs from the HEAD source files (R-1)")
-        if settings_digest(prereg, limits, sizing_config) != build.settings_digest:
-            errors.append("the effective settings differ from the reviewed build")
-        if not _is_ancestor(repo, build.code_commit, head):
-            errors.append("the reviewed code commit is not in the history")
-        build_commit = _newest_commit(repo, "prereg/base-trend-001.build.toml")
-        if approval_commit and build_commit == approval_commit:
-            errors.append("the build must be a distinct commit after the approval")
-        elif approval_commit and not _is_ancestor(repo, approval_commit, build_commit):
-            errors.append("the build authorization does not follow the approval commit")
-    except (GuardError, FileNotFoundError, OSError) as exc:
-        errors.append(f"build authorization missing or invalid: {exc}")
+    # 3. The running source tree and effective settings equal the newest build entry.
+    build_errors, build = _build_errors(prereg, pdir, Path(package_dir), limits, sizing_config)
+    errors.extend(build_errors)
 
     # 4. The registered limits and sizing equal the loaded config.
     if sizing_config is None:
@@ -434,8 +326,8 @@ def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | 
     except Exception as exc:
         errors.append(str(exc))
 
-    # 6. The snapshot has the digest of the newest vintage entry, its scope permits
-    #    the window, all file digests are correct, and the acceptance report matches.
+    # 6. The newest committed vintage entry equals the snapshot, its report and the
+    #    ledger vintage_accepted record. The guard reads each file one time (item 5).
     vintage = None
     snapshot_dir = None
     files: tuple[dict, ...] = ()
@@ -448,78 +340,30 @@ def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | 
         if vintage is None:
             errors.append("no accepted vintage")
         else:
-            # Check the scope before opening any price file (SME 7). PR B has no
-            # promotion or freeze command, so only a train-1 vintage is authorized.
             if vintage.scope != "train-1":
-                errors.append("the guard authorizes only a train-1 vintage in PR B (SME 6)")
-            elif window != "train-1":
-                errors.append("the vintage scope does not permit this window")
+                errors.append("the guard authorizes only a train-1 vintage in PR B")
             snapshot_dir = research / "snapshots" / f"vintage-{vintage.number}"
-            if vintage.scope == "train-1":
-                if not snapshot_dir.is_dir():
-                    errors.append("the research snapshot is missing")
+            if not snapshot_dir.is_dir():
+                errors.append("the research snapshot is missing")
+            else:
+                verified_files, _, history, _manifest = _verify_snapshot(snapshot_dir, vintage, calendar)
+                files = tuple(verified_files)
+                report_path = snapshot_dir / "report.json"
+                if not report_path.is_file():
+                    errors.append("the acceptance report is missing")
                 else:
-                    verified_files, _, history, snap_manifest = _verify_snapshot(snapshot_dir, vintage, calendar)
-                    files = tuple(verified_files)
-                    # Every applied correction must bind to a valid committed resolution,
-                    # its kind, verified issuer evidence and the actual replacement row
-                    # in the verified History (Q-A, review 6 / SME 3). No file is reopened.
-                    from trada.data.quality import verify_issuer_evidence, CorrectionError
-                    from trada.data.cache import events_to_rows
-                    applicable = {r.record_digest: r for r in resolutions.entries if r.valid()}
-                    for a in snap_manifest.get("resolutions_applied", []):
-                        r = applicable.get(a.get("record_digest"))
-                        if r is None or r.kind != a.get("kind"):
-                            errors.append("a snapshot correction has no valid matching resolution (Q-A)")
-                            continue
-                        try:
-                            verify_issuer_evidence(r.independent_source, research / "acceptance")
-                        except CorrectionError as exc:
-                            errors.append(f"snapshot correction issuer evidence: {exc}")
-                            continue
-                        sym = a.get("symbol")
-                        if r.kind in {"supply_missing_fact", "correct_fact"}:
-                            if r.replacement_digest != a.get("replacement_digest"):
-                                errors.append("a snapshot correction replacement digest differs (Q-A)")
-                                continue
-                            terms = (history.terminations[sym],) if sym in history.terminations else ()
-                            rows = events_to_rows(history.dividends.get(sym, ()),
-                                                  history.splits.get(sym, ()), terms)
-                            if not any(event_content_digest([row]) == r.replacement_digest for row in rows):
-                                errors.append("a snapshot correction replacement row is absent (Q-A)")
-                        elif r.kind == "document_termination":
-                            if sym not in history.terminations:
-                                errors.append("a documented termination is absent from the snapshot (R-10)")
-                    acceptance_path = research / "acceptance" / f"vintage-{vintage.number}" / "report.json"
-                    if not acceptance_path.is_file():
-                        errors.append("the acceptance report is missing")
-                    else:
-                        acceptance_digest = hash_canonical(json.loads(acceptance_path.read_text("utf-8")))
-                        if acceptance_digest != vintage.acceptance_report_digest:
-                            errors.append("the acceptance report digest differs from the vintage entry")
-            vintage_commit = _newest_commit(repo, "prereg/base-trend-001.vintages.toml")
-            if build_commit and vintage_commit == build_commit:
-                errors.append("the vintage must be a distinct commit after the build")
-            elif build_commit and not _is_ancestor(repo, build_commit, vintage_commit):
-                errors.append("the vintage acceptance does not follow the build authorization")
-    except (GuardError, FileNotFoundError, OSError) as exc:
+                    acceptance_digest = hash_canonical(json.loads(report_path.read_text("utf-8")))
+                    if acceptance_digest != vintage.acceptance_report_digest:
+                        errors.append("the acceptance report digest differs from the vintage entry")
+    except (GuardError, FileNotFoundError, OSError, PreregError) as exc:
         errors.append(f"vintage check failed: {exc}")
 
-    # 7. The guard runs the quality checks on the verified History before any run_started
-    #    record; a failure is an authorization failure, exit 64 (R-11, C.8).
+    # 7. The same bounded quality checks as acceptance, before any run_started record.
     if history is not None and vintage is not None:
-        from trada.data.quality import run_quality_checks
-        try:
-            qreport = run_quality_checks(history, prereg.quality, required_start=prereg.history_start,
-                                         required_end=TRAIN_CUTOFF, required_symbols=prereg.symbols)
-            unresolved = qreport.unresolved(resolutions.entries)
-            if not qreport.field_definitions_ok or unresolved:
-                errors.append(f"data quality: {[i.detail for i in unresolved]}")
-        except Exception as exc:
-            errors.append(f"the quality check failed: {exc}")
+        errors.extend(_quality_errors(history, prereg, resolutions.entries, research))
 
     # 8. The ledger chain is intact, its identity equals the vintage entry, and the
-    #    vintage acceptance is recorded (R17/S3).
+    #    newest vintage_accepted record matches the vintage snapshot, report and scope.
     try:
         from trada.research.ledger import Ledger
         from trada.clock import SystemClock
@@ -530,14 +374,11 @@ def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | 
         if vintage is not None and ledger.identity() != vintage.ledger_identity:
             errors.append("the ledger identity differs from the vintage entry")
         records = ledger.records()
-        frozen = any(r["type"] == "runner_frozen" for r in records)
-        if vintage is not None and vintage.scope != "train-1" and not frozen:
-            errors.append("a non-train-1 vintage needs a runner_frozen record (SME 6)")
         if vintage is not None:
             accepted_numbers = [r["data"].get("number") for r in records
                                 if r["type"] == "vintage_accepted"]
             if accepted_numbers and max(accepted_numbers) != vintage.number:
-                errors.append("the committed newest vintage differs from the newest accepted receipt (SME 8)")
+                errors.append("the committed newest vintage differs from the newest accepted receipt")
             receipt = next((r for r in records
                             if r["type"] == "vintage_accepted"
                             and r["data"].get("number") == vintage.number), None)
@@ -559,5 +400,4 @@ def authorize_real_run(*, repo_dir: str | Path | None = None, prereg_dir: str | 
 
     return GuardResult(not errors, tuple(errors), vintage, snapshot_dir, prereg, files,
                        acceptance_digest, resolutions_sha256, evidence_sha256, vintages_sha256,
-                       approval_commit, initial_state_digest, history, resolutions.entries,
-                       approval, build)
+                       initial_state_digest, history, resolutions.entries, approval, build)

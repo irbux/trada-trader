@@ -23,9 +23,8 @@ from trada.journal import GENESIS_HASH, record_hash
 LEDGER_VERSION = 1
 LEDGER_NAME = "run-ledger.jsonl"
 RECORD_TYPES = frozenset({
-    "genesis", "fetch", "acceptance_report", "vintage_accepted", "build_authorized",
-    "run_started", "run_completed", "run_failed", "sealed_detail", "runner_frozen",
-    "vintage_promoted", "paper_identity_pinned", "snapshot_deleted",
+    "genesis", "fetch", "vintage_accepted",
+    "run_started", "run_completed", "run_failed",
 })
 ENVELOPE_FIELDS = frozenset({"v", "seq", "ts", "type", "data", "prev_hash", "hash"})
 
@@ -148,6 +147,10 @@ class Ledger:
             elif record["type"] == "run_failed":
                 seq = record["data"].get("sequence")
                 if seq is None:
+                    # A refused real-run request is recorded as failed without a start
+                    # and without a score (item 14). It is a terminal record of its own.
+                    if record["data"].get("refused"):
+                        continue
                     return False, f"seq {record['seq']}: run_failed lacks sequence"
                 seq = int(seq)
                 if seq not in started:

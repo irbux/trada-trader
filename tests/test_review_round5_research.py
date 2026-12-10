@@ -1,6 +1,7 @@
-"""Regression tests for PR #6 review round 1 (guard, ledger, CLI, fetch).
+"""Regression tests for the real-data path (guard, ledger, CLI, fetch).
 
-Each test fails on commit 47e0186 and passes after the fix.
+The simplified data path (addendum 2026-12-10): the guard binds hashes, not git; fetch
+check is a preview; fetch snapshot runs its own checks; later rows stay unread.
 """
 
 from __future__ import annotations
@@ -24,89 +25,70 @@ from tests.test_research_cli import _complete_scenario, _git_repo, _provenance, 
 CAL = calendar()
 
 
-def test_r3_guard_returns_the_authorized_registration(tmp_path, monkeypatch):
-    from trada.config import SizingConfig, load_limits
+def _sizing(p):
+    from trada.config import SizingConfig
+    return SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
+                        p.sizing.share_mode, p.sizing.quantity_step)
+
+
+def _auth(repo, research, p, limits=None, sizing=None):
+    from trada.config import load_limits
     from trada.research.guard import authorize_real_run
     import trada
+    if limits is None:
+        limits, _ = load_limits(REPO / "config" / "limits.toml")
+    if sizing is None:
+        sizing = _sizing(p)
+    return authorize_real_run(prereg_dir=repo / "prereg", limits=limits, sizing_config=sizing,
+                              allowed_symbols=limits.allowed_symbols, calendar=CAL,
+                              research_dir=research, package_dir=Path(trada.__file__).resolve().parent,
+                              window="train-1", pair=(1, 0))
+
+
+def test_r3_guard_returns_the_authorized_registration(tmp_path, monkeypatch):
     repo, research, p = _complete_scenario(tmp_path)
     _provenance(monkeypatch, repo)
-    limits, _ = load_limits(REPO / "config" / "limits.toml")
-    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
-                          p.sizing.share_mode, p.sizing.quantity_step)
-    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
-                                sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
-                                calendar=CAL, research_dir=research,
-                                package_dir=Path(trada.__file__).resolve().parent,
-                                window="train-1", pair=(1, 0))
+    result = _auth(repo, research, p)
     assert result.ok, result.errors
     assert result.registration is not None
     assert result.registration.sha256 == p.sha256
-    assert result.files  # the verified manifest file set is bound to the run
+    assert result.files
 
 
 def test_r4_guard_refuses_a_tampered_snapshot_file(tmp_path, monkeypatch):
-    from trada.config import SizingConfig, load_limits
-    from trada.research.guard import authorize_real_run
-    import trada
     repo, research, p = _complete_scenario(tmp_path)
     _provenance(monkeypatch, repo)
-    # Append one byte to a listed bar file: the file digest no longer matches.
     bar_file = research / "snapshots" / "vintage-1" / "bars" / "SPY.csv"
     bar_file.write_bytes(bar_file.read_bytes() + b"\n")
-    limits, _ = load_limits(REPO / "config" / "limits.toml")
-    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
-                          p.sizing.share_mode, p.sizing.quantity_step)
-    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
-                                sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
-                                calendar=CAL, research_dir=research,
-                                package_dir=Path(trada.__file__).resolve().parent,
-                                window="train-1", pair=(1, 0))
+    result = _auth(repo, research, p)
     assert not result.ok
     assert any("digest" in e for e in result.errors)
 
 
 def test_r5_guard_refuses_changed_effective_settings(tmp_path, monkeypatch):
-    from trada.config import SizingConfig, load_limits
-    from trada.research.guard import authorize_real_run
-    import trada
+    from trada.config import load_limits
     repo, research, p = _complete_scenario(tmp_path)
     _provenance(monkeypatch, repo)
     limits, _ = load_limits(REPO / "config" / "limits.toml")
-    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
-                          p.sizing.share_mode, p.sizing.quantity_step)
-    stricter = D("0.06")
-    object.__setattr__(limits, "buy_reserve", stricter)
-    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
-                                sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
-                                calendar=CAL, research_dir=research,
-                                package_dir=Path(trada.__file__).resolve().parent,
-                                window="train-1", pair=(1, 0))
+    object.__setattr__(limits, "buy_reserve", D("0.06"))
+    result = _auth(repo, research, p, limits=limits)
     assert not result.ok
 
 
-def test_r18_guard_accepts_a_valid_resolution_addition(tmp_path, monkeypatch):
-    from trada.config import SizingConfig, load_limits
-    from trada.research.guard import authorize_real_run
-    import trada
+def test_r18_guard_accepts_a_valid_confirmation_addition(tmp_path, monkeypatch):
     repo, research, p = _complete_scenario(tmp_path)
-    # Append a valid resolution entry; the frozen initial bytes stay a prefix (R18).
-    # The addition is committed: a real run needs a clean checkout (finding 4 / R18).
+    # Append a confirm_reported_value entry; the frozen initial bytes stay a prefix.
+    # It matches no flag, so it has no effect (T43) and does not break the guard.
     res = repo / "prereg" / "base-trend-001.resolutions.toml"
     res.write_text(res.read_text() +
                    '\n[[entry]]\nkind = "confirm_reported_value"\nrecord_digest = "sha256:rec"\n'
-                   'independent_source = "vendor"\nreviewer = "qa"\nreplacement_digest = "sha256:rep"\n'
-                   'author = "irbux"\n', encoding="utf-8")
+                   'independent_source = "https://issuer.example 2026-12-08 sha256:' + "0" * 64 + '"\n'
+                   'reviewer = "qa"\nreplacement_digest = "sha256:rep"\nauthor = "irbux"\n',
+                   encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-qm", "resolution"], cwd=repo, check=True, capture_output=True)
     _provenance(monkeypatch, repo)
-    limits, _ = load_limits(REPO / "config" / "limits.toml")
-    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
-                          p.sizing.share_mode, p.sizing.quantity_step)
-    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
-                                sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
-                                calendar=CAL, research_dir=research,
-                                package_dir=Path(trada.__file__).resolve().parent,
-                                window="train-1", pair=(1, 0))
+    result = _auth(repo, research, p)
     assert result.ok, result.errors
 
 
@@ -114,9 +96,8 @@ def test_r17_ledger_verify_refuses_empty_and_finds_orphan_reports(tmp_path):
     clock = FixedClock(NOW)
     ledger = Ledger(tmp_path, clock)
     ok, _ = ledger.verify()
-    assert not ok  # an empty chain is refused
+    assert not ok
     init_ledger(tmp_path, clock, "base-trend-001", "sha256:reg")
-    # An orphan report with no run_completed record fails the report check.
     orphan = tmp_path / "reports" / "99"
     orphan.mkdir(parents=True)
     (orphan / "report.json").write_text(json.dumps({"schema": "trada/backtest-report/1"}))
@@ -144,10 +125,8 @@ def test_r9_s11_r10_real_cli_run_completes_and_records(tmp_path, monkeypatch, ca
     assert report["variant"] == 4
     assert report["vintage"] == 1
     assert "snapshot_digest" in report and "retrieval_time" in report
-    # The persisted report digest matches the ledger receipt.
     from trada.canonical import hash_canonical
     assert hash_canonical(report) == completed[-1]["data"]["report_digest"]
-    # research verify passes with the report present.
     assert main(["research", "verify"]) == 0
 
 
@@ -193,10 +172,9 @@ class _FakeSource:
 
 
 def _fetch_env(tmp_path, monkeypatch, *, with_build=True, with_ledger=True):
-    """A temp git repo with a committed proposal, approval (2) and reviewed build (3),
-    plus a ledger whose genesis matches the registration (finding 1 / SME 6)."""
+    """A temp repo with a committed proposal, approval (2) and reviewed build (3), plus a
+    ledger whose genesis matches the registration. The guard binds hashes, not git."""
     import hashlib
-    import subprocess
     import uuid
     import trada
     from trada.config import SizingConfig, load_limits
@@ -208,7 +186,7 @@ def _fetch_env(tmp_path, monkeypatch, *, with_build=True, with_ledger=True):
     for name in ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml"):
         (repo / "prereg" / name).write_bytes((REPO / "prereg" / name).read_bytes())
     import shutil
-    shutil.copytree(REPO / "config", repo / "config")  # R-2: the fetch prereq reads the settings
+    shutil.copytree(REPO / "config", repo / "config")
 
     def git(*args):
         subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
@@ -234,7 +212,7 @@ def _fetch_env(tmp_path, monkeypatch, *, with_build=True, with_ledger=True):
         f'evidence_sha256 = "{sha("base-trend-001.evidence.md")}"\n'
         f'resolutions_initial_sha256 = "{sha("base-trend-001.resolutions.toml")}"\n'
         'approved_by = "irbux"\napproved_on = "2026-12-09"\ngate = "test"\n')
-    commit("approval")  # commit 2
+    commit("approval")
 
     p = load_registration(repo / "prereg" / "base-trend-001.toml")
     package_dir = Path(trada.__file__).resolve().parent
@@ -248,7 +226,7 @@ def _fetch_env(tmp_path, monkeypatch, *, with_build=True, with_ledger=True):
             f'source_tree_digest = "{source_tree_digest(package_dir)}"\n'
             f'settings_digest = "{settings_digest(p, limits, sizing)}"\n'
             'review_references = ["qa"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-09"\n')
-        commit("build")  # commit 3
+        commit("build")
     research = base / "research"
     research.mkdir()
     if with_ledger:
@@ -283,7 +261,6 @@ class _SyntheticSource:
     def fetch_bars(self, symbol, start, end):
         from trada.data.bars import regular_bar
         bars = [b for b in self.hist.bars_of(symbol) if start <= b.day <= end]
-        # SHV exists only from its inception (R-6); the vendor returns no earlier bar.
         if symbol == self.risk_free:
             bars = [b for b in bars if b.day >= self.shv_start]
         if self.spike_day is not None and start <= self.spike_day <= end:
@@ -297,11 +274,8 @@ class _SyntheticSource:
 
 
 def _field_evidence(research, prereg, *, fee=False, drop=None, range_start=None):
-    """Write dated vendor field evidence + saved copies under acceptance/ (finding 2).
-    ``fee`` reuses the fee schedule digest; ``drop`` omits a field; ``range_start``
-    shortens the documented coverage."""
+    """Write dated vendor field evidence + saved copies under acceptance/ (item 8)."""
     import hashlib
-    from trada.canonical import sha256_hex
     acc = research / "acceptance"
     acc.mkdir(parents=True, exist_ok=True)
     fd = prereg.field_definitions
@@ -318,7 +292,7 @@ def _field_evidence(research, prereg, *, fee=False, drop=None, range_start=None)
             sha = prereg.fees.document_sha256
             address = prereg.raw["fees"]["schedule"]
         fields[name] = {"address": address, "retrieved_on": "2026-12-08", "sha256": sha,
-                        "copy": copy, "quoted": fd[name], "registered": fd[name]}
+                        "copy": copy, "quoted": fd[name]}
     evidence = {"schema": "trada/field-evidence/1",
                 "range_start": range_start or prereg.history_start.isoformat(),
                 "range_end": prereg.history_end.isoformat(),
@@ -329,8 +303,6 @@ def _field_evidence(research, prereg, *, fee=False, drop=None, range_start=None)
 
 
 def _passing_fetch_env(tmp_path, monkeypatch, *, spike_day=None):
-    """A fetch environment whose delivery passes the train-1 acceptance: the whole
-    registered span and instruments, dated vendor field evidence, no visible issue."""
     from trada.prereg import load_registration
     repo, research = _fetch_env(tmp_path, monkeypatch)
     p = load_registration(repo / "prereg" / "base-trend-001.toml")
@@ -341,12 +313,10 @@ def _passing_fetch_env(tmp_path, monkeypatch, *, spike_day=None):
 
 
 def test_r7_s13_fetch_refuses_without_build_or_ledger_not_vintage(tmp_path, monkeypatch, capsys):
-    import trada_fetch
     _fetch_env(tmp_path, monkeypatch, with_build=False)
     assert trada_fetch.main("bars", source_obj=_FakeSource(["SPY"])) == 64
     _fetch_env(tmp_path, monkeypatch, with_ledger=False)
     assert trada_fetch.main("bars", source_obj=_FakeSource(["SPY"])) == 64
-    # With commit 2 + build + ledger but NO vintage, fetch is allowed (Q1).
     repo, research = _fetch_env(tmp_path, monkeypatch)
     code = trada_fetch.main("bars", source_obj=_FakeSource(["SPY"]),
                             start=date(2005, 1, 3), end=date(2005, 1, 10))
@@ -356,27 +326,25 @@ def test_r7_s13_fetch_refuses_without_build_or_ledger_not_vintage(tmp_path, monk
     assert any(r["type"] == "fetch" for r in ledger.records())
 
 
-def test_r7_s13_fetch_check_and_snapshot_produce_artifacts(tmp_path, monkeypatch, capsys):
-    import trada_fetch
+def test_r7_s13_fetch_check_preview_and_snapshot_artifacts(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
     assert trada_fetch.main("bars", source_obj=src) == 0
+    # check is a preview: it accepts nothing (no report file, no acceptance receipt).
     assert trada_fetch.main("check", source_obj=src) == 0
+    assert not (research / "acceptance" / "current").exists()
     assert trada_fetch.main("snapshot", source_obj=src) == 0
     capsys.readouterr()
-    report = json.loads((research / "acceptance" / "current" / "report.json").read_text())
-    assert report["passing"] is True and report["generation_digest"]
-    # The owner acceptance binds the checked generation to the numbered vintage (finding 3).
-    assert (research / "snapshots" / "vintage-1" / "manifest.json").is_file()
-    assert (research / "acceptance" / "vintage-1" / "report.json").is_file()
+    snap = research / "snapshots" / "vintage-1"
+    assert (snap / "manifest.json").is_file()
+    assert (snap / "report.json").is_file()
     ledger = Ledger(research, FixedClock(NOW))
     types = [r["type"] for r in ledger.records()]
-    assert "acceptance_report" in types and "vintage_accepted" in types
+    assert "vintage_accepted" in types and "acceptance_report" not in types
     accepted = [r for r in ledger.records() if r["type"] == "vintage_accepted"][-1]
     assert accepted["data"]["number"] == 1 and accepted["data"]["scope"] == "train-1"
 
 
 def test_r8_adapter_supplies_adjusted_close_splits_and_classes():
-    from trada_fetch.source import EodhdSource, FakeOpener
     eod = "https://eodhd.com/api/eod/AAA?from=2005-01-03&to=2005-01-04&fmt=json"
     div = "https://eodhd.com/api/div/AAA?from=2005-01-03&to=2005-01-04&fmt=json"
     spl = "https://eodhd.com/api/splits/AAA?from=2005-01-03&to=2005-01-04&fmt=json"
@@ -402,53 +370,18 @@ def test_r8_adapter_supplies_adjusted_close_splits_and_classes():
 
 def test_r8_adapter_refuses_a_redirect_to_another_host():
     from trada_fetch.source import _CheckedRedirect
-    from trada_fetch.source import SourceError
     handler = _CheckedRedirect("eodhd.com")
     with pytest.raises(SourceError):
         handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/api/eod/AAA")
 
 
-class _SpikeSource:
-    """A fake source with one large later return flag (2011-03-01, after the seal)."""
-    name = "eodhd"
-    data_host = "eodhd.com"
-
-    def __init__(self, symbols):
-        self.symbols = symbols
-
-    def fetch_bars(self, symbol, start, end):
-        from trada.data.bars import regular_bar
-        out = []
-        for d in CAL.sessions_between(start, end):
-            price = D(1000) if d == date(2011, 3, 1) else D(100)
-            out.append(regular_bar(d, price, price, price, price, D(1000), D(100)))
-        return tuple(out)
-
-    def fetch_events(self, symbol, start, end):
-        return (), ()
-
-
-def test_r6_s12_t77_planted_later_flag_is_sealed_and_excluded(tmp_path, monkeypatch, capsys):
-    import trada_fetch
-    from trada.research.runner import read_snapshot
+def test_r6_s12_t77_train1_snapshot_is_bounded(tmp_path, monkeypatch, capsys):
+    import csv
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch, spike_day=date(2011, 3, 1))
     assert trada_fetch.main("bars", source_obj=src) == 0
-    assert trada_fetch.main("check", source_obj=src) == 0
     assert trada_fetch.main("snapshot", source_obj=src) == 0
     capsys.readouterr()
-    ledger = Ledger(research, FixedClock(NOW))
-    types = [r["type"] for r in ledger.records()]
-    # The later detail is a separate sealed artifact with its own ledger receipt.
-    assert "sealed_detail" in types
-    assert list((research / "sealed").iterdir())
-    report = json.loads((research / "acceptance" / "current" / "report.json").read_text())
-    assert report["later_sessions"] == "sealed"
-    assert "sealed_count" not in report and "sealed_detail" not in report
-    assert all(i["day"] is None or i["day"] <= "2011-02-01" for i in report["visible_issues"])
-    sealed_rec = [r for r in ledger.records() if r["type"] == "sealed_detail"][-1]
-    assert sealed_rec["data"]["digest"] == report["sealed_digest"]
-    # The accepted train-1 snapshot is physically bounded: the planted later row is absent.
     snap = research / "snapshots" / "vintage-1"
-    hist = read_snapshot(snap, CAL, cutoff=date(2011, 2, 1))
-    assert all(b.day <= date(2011, 2, 1) for b in hist.bars_of("SPY"))
-    assert not any(b.day == date(2011, 3, 1) for b in hist.bars_of("SPY"))
+    for path in (snap / "bars").glob("*.csv"):
+        with path.open(newline="") as handle:
+            assert all(row["date"] <= "2011-02-01" for row in csv.DictReader(handle))

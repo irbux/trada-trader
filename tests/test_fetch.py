@@ -12,7 +12,6 @@ import pytest
 
 import trada
 from trada.data.cache import GenerationMeta, PinnedReader, write_generation
-from trada_fetch.acceptance import AcceptanceError, FieldDoc, run_acceptance
 from trada_fetch.source import EodhdSource, FakeOpener, SourceError
 from tests.support.backtest import D, calendar, flat_history, make_prereg
 
@@ -91,39 +90,51 @@ def test_t47_one_console_command():
     assert "[project.scripts]" in text
 
 
-def _field_doc(close_form="published_consolidated_close"):
-    p = make_prereg()
+def _evidence(tmp_path, p, *, close_form=None):
+    import hashlib
+    acc = tmp_path / "acceptance"
+    acc.mkdir(parents=True, exist_ok=True)
     fd = p.field_definitions
-    return FieldDoc(fd["open"], fd["close"], close_form, fd["volume"], "sha256:doc", "2026-12-08")
+    fields = {}
+    for name in ("open", "close", "volume"):
+        copy = f"field-{name}.txt"
+        body = f"vendor {name} definition: {fd[name]}".encode()
+        (acc / copy).write_bytes(body)
+        fields[name] = {"address": f"https://vendor.example/doc#{name}",
+                        "retrieved_on": "2026-12-08",
+                        "sha256": hashlib.sha256(body).hexdigest(),
+                        "copy": copy, "quoted": fd[name]}
+    return {"schema": "trada/field-evidence/1",
+            "range_start": p.history_start.isoformat(), "range_end": p.history_end.isoformat(),
+            "close_form": close_form or fd["close_accepted_forms"][0], "fields": fields}, acc
 
 
-def test_t58_sealing_hides_later_detail():
+def test_t94_unknown_close_form_rejected(tmp_path):
+    from trada_fetch.field_evidence import verify_field_evidence, FieldEvidenceError
     p = make_prereg()
-    # A flag before the seal date and a flag after it.
-    days = CAL.sessions_between(date(2005, 1, 3), date(2012, 1, 10))
-    from trada.data.bars import History, regular_bar
-    bars = []
-    for i, day in enumerate(days):
-        price = D(100)
-        if day == date(2006, 1, 10):
-            price = D(130)  # early flag
-        if day == date(2011, 6, 1):
-            price = D(160)  # later flag (sealed)
-        bars.append(regular_bar(day, price, price, price, price))
-    hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars)})
-    report, sealed = run_acceptance(hist, p.quality, required_start=days[0], required_end=days[-1],
-                                    field_doc=_field_doc(), field_definitions=p.field_definitions)
-    assert all(i["day"] is None or i["day"] <= "2011-02-01" for i in report["visible_issues"])
-    # The visible report holds no later count, date or detail (R6/S12).
-    assert "sealed_count" not in report and "sealed_detail" not in report
-    assert report["later_sessions"] == "sealed"
-    assert any(i["day"] > "2011-02-01" for i in sealed)
-    assert report["sealed_digest"]
+    evidence, acc = _evidence(tmp_path, p, close_form="single_venue")
+    with pytest.raises(FieldEvidenceError):
+        verify_field_evidence(evidence, p.field_definitions, fee_sha256=p.fees.document_sha256,
+                              fee_address=p.raw["fees"]["schedule"],
+                              history_start=p.history_start.isoformat(),
+                              history_end=p.history_end.isoformat(), acceptance_dir=acc)
 
 
-def test_t94_unknown_close_form_rejected():
+def test_acceptance_report_names_the_required_facts(tmp_path):
+    from trada_fetch.acceptance import build_acceptance_report
+    from trada.data.quality import QualityReport
+    from trada.prereg import Build
     p = make_prereg()
-    with pytest.raises(AcceptanceError):
-        run_acceptance(flat_history(CAL, ["AAA"], date(2005, 1, 3), date(2005, 1, 10)),
-                       p.quality, required_start=date(2005, 1, 3), required_end=date(2005, 1, 10),
-                       field_doc=_field_doc("single_venue"), field_definitions=p.field_definitions)
+    evidence, acc = _evidence(tmp_path, p)
+    build = Build(p.id, "commit1", "sha256:src", "sha256:settings", ("qa",),
+                  "irbux", "2026-12-09", "sha256:build")
+    report = build_acceptance_report(QualityReport(), snapshot_digest="sha256:snap",
+                                     generation_id="g1", prereg=p, build=build, evidence=evidence,
+                                     close_form=evidence["close_form"], confirmations=(),
+                                     scope="train-1", vintage=1)
+    assert report["snapshot_digest"] == "sha256:snap"
+    assert report["registration"]["id"] == p.id
+    assert report["build"]["code_commit"] == "commit1"
+    assert report["field_evidence"]["close_form"] == evidence["close_form"]
+    assert set(report["field_evidence"]["fields"]) == {"open", "close", "volume"}
+    assert report["passing"] is True

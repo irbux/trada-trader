@@ -26,13 +26,9 @@ RESOLUTION_KINDS = frozenset({
     "confirm_reported_value", "supply_missing_fact", "correct_fact",
     "document_halt", "document_termination",
 })
-# A confirmation can clear only a flag of check 3, never these errors.
+# A confirmation can clear only a flag of check 3, never an error (item 7). The other
+# four registered kinds change data; PR B stops on them and applies none.
 _CONFIRM_CLEARABLE = frozenset({3})
-# A documented halt explains a missing or no-trade session (check 1) only. It never
-# clears a missing event term such as a payment date (R-4, SME 4).
-_HALT_CLEARABLE = frozenset({1})
-# A documented termination explains the coverage end (checks 1 and 8) only.
-_TERMINATION_CLEARABLE = frozenset({1, 8})
 
 
 @dataclass(frozen=True)
@@ -79,6 +75,10 @@ def verify_issuer_evidence(independent_source: str, acceptance_dir) -> dict[str,
     acceptance_dir = Path(acceptance_dir)
     if not independent_source or independent_source.strip().lower() in {"vendor", "pending", "source pending"}:
         raise CorrectionError("the correction has no independent issuer evidence")
+    # The reference must name a real source address, not only a date and a hash
+    # (review 1). A scheme separator marks an address; a bare word is not one.
+    if "://" not in independent_source:
+        raise CorrectionError("the issuer evidence has no source address")
     dates = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", independent_source)
     if not dates:
         raise CorrectionError("the issuer evidence has no retrieval date")
@@ -95,6 +95,48 @@ def verify_issuer_evidence(independent_source: str, acceptance_dir) -> dict[str,
         if not copy.is_file() or sha256_hex(copy.read_bytes()) != sha:
             raise CorrectionError("the issuer saved copy is missing or its digest differs")
     return {"date": dates[0], "sha256": shas[0]}
+
+
+def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff):
+    """Verify the committed confirmations (items 7, 13). Return (verified, errors).
+
+    The only kind PR B applies is ``confirm_reported_value`` for an existing check-3
+    flag. Any other kind is an error and stops the check. A confirmation needs the
+    symbol-aware affected-record digest, the replacement digest of the unchanged
+    record, an independent source with a verified saved copy and a real date, and a
+    reviewer who is not the author. A confirmation that matches no flag has no effect;
+    one that matches a flag but fails verification stops the check, so the flag stays
+    blocking. Only verified, applicable confirmations are returned for clearing.
+    """
+    from trada.data.cache import bar_to_row, bar_content_digest
+    flags = {i.record_digest: i for i in report.issues
+             if i.is_flag and i.check in _CONFIRM_CLEARABLE}
+    verified: list = []
+    errors: list[str] = []
+    for res in resolutions:
+        if res.kind != "confirm_reported_value":
+            errors.append(f"resolution {res.record_digest}: kind {res.kind!r} is not applied in PR B")
+            continue
+        issue = flags.get(res.record_digest)
+        if issue is None:
+            continue  # no matching check-3 flag: no effect (T43)
+        if not res.valid():
+            errors.append(f"resolution {res.record_digest}: the confirmation is incomplete")
+            continue
+        if issue.day is None or issue.day > cutoff:
+            errors.append(f"resolution {res.record_digest}: a session after the cutoff")
+            continue
+        try:
+            verify_issuer_evidence(res.independent_source, acceptance_dir)
+        except CorrectionError as exc:
+            errors.append(f"resolution {res.record_digest}: {exc}")
+            continue
+        bar = history.bar_on(issue.symbol, issue.day)
+        if bar is None or bar_content_digest([bar_to_row(bar)]) != res.replacement_digest:
+            errors.append(f"resolution {res.record_digest}: replacement digest differs from the unchanged record")
+            continue
+        verified.append(res)
+    return tuple(verified), errors
 
 
 @dataclass(frozen=True)
@@ -142,24 +184,16 @@ class QualityReport:
     unknown_distribution_count: int = 0
 
     def unresolved(self, resolutions: tuple[Resolution, ...] = ()) -> tuple[QualityIssue, ...]:
+        # Only a verified confirm_reported_value clears a check-3 flag (item 7). The
+        # caller passes only confirmations it has already verified; no other kind and
+        # no error is ever cleared here.
         by_digest = {r.record_digest: r for r in resolutions if r.valid()}
         out: list[QualityIssue] = []
         for issue in self.issues:
             res = by_digest.get(issue.record_digest)
-            if res is not None and issue.is_flag and issue.check in _CONFIRM_CLEARABLE \
-                    and res.kind == "confirm_reported_value":
+            if (res is not None and issue.is_flag and issue.check in _CONFIRM_CLEARABLE
+                    and res.kind == "confirm_reported_value"):
                 continue
-            if res is not None and not issue.is_flag:
-                # A documented halt or termination explains only its own coverage case,
-                # never an unrelated error such as a missing payment date (R-4).
-                clearable = (_HALT_CLEARABLE if res.kind == "document_halt"
-                             else _TERMINATION_CLEARABLE if res.kind == "document_termination"
-                             else frozenset())
-                if issue.check in clearable:
-                    continue
-            # A factual correction (supply_missing_fact, correct_fact) makes a new
-            # vintage: the corrected record must appear in the accepted data before
-            # the stop clears. It does not clear an error still present here (R9/S10).
             out.append(issue)
         return tuple(out)
 
@@ -368,16 +402,26 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                 if split.ex_date > required_end:
                     continue
                 d = history.calendar.session_before(split.ex_date)
-                if d is not None and not is_known_before_open(
-                        split.announced_on, split.evidence_kind, d, split.announced_at):
+                if d is None:
+                    continue
+                # Use the actual exchange close of the decision session, early closes
+                # included, exactly as the engine does (review 8 / SME 9).
+                if not is_known_before_open(split.announced_on, split.evidence_kind, d,
+                                            split.announced_at, history.calendar.close_time(d)):
                     issues.append(_issue(11, symbol, split.ex_date,
                                          "split not known before the open of its ex-date", is_flag=False))
+                # A documented settlement with no notice date stops the engine (Q-A).
+                # PR B has no correction to supply it, so it stops the snapshot (item 15).
+                if split.has_documented_settlement and split.cash_in_lieu_announced_on is None:
+                    issues.append(_issue(11, symbol, split.ex_date,
+                                         "cash-in-lieu settlement has no notice date", is_flag=False))
             for div in divs:
                 if div.ex_date > required_end:
                     continue
                 d = history.calendar.session_before(div.ex_date)
                 if d is not None and not is_known_before_open(
-                        div.announced_on, div.evidence_kind, d, div.announced_at):
+                        div.announced_on, div.evidence_kind, d, div.announced_at,
+                        history.calendar.close_time(d)):
                     unknown += 1
         elif known_through is not None:
             for split in spl:
@@ -388,4 +432,10 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
             for div in divs:
                 if not is_known_before_open(div.announced_on, div.evidence_kind, known_through):
                     unknown += 1
+    if notice_check:
+        # Terminations are removed from the PR B data path; a missing history stops the
+        # run instead. Any termination row is an unsupported visible action (item 15).
+        for symbol, term in history.terminations.items():
+            issues.append(_issue(8, symbol, term.day,
+                                 "a termination is not supported in the PR B data path", is_flag=False))
     return QualityReport(tuple(issues), field_definitions_ok, unknown)

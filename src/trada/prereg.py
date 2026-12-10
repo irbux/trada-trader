@@ -384,11 +384,19 @@ def load_resolutions(path: str | Path) -> ResolutionsFile:
     extra = set(data) - {"schema", "registration", "entry"}
     if extra:
         raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
-    # The initial content is everything before the first [[entry]] table header
-    # at the start of a line (a comment that mentions [[entry]] is not a header).
+    # The initial content is everything before the first [[entry]] table header at the
+    # start of a line (a comment that mentions [[entry]] is not a header). The line break
+    # that introduces the first entry is not part of the frozen initial content, so the
+    # owner can append entries without changing the approved initial hash (R18).
     text = raw.decode("utf-8")
     match = re.search(r"^\[\[entry\]\]", text, re.MULTILINE)
-    initial = text[:match.start()].encode("utf-8") if match else raw
+    if match:
+        initial_text = text[:match.start()]
+        if initial_text.endswith("\n"):
+            initial_text = initial_text[:-1]
+        initial = initial_text.encode("utf-8")
+    else:
+        initial = raw
     return ResolutionsFile(registration, tuple(entries), digest, initial)
 
 

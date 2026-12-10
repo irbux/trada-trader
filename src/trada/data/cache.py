@@ -162,23 +162,30 @@ def _csv_bytes(columns: tuple[str, ...], rows: list[dict[str, str]]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
+def _parse_csv_bytes(raw: bytes, columns: tuple[str, ...], where: str) -> list[dict[str, str]]:
+    """Parse CSV rows from the exact bytes that were hashed (one read, R-8)."""
+    reader = csv.DictReader(io.StringIO(raw.decode("utf-8"), newline=""))
+    if tuple(reader.fieldnames or ()) != columns:
+        raise CacheError(f"{where}: wrong columns")
+    return [dict(row) for row in reader]
+
+
 def _read_csv(path: Path, columns: tuple[str, ...]) -> list[dict[str, str]]:
-    with path.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        if tuple(reader.fieldnames or ()) != columns:
-            raise CacheError(f"{path.name}: wrong columns")
-        return [dict(row) for row in reader]
+    return _parse_csv_bytes(path.read_bytes(), columns, path.name)
 
 
 def _event_columns_for(path: Path) -> tuple[str, ...]:
     """Accept the current, intermediate (13-column) or original nine-column v1 event
     header (finding 16, R16). The matching form drives the content digest."""
-    with path.open(newline="", encoding="utf-8") as handle:
-        header = tuple(csv.DictReader(handle).fieldnames or ())
+    return _event_columns_for_bytes(path.read_bytes(), path.name)
+
+
+def _event_columns_for_bytes(raw: bytes, where: str) -> tuple[str, ...]:
+    header = tuple(csv.DictReader(io.StringIO(raw.decode("utf-8"), newline="")).fieldnames or ())
     for form in EVENT_HEADER_FORMS:
         if header == form:
             return form
-    raise CacheError(f"{path.name}: wrong columns")
+    raise CacheError(f"{where}: wrong columns")
 
 
 def bar_content_digest(rows: list[dict[str, str]]) -> str:
@@ -232,7 +239,8 @@ def write_generation(cache_dir: str | Path, generation_id: str, meta: Generation
                      bars: Mapping[str, tuple[Bar, ...]],
                      dividends: Mapping[str, tuple[Dividend, ...]] | None = None,
                      splits: Mapping[str, tuple[Split, ...]] | None = None,
-                     terminations: Mapping[str, Termination] | None = None) -> dict[str, Any]:
+                     terminations: Mapping[str, Termination] | None = None,
+                     later: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Write one generation and switch CURRENT with one atomic rename. Returns the manifest.
 
     A reused generation id is refused. The files are written into a unique staging
@@ -263,12 +271,21 @@ def write_generation(cache_dir: str | Path, generation_id: str, meta: Generation
             raw = _csv_bytes(EVENT_COLUMNS, rows)
             (staging / "events" / f"{symbol}.csv").write_bytes(raw)
             files.append(_file_entry(symbol, "events", rows, raw, EVENT_COLUMNS))
+        # Later-session rows are kept raw and unread (item 11). Store the vendor bytes
+        # as delivered; no price, event or diagnostic is parsed from them.
+        later_files: list[dict[str, Any]] = []
+        if later:
+            (staging / "later").mkdir(parents=True)
+            for symbol in sorted(later):
+                raw = json.dumps(later[symbol], sort_keys=True).encode("utf-8")
+                (staging / "later" / f"{symbol}.json").write_bytes(raw)
+                later_files.append({"symbol": symbol, "sha256": sha256_hex(raw)})
         manifest: dict[str, Any] = {
             "schema": CACHE_SCHEMA, "source": meta.source, "plan": meta.plan,
             "terms_version": meta.terms_version, "retrieval_time": meta.retrieval_time,
             "cutoff_session": meta.cutoff_session, "calendar_name": meta.calendar_name,
             "calendar_version": meta.calendar_version, "calendar_sha256": meta.calendar_sha256,
-            "generation_id": generation_id, "files": files,
+            "generation_id": generation_id, "files": files, "later_files": later_files,
         }
         manifest["generation_digest"] = generation_digest(manifest)
         (staging / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="utf-8")
@@ -333,13 +350,13 @@ class PinnedReader:
             raw = path.read_bytes()
             if sha256_hex(raw) != entry["sha256"]:
                 raise CacheError(f"{symbol} {kind}: file digest does not match")
+            # Parse the exact bytes just hashed; the file is not opened again (R-8).
             if kind == "bars":
-                columns = BAR_COLUMNS
-                rows = _read_csv(path, columns)
+                rows = _parse_csv_bytes(raw, BAR_COLUMNS, f"{symbol} bars")
                 content = bar_content_digest(rows)
             else:
-                columns = _event_columns_for(path)
-                rows = _read_csv(path, columns)
+                columns = _event_columns_for_bytes(raw, f"{symbol} events")
+                rows = _parse_csv_bytes(raw, columns, f"{symbol} events")
                 content = event_content_digest(rows, columns)
             if content != entry["content_digest"]:
                 raise CacheError(f"{symbol} {kind}: content digest does not match")
@@ -347,6 +364,15 @@ class PinnedReader:
                 self._bars[symbol] = tuple(row_to_bar(r) for r in rows)
             else:
                 self._events[symbol] = rows_to_events(symbol, rows)
+        # Later-session rows stay in the cache unread (item 11). Verify only the raw
+        # file digest; never parse, check or print their content.
+        self._later: dict[str, bytes] = {}
+        for entry in manifest.get("later_files", []):
+            symbol = entry["symbol"]
+            raw = (self.gen / "later" / f"{symbol}.json").read_bytes()
+            if sha256_hex(raw) != entry["sha256"]:
+                raise CacheError(f"{symbol} later: file digest does not match")
+            self._later[symbol] = raw
 
     def symbols(self) -> tuple[str, ...]:
         return tuple(sorted(self._bars))

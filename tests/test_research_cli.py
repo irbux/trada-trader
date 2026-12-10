@@ -1,4 +1,8 @@
-"""Step 5 tests: the backtest CLI (T50, T57), the ledger (T56), the guard (T52)."""
+"""Step 5 tests: the backtest CLI (T50, T57), the ledger (T56), the guard (T52).
+
+The simplified data path (addendum 2026-12-10): the guard binds hashes, not git. The
+fixtures still use a temp git repo only to set up the committed authorization files.
+"""
 
 from __future__ import annotations
 
@@ -56,8 +60,6 @@ def test_t50_synthetic_all_variants(tmp_path, capsys):
 
 
 def test_r20_synthetic_mid_month_start_runs(tmp_path, capsys):
-    # A valid mid-month start uses a month-start parameter schedule, not the start
-    # date itself, so the run completes instead of refusing (R20).
     fixture = _fixture(tmp_path)
     code = main(["--config", str(CONFIG), "backtest", "--prereg", str(PREREG),
                  "--synthetic", str(fixture), "--start", "2007-01-10", "--end", "2008-06-30",
@@ -83,7 +85,6 @@ def test_t56_ledger_chain(tmp_path):
     ledger.append("run_completed", {"report": "sha256:r"})
     ok, detail = ledger.verify()
     assert ok
-    # A broken chain is refused.
     lines = ledger.path.read_text().splitlines()
     tampered = json.loads(lines[1])
     tampered["data"] = {"run": "tampered"}
@@ -119,9 +120,8 @@ def test_t52_guard_refuses_without_build_and_vintage(tmp_path):
     from trada.research.guard import authorize_real_run
     import trada
     repo = _git_repo(tmp_path)
-    # The approval names b2c9673, which is not in this temp repo: the guard refuses.
     limits, _ = load_limits(REPO / "config" / "limits.toml")
-    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
+    result = authorize_real_run(prereg_dir=repo / "prereg", limits=limits,
                                 sizing_config=None, allowed_symbols=limits.allowed_symbols,
                                 calendar=CAL, research_dir=tmp_path / "research",
                                 package_dir=Path(trada.__file__).resolve().parent,
@@ -129,24 +129,37 @@ def test_t52_guard_refuses_without_build_and_vintage(tmp_path):
     assert not result.ok
     assert result.errors
 
+
+def _bounded_bars(p):
+    """Synthetic training bars: the 9 funds from 2005-01-03 and SHV from 2007-01-05."""
+    from trada.data.synthetic import build_synthetic_history
+    from trada.data.quality import SHV_INCEPTION
+    symbols = list(p.symbols) + [p.risk_free_proxy]
+    fixture = {"schema": "trada/synthetic/1", "seed": 3, "symbols": symbols,
+               "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
+    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2011, 2, 1))
+    bars = {s: hist.bars_of(s) for s in p.symbols}
+    bars[p.risk_free_proxy] = tuple(b for b in hist.bars_of(p.risk_free_proxy)
+                                    if b.day >= SHV_INCEPTION)
+    return bars
+
+
 def _complete_scenario(tmp_path):
-    """A temp git repo with ordered approval/build/vintage commits, a verified
-    snapshot, an acceptance report and a ledger with a vintage_accepted record."""
+    """A temp repo with the approval, build and vintage authorization files, a verified
+    bounded snapshot with its report beside it, and a ledger with a vintage_accepted
+    record. The guard binds hashes; no git proof is required."""
     import hashlib
     import shutil
     from trada.canonical import canonical_dumps, hash_canonical
     from trada.config import SizingConfig, load_limits
-    from trada.data.cache import GenerationMeta, write_generation
+    from trada.data.cache import GenerationMeta, write_generation, generation_digest
     from trada.research.guard import settings_digest, source_tree_digest
-    from trada.research.ledger import Ledger, init_ledger
     from trada.prereg import load_registration
     import trada
     repo = tmp_path / "repo"
     (repo / "prereg").mkdir(parents=True)
     for name in ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml"):
         (repo / "prereg" / name).write_bytes((REPO / "prereg" / name).read_bytes())
-    # R-1: the checkout tracks the running package files at HEAD; commit src and config.
-    shutil.copytree(REPO / "src", repo / "src", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(REPO / "config", repo / "config")
 
     def git(*args):
@@ -173,7 +186,7 @@ def _complete_scenario(tmp_path):
         f'evidence_sha256 = "{sha("base-trend-001.evidence.md")}"\n'
         f'resolutions_initial_sha256 = "{sha("base-trend-001.resolutions.toml")}"\n'
         'approved_by = "irbux"\napproved_on = "2026-12-09"\ngate = "test"\n')
-    commit("approval")  # commit 2, after the proposal
+    commit("approval")
 
     p = load_registration(repo / "prereg" / "base-trend-001.toml")
     package_dir = Path(trada.__file__).resolve().parent
@@ -186,18 +199,14 @@ def _complete_scenario(tmp_path):
         f'source_tree_digest = "{source_tree_digest(package_dir)}"\n'
         f'settings_digest = "{settings_digest(p, limits, sizing)}"\n'
         'review_references = ["qa"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-09"\n')
-    commit("build")  # commit 3, after the approval
+    commit("build")
 
-    # A snapshot from synthetic data, with an acceptance report.
     research = tmp_path / "research"
-    fixture = {"schema": "trada/synthetic/1", "seed": 3, "symbols": list(p.symbols),
-               "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
-    from trada.data.synthetic import build_synthetic_history
-    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2011, 2, 1))
     cache = tmp_path / "cache"
+    bars = _bounded_bars(p)
     meta = GenerationMeta("eodhd", p.data_plan, "2026-12-08", "2026-12-09T00:00:00Z",
                           "2011-02-01", "XNYS", 1, CAL.sha256)
-    manifest = write_generation(cache, "g1", meta, bars=hist.bars)
+    write_generation(cache, "g1", meta, bars=bars)
     snap = research / "snapshots" / "vintage-1"
     snap.mkdir(parents=True)
     gen = cache / "v1" / "eodhd" / "generations" / "g1"
@@ -205,8 +214,6 @@ def _complete_scenario(tmp_path):
     shutil.copytree(gen / "events", snap / "events")
     cal_path = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
     shutil.copy(cal_path, snap / "calendar.json")
-    # The accepted train-1 snapshot is physically bounded and tags its scope (finding 5).
-    from trada.data.cache import generation_digest
     snap_manifest = json.loads((gen / "manifest.json").read_text("utf-8"))
     snap_manifest["scope"] = "train-1"
     snap_manifest["cutoff_session"] = "2011-02-01"
@@ -215,12 +222,11 @@ def _complete_scenario(tmp_path):
     (snap / "manifest.json").write_text(json.dumps(snap_manifest, sort_keys=True, indent=1), encoding="utf-8")
     snap_digest = hash_canonical({"generation_digest": snap_manifest["generation_digest"],
                                   "calendar_sha256": CAL.sha256})
-    acceptance = {"schema": "trada/acceptance/1", "field_definitions_ok": True,
-                  "visible_issues": [], "visible_count": 0, "later_sessions": "sealed",
-                  "sealed_digest": hash_canonical([])}
-    acc_dir = research / "acceptance" / "vintage-1"
-    acc_dir.mkdir(parents=True)
-    (acc_dir / "report.json").write_text(canonical_dumps(acceptance), encoding="utf-8")
+    # The acceptance report lives beside the snapshot (item 4).
+    acceptance = {"schema": "trada/acceptance/2", "passing": True, "scope": "train-1",
+                  "vintage": 1, "snapshot_digest": snap_digest,
+                  "visible_issues": [], "visible_count": 0}
+    (snap / "report.json").write_text(canonical_dumps(acceptance), encoding="utf-8")
     acc_digest = hash_canonical(acceptance)
 
     clock = FixedClock(NOW)
@@ -236,20 +242,16 @@ def _complete_scenario(tmp_path):
         f'calendar_hash = "{CAL.sha256}"\nscope = "train-1"\n'
         f'ledger_identity = "{genesis["hash"]}"\nacceptance_report_digest = "{acc_digest}"\n'
         'accepted_by = "irbux"\naccepted_on = "2026-12-09"\nreason = "first vintage"\npredecessor = 0\n')
-    commit("vintage")  # commit 4, after the build
+    commit("vintage")
     return repo, research, p
 
 
 def _provenance(monkeypatch, repo):
-    """Bind the image code commit to the checkout HEAD, point the fixed container
-    checkout at the temp repo, and make it a read-only mount (R-1)."""
-    import os
-    import trada.research.guard as guard
+    """Record the image code commit for the run identity. The guard binds hashes, not a
+    checkout, so no read-only mount or fixed path is needed (addendum)."""
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                           text=True, check=True).stdout.strip()
     monkeypatch.setenv("TRADA_CODE_COMMIT", head)
-    monkeypatch.setattr(guard, "CHECKOUT", repo, raising=False)
-    os.chmod(repo, 0o555)
     return head
 
 
@@ -263,7 +265,7 @@ def test_t52_guard_passes_complete_scenario(tmp_path, monkeypatch):
     from trada.config import SizingConfig
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
-    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
+    result = authorize_real_run(prereg_dir=repo / "prereg", limits=limits,
                                 sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
                                 calendar=CAL, research_dir=research,
                                 package_dir=Path(trada.__file__).resolve().parent,
@@ -271,10 +273,21 @@ def test_t52_guard_passes_complete_scenario(tmp_path, monkeypatch):
     assert result.ok, result.errors
 
 
-def test_t77_real_window_has_no_later_rows(tmp_path):
-    from trada.research.runner import read_snapshot
+def test_t77_real_window_has_no_later_rows(tmp_path, monkeypatch):
+    import csv
+    import trada
+    from trada.config import SizingConfig, load_limits
+    from trada.research.guard import authorize_real_run
     repo, research, p = _complete_scenario(tmp_path)
-    snap = research / "snapshots" / "vintage-1"
-    hist = read_snapshot(snap, CAL, cutoff=date(2011, 2, 1))
-    for symbol in hist.symbols:
-        assert all(b.day <= date(2011, 2, 1) for b in hist.bars_of(symbol))
+    _provenance(monkeypatch, repo)
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
+                          p.sizing.share_mode, p.sizing.quantity_step)
+    result = authorize_real_run(prereg_dir=repo / "prereg", limits=limits,
+                                sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
+                                calendar=CAL, research_dir=research,
+                                package_dir=Path(trada.__file__).resolve().parent,
+                                window="train-1", pair=(1, 0))
+    assert result.ok, result.errors
+    for symbol in result.history.symbols:
+        assert all(b.day <= date(2011, 2, 1) for b in result.history.bars_of(symbol))

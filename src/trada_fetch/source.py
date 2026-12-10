@@ -149,15 +149,18 @@ class EodhdSource(_Adapter):
     data_host = "eodhd.com"
 
     def __init__(self, opener: Opener | None = None, *, retrieval_time: datetime | None = None,
-                 seal_after: date | None = None) -> None:
+                 cutoff: date | None = None) -> None:
         super().__init__(opener)
         # The retrieval time bounds which sessions have closed (review 11). An aware
         # datetime; tests inject one, production uses the current UTC time.
         self._retrieval_time = retrieval_time
-        # A data error in a session after this date is sealed, not printed, so a clean
-        # train-1 prefix can complete (SME 10). The diagnostics stay available privately.
-        self.seal_after = seal_after
-        self.sealed: list[dict] = []
+        # Rows of sessions after the cutoff are kept raw and unread (item 11). The
+        # adapter never parses, checks or prints their content; it only routes them.
+        self.cutoff = cutoff or date(2011, 2, 1)
+        self.later: dict[str, dict] = {}
+
+    def _later_bucket(self, symbol: str) -> dict:
+        return self.later.setdefault(symbol, {"bars": [], "dividends": [], "splits": []})
 
     def _closed(self, day: date, cal) -> bool:
         rt = self._retrieval_time or datetime.now(timezone.utc)
@@ -173,7 +176,16 @@ class EodhdSource(_Adapter):
         cal = _calendar()
         bars: list[Bar] = []
         for row in rows:
-            day = date.fromisoformat(row["date"])
+            try:
+                day = date.fromisoformat(row["date"])
+            except (KeyError, TypeError, ValueError):
+                day = None
+            # A later (or undatable) row is kept raw and unread; it never raises and
+            # never enters a report (items 11, 15). A lost training date surfaces as a
+            # missing bar in the coverage check, not as a silent pass.
+            if day is None or day > self.cutoff:
+                self._later_bucket(symbol)["bars"].append(row)
+                continue
             # A returned date must lie in the requested range and be a closed exchange
             # session; the adapter does not store an out-of-range or non-session row
             # (finding 12).
@@ -183,13 +195,7 @@ class EodhdSource(_Adapter):
                 raise SourceError(f"{symbol}: a returned date is not an exchange session")
             if not self._closed(day, cal):
                 raise SourceError(f"{symbol}: a returned session has not closed at retrieval time")
-            try:
-                bars.append(_classify_bar(row))
-            except SourceError as exc:
-                if self.seal_after is not None and day > self.seal_after:
-                    self.sealed.append({"symbol": symbol, "date": day.isoformat(), "detail": str(exc)})
-                    continue
-                raise
+            bars.append(_classify_bar(row))
         return tuple(bars)
 
     def fetch_events(self, symbol: str, start: date, end: date):
@@ -199,7 +205,13 @@ class EodhdSource(_Adapter):
         cal = _calendar()
         divs: list[Dividend] = []
         for row in rows:
-            ex = date.fromisoformat(row["date"])
+            try:
+                ex = date.fromisoformat(row["date"])
+            except (KeyError, TypeError, ValueError):
+                ex = None
+            if ex is None or ex > self.cutoff:
+                self._later_bucket(symbol)["dividends"].append(row)
+                continue
             if not start <= ex <= end:
                 raise SourceError(f"{symbol}: a dividend date is outside the requested range")
             if not cal.is_session_day(ex):
@@ -227,7 +239,13 @@ class EodhdSource(_Adapter):
         srows = json.loads(self._get(surl).decode("utf-8"))
         splits: list[Split] = []
         for row in srows:
-            ex = date.fromisoformat(row["date"])
+            try:
+                ex = date.fromisoformat(row["date"])
+            except (KeyError, TypeError, ValueError):
+                ex = None
+            if ex is None or ex > self.cutoff:
+                self._later_bucket(symbol)["splits"].append(row)
+                continue
             if not start <= ex <= end:
                 raise SourceError(f"{symbol}: a split date is outside the requested range")
             if not cal.is_session_day(ex):

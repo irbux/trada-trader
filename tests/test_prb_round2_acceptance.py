@@ -1,10 +1,6 @@
-"""PR B round 2: acceptance field evidence, blocking, the owner-acceptance handoff and
-the physically bounded train-1 snapshot (re-review findings 2, 3, 5; SME 2, 6, 7).
-
-Each test fails on the restored step-5 code (93c79c5): the old check used the fee
-schedule as field evidence, took coverage from observed rows, returned success with
-visible issues, and the old snapshot copied the full generation to a generation-id path
-without an acceptance receipt or a numbered vintage.
+"""PR B: acceptance field evidence, blocking, and the self-checking snapshot (addendum
+items 4, 6, 8). fetch check is a preview; fetch snapshot runs every check on exactly the
+bounded train-1 rows in the same process and writes only when every check passes.
 """
 
 from __future__ import annotations
@@ -22,16 +18,16 @@ from tests.test_review_round5_research import (
 CAL = calendar()
 
 
-def test_f2_fee_document_as_field_evidence_fails(tmp_path, monkeypatch, capsys):
+def test_fee_document_as_field_evidence_fails(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
-    _field_evidence(research, p, fee=True)  # the fee schedule is not price evidence
+    _field_evidence(research, p, fee=True)
     assert trada_fetch.main("bars", source_obj=src) == 0
     capsys.readouterr()
     assert trada_fetch.main("check", source_obj=src) == 64
-    assert not (research / "acceptance" / "current" / "report.json").exists()
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
 
 
-def test_f2_missing_field_fails(tmp_path, monkeypatch, capsys):
+def test_missing_field_fails(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
     _field_evidence(research, p, drop="close")
     assert trada_fetch.main("bars", source_obj=src) == 0
@@ -39,16 +35,15 @@ def test_f2_missing_field_fails(tmp_path, monkeypatch, capsys):
     assert trada_fetch.main("check", source_obj=src) == 64
 
 
-def test_f2_coverage_starting_after_the_registered_start_fails(tmp_path, monkeypatch, capsys):
+def test_coverage_starting_after_the_registered_start_fails(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
-    _field_evidence(research, p, range_start="2005-02-01")  # short of 2005-01-03
+    _field_evidence(research, p, range_start="2005-02-01")
     assert trada_fetch.main("bars", source_obj=src) == 0
     capsys.readouterr()
     assert trada_fetch.main("check", source_obj=src) == 64
 
 
-def test_f2_short_undocumented_delivery_fails(tmp_path, monkeypatch, capsys):
-    # A two-session single-instrument delivery is short of the registered span/universe.
+def test_short_undocumented_delivery_fails(tmp_path, monkeypatch, capsys):
     repo, research = _fetch_env(tmp_path, monkeypatch)
     from trada.prereg import load_registration
     p = load_registration(repo / "prereg" / "base-trend-001.toml")
@@ -59,44 +54,44 @@ def test_f2_short_undocumented_delivery_fails(tmp_path, monkeypatch, capsys):
     assert trada_fetch.main("check", source_obj=src) == 64
 
 
-def test_f2_unresolved_visible_flag_fails(tmp_path, monkeypatch, capsys):
-    # A return flag inside the train-1 range with no resolution blocks the acceptance.
+def test_unresolved_visible_flag_fails(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch, spike_day=date(2006, 1, 10))
     assert trada_fetch.main("bars", source_obj=src) == 0
     capsys.readouterr()
     assert trada_fetch.main("check", source_obj=src) == 64
-    assert not (research / "acceptance" / "current" / "report.json").exists()
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
 
 
-def test_f2_later_issue_is_sealed_and_does_not_block_train1(tmp_path, monkeypatch, capsys):
+def test_later_issue_does_not_block_train1(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch, spike_day=date(2011, 3, 1))
     assert trada_fetch.main("bars", source_obj=src) == 0
     assert trada_fetch.main("check", source_obj=src) == 0
     out = capsys.readouterr().out
-    report = json.loads((research / "acceptance" / "current" / "report.json").read_text())
-    assert report["passing"] is True
-    assert all(i["day"] is None or i["day"] <= "2011-02-01" for i in report["visible_issues"])
-    assert "2011-03-01" not in out  # later detail is not printed
+    assert "2011-03-01" not in out  # later detail is never printed
 
 
-def test_f3_snapshot_refuses_without_a_passing_report(tmp_path, monkeypatch, capsys):
+def test_snapshot_runs_its_own_checks_without_a_prior_check(tmp_path, monkeypatch, capsys):
+    # item 4: acceptance never depends on an earlier report file.
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
     assert trada_fetch.main("bars", source_obj=src) == 0
     capsys.readouterr()
-    # No fetch check: the owner acceptance refuses (finding 3).
-    assert trada_fetch.main("snapshot", source_obj=src) == 64
-    assert not (research / "snapshots").exists() or not list((research / "snapshots").iterdir())
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    assert (research / "snapshots" / "vintage-1" / "manifest.json").is_file()
 
 
-def test_f3_snapshot_binds_the_numbered_vintage_and_receipt(tmp_path, monkeypatch, capsys):
+def test_snapshot_binds_the_numbered_vintage_and_receipt(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
     assert trada_fetch.main("bars", source_obj=src) == 0
-    assert trada_fetch.main("check", source_obj=src) == 0
     assert trada_fetch.main("snapshot", source_obj=src) == 0
     out = capsys.readouterr().out
-    assert (research / "snapshots" / "vintage-1" / "manifest.json").is_file()
-    assert (research / "acceptance" / "vintage-1" / "report.json").is_file()
+    snap = research / "snapshots" / "vintage-1"
+    assert (snap / "manifest.json").is_file()
+    assert (snap / "report.json").is_file()
     assert "predecessor = 0" in out and 'scope = "train-1"' in out
+    report = json.loads((snap / "report.json").read_text())
+    assert report["passing"] is True and report["snapshot_digest"]
+    assert report["field_evidence"]["close_form"]
     ledger = Ledger(research, FixedClock(NOW))
     accepted = [r for r in ledger.records() if r["type"] == "vintage_accepted"]
     assert accepted and accepted[-1]["data"]["number"] == 1
@@ -104,19 +99,16 @@ def test_f3_snapshot_binds_the_numbered_vintage_and_receipt(tmp_path, monkeypatc
     assert accepted[-1]["data"]["snapshot_digest"] and accepted[-1]["data"]["acceptance_report_digest"]
 
 
-def test_f5_train1_snapshot_is_physically_bounded(tmp_path, monkeypatch, capsys):
-    # The generation holds later rows; the accepted train-1 snapshot must not (finding 5).
+def test_train1_snapshot_is_physically_bounded_and_readonly(tmp_path, monkeypatch, capsys):
+    import csv
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch, spike_day=date(2011, 3, 1))
     assert trada_fetch.main("bars", source_obj=src) == 0
-    assert trada_fetch.main("check", source_obj=src) == 0
     assert trada_fetch.main("snapshot", source_obj=src) == 0
     capsys.readouterr()
     snap = research / "snapshots" / "vintage-1"
     manifest = json.loads((snap / "manifest.json").read_text())
     assert manifest["scope"] == "train-1" and manifest["cutoff_session"] == "2011-02-01"
-    import csv
     for path in (snap / "bars").glob("*.csv"):
         with path.open(newline="") as handle:
             assert all(row["date"] <= "2011-02-01" for row in csv.DictReader(handle))
-    # The snapshot files are read-only.
-    assert all((p.stat().st_mode & 0o222) == 0 for p in snap.rglob("*") if p.is_file())
+    assert all((f.stat().st_mode & 0o222) == 0 for f in snap.rglob("*") if f.is_file())

@@ -8,7 +8,6 @@ physically bounded, verified training input: later rows are never materialized.
 
 from __future__ import annotations
 
-import csv
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -19,8 +18,7 @@ from trada.backtest.benchmark import run_benchmark
 from trada.backtest.engine import VALID_PAIRS, BacktestError, RunSpec, run_backtest
 from trada.backtest.report import build_report
 from trada.config import Limits, TradaConfig
-from trada.data.bars import Bar, History, total_return_series
-from trada.data.cache import BAR_COLUMNS, EVENT_COLUMNS, row_to_bar, rows_to_events
+from trada.data.bars import History, total_return_series
 from trada.data.calendar import ExchangeCalendar, load_calendar
 from trada.data.quality import Resolution, run_quality_checks
 from trada.data.synthetic import build_synthetic_history, load_fixture
@@ -158,55 +156,15 @@ def run_synthetic_all(prereg: Prereg, limits: Limits, sizing, calendar: Exchange
     return {"selection": selection, "stress_report": stress_report}
 
 
-def read_snapshot(snapshot_dir: Path, calendar: ExchangeCalendar, *, cutoff: date,
-                  files: list[dict] | None = None) -> History:
-    """Read a frozen research snapshot into a History, physically restricted to rows
-    up to ``cutoff`` (A.11 / T77). Later rows are never materialized. ``files`` is the
-    verified manifest file set from the guard; without it the manifest is read."""
-    import json
-    if files is None:
-        manifest = json.loads((snapshot_dir / "manifest.json").read_text("utf-8"))
-        files = manifest["files"]
-    cutoff_text = cutoff.isoformat()
-    bars: dict[str, tuple[Bar, ...]] = {}
-    dividends: dict[str, tuple] = {}
-    splits: dict[str, tuple] = {}
-    terminations: dict[str, Any] = {}
-    for entry in files:
-        symbol, kind = entry["symbol"], entry["kind"]
-        path = snapshot_dir / kind / f"{symbol}.csv"
-        columns = BAR_COLUMNS if kind == "bars" else EVENT_COLUMNS
-        with path.open(newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            if tuple(reader.fieldnames or ()) != columns:
-                raise BacktestError(f"{symbol} {kind}: wrong columns")
-            if kind == "bars":
-                kept = tuple(row_to_bar(r) for r in reader if r["date"] <= cutoff_text)
-                bars[symbol] = kept
-            else:
-                kept_rows = [r for r in reader if r["ex_date"] <= cutoff_text]
-                divs, spl, terms = rows_to_events(symbol, kept_rows)
-                dividends[symbol] = divs
-                splits[symbol] = spl
-                if terms:
-                    terminations[symbol] = terms[0]
-    start = min((b[0].day for b in bars.values() if b), default=cutoff)
-    return History(calendar=calendar, start=start, bars=bars, dividends=dividends,
-                   splits=splits, terminations=terminations)
-
-
 def run_real_window(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
-                    snapshot_dir: Path, *, variant: int = 1,
-                    resolutions: tuple[Resolution, ...] = (),
-                    files: list[dict] | None = None,
-                    history: History | None = None) -> dict[str, Any]:
+                    *, history: History, variant: int = 1) -> dict[str, Any]:
     """The first training window only, the pair (1, 0), rows up to 2011-02-01.
-    ``history`` is the guard's verified, bounded input (R-8); when given, no file is
-    opened again. Without it the snapshot is read (used by direct tests)."""
-    if history is None:
-        history = read_snapshot(snapshot_dir, calendar, cutoff=TRAIN_CUTOFF, files=files)
-    _quality(history, prereg, required_start=prereg.history_start, required_end=TRAIN_CUTOFF,
-             resolutions=resolutions)
+
+    ``history`` is the guard's verified, bounded input, built once from the hashed
+    snapshot bytes (item 5, R-8). The runner never opens a snapshot; the guard is the
+    one quality gate and it ran before any run_started record. The engine keeps its own
+    event stops as the final defense.
+    """
     params = prereg.variant_params(variant)
     spec = RunSpec(TRAIN_START, TRAIN_CUTOFF, _param_schedule(calendar, TRAIN_START, params), (1, 0))
     result = run_backtest(history, prereg, limits, sizing, spec)

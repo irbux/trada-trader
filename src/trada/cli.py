@@ -297,6 +297,22 @@ def _parse_pair(text: str) -> tuple[int, int]:
         raise UsageError("--pair must be two integers") from exc
 
 
+def _record_refused_real_run(research_dir: str | None, reason: str) -> None:
+    """When the ledger is available, record a refused real-run request as failed without
+    a score (item 14). The record is a terminal record of its own, with no start."""
+    if not research_dir:
+        return
+    from trada.clock import SystemClock
+    from trada.research.ledger import Ledger
+    try:
+        ledger = Ledger(research_dir, SystemClock())
+        ok, _ = ledger.verify()
+        if ok:
+            ledger.append("run_failed", {"refused": True, "sequence": None, "error": reason})
+    except Exception:
+        pass
+
+
 def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_config,
                   package_dir, window, pair, snapshot_digest, guard=None) -> dict:
     from trada.research.guard import settings_digest, source_tree_digest
@@ -311,8 +327,9 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "approval_sha256": approval.sha256,
         "build_sha256": build.sha256,
         "registration_commit": approval.proposal_commit,
-        "approval_commit": guard.approval_commit if guard is not None else None,
         "code_commit": build.code_commit,
+        # The run identity records TRADA_CODE_COMMIT of the image (item 3).
+        "image_code_commit": os.environ.get("TRADA_CODE_COMMIT") or "unknown",
         "strategy": dict(prereg.raw["strategy"]),
         "grid_order": [list(g) for g in prereg.grid_order],
         "window": window,
@@ -415,23 +432,24 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         return ExitCode.OK
 
     # Real data: only train-1 and the pair (1, 0), through the guard. No date overrides.
+    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
     if pair != (1, 0):
         _err("refused: real data allows only the pair (1, 0)")
+        _record_refused_real_run(research_dir, "real data allows only the pair (1, 0)")
         return ExitCode.USAGE
     if args.start or args.end:
         _err("refused: real data takes no date options; the window is registered")
+        _record_refused_real_run(research_dir, "real data takes no date options")
         return ExitCode.USAGE
-    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
     if not research_dir:
         _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
         return ExitCode.USAGE
     import trada.research.guard as guard
     import trada as _trada
     package_dir = Path(_trada.__file__).resolve().parent
-    # R-1: the checkout is the one fixed container path; the registration and
-    # authorizations come from that verified checkout, not a separate argument.
-    checkout = guard.CHECKOUT
-    prereg_dir = checkout / "prereg"
+    # The registration and authorizations come from the --prereg folder. The addendum
+    # removes the fixed checkout path and the git proofs; the guard binds the hashes.
+    prereg_dir = Path(args.prereg).resolve().parent
     result = guard.authorize_real_run(prereg_dir=prereg_dir,
                                       limits=limits, sizing_config=config.sizing,
                                       allowed_symbols=limits.allowed_symbols, calendar=calendar,
@@ -440,13 +458,14 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     if not result.ok:
         for error in result.errors:
             _err(f"guard: {error}")
+        # A refused real-run request is recorded as failed without a score (item 14).
+        _record_refused_real_run(research_dir, "; ".join(result.errors))
         return ExitCode.USAGE
     # The guard authorized the run: use the inputs it verified, parsed once (R3, R-8).
     prereg = result.registration
     vintage = result.vintage
     approval = result.approval
     build = result.build
-    resolutions = result.resolutions
     identity = _run_identity(prereg, approval, build, vintage, calendar, limits, config.sizing,
                              package_dir, args.window, pair, vintage.snapshot_digest, guard=result)
     from trada.clock import SystemClock
@@ -469,9 +488,8 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         seq = started["seq"]
         reports_dir = Path(research_dir) / "reports" / str(seq)
         try:
-            report, outcome = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir,
-                                                     variant=variant, resolutions=resolutions,
-                                                     history=result.history)
+            report, outcome = runner.run_real_window(prereg, limits, sizing, calendar,
+                                                     history=result.history, variant=variant)
             outcomes.append(outcome)
             report["identity"] = run_identity
             report["vintage"] = vintage.number
@@ -533,15 +551,25 @@ def cmd_research(args: argparse.Namespace) -> int:
         # A.11 / Q1: the ledger is initialized only after the reviewed build (commit 3)
         # is committed. A registration alone is not enough (finding 1 / SME 6).
         from trada.research.guard import check_fetch_authorization
-        from trada.config import SizingConfig, load_limits
+        from trada.config import SizingConfig, load_config, load_limits
         import trada as _trada
-        prereg_dir = prereg_path.parent
+        prereg_dir = prereg_path.resolve().parent
         repo = prereg_dir.parent
-        limits, _ = load_limits(repo / "config" / "limits.toml")
-        sizing = SizingConfig(prereg.sizing.headroom, prereg.sizing.rebalance_band,
-                              prereg.sizing.min_order_notional_usd, prereg.sizing.share_mode,
-                              prereg.sizing.quantity_step)
-        errors = check_fetch_authorization(repo_dir=repo, prereg_dir=prereg_dir,
+        # The effective settings come from the operative config, not the registration
+        # (review 7 / SME 11). The same approved inputs gate init, fetch and the run.
+        try:
+            config = load_config(repo / "config" / "trada.toml")
+            limits, _ = load_limits(config.limits_path)
+            if config.sizing is not None:
+                sizing = config.sizing
+            else:
+                sizing = SizingConfig(prereg.sizing.headroom, prereg.sizing.rebalance_band,
+                                      prereg.sizing.min_order_notional_usd, prereg.sizing.share_mode,
+                                      prereg.sizing.quantity_step)
+        except Exception as exc:
+            _err(f"research init: the operative config is missing or invalid: {exc}")
+            return ExitCode.USAGE
+        errors = check_fetch_authorization(prereg_dir=prereg_dir,
                                            research_dir=research_dir,
                                            package_dir=Path(_trada.__file__).resolve().parent,
                                            limits=limits, sizing_config=sizing,
