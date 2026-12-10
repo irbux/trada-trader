@@ -340,22 +340,30 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     fees = prereg.fees
     symbols = prereg.symbols
     max_lookback = _run_spec_lookback(prereg)
-    if spec.initial_state is None:
-        # T14 applies before scoring: the common warm-up ends at a month-end close,
-        # counting closes up to and including it. The first scored session must be
-        # the next session or later, so no warm-up session is scored (A.6, T14, W1).
-        warmup_end = _warmup_end(calendar, history.start, max_lookback)
-        first_eligible = calendar.session_after(warmup_end) if warmup_end is not None else None
-        if first_eligible is None or spec.start < first_eligible:
-            raise BacktestError(
-                f"the scored window starts before the common warm-up ends: start {spec.start}, "
-                f"first eligible session {first_eligible} (T14)")
+    # T14 applies to every run, with or without a supplied state: the common warm-up
+    # ends at a month-end close, counting closes up to and including it. The first
+    # scored session must be the next session or later, so no warm-up session is scored
+    # (A.6, T14, W1, F-3).
+    warmup_end = _warmup_end(calendar, history.start, max_lookback)
+    first_eligible = calendar.session_after(warmup_end) if warmup_end is not None else None
+    if first_eligible is None or spec.start < first_eligible:
+        raise BacktestError(
+            f"the scored window starts before the common warm-up ends: start {spec.start}, "
+            f"first eligible session {first_eligible} (T14)")
     targets = _decision_targets(history, prereg, spec, max_lookback)
     # After the eligibility check passes, an empty target schedule is a valid window
     # that ends before its first monthly rebalance: the book stays in cash (T15, X1).
 
     if spec.initial_state is not None:
         state = spec.initial_state
+        # A supplied or restored state is a continuation: its as-of session must be the
+        # last session before the window start. A state dated earlier or later is not a
+        # valid continuation (F-3).
+        prior_session = calendar.session_before(spec.start)
+        if state.as_of != prior_session:
+            raise BacktestError(
+                f"the supplied book state is dated {state.as_of}, not the session before the "
+                f"window start {spec.start} ({prior_session}); it is not a valid continuation (F-3)")
     else:
         state = BookState(as_of=calendar.session_before(spec.start) or spec.start,
                           cash=prereg.initial_equity_usd, positions={},

@@ -47,13 +47,13 @@ def test_f1_dividend_notice_beyond_calendar_never_posts():
     # A dividend whose notice is beyond the calendar's last session never posts in the
     # run; it does not fall back to the historical ex-date (R6/R7, SME4, Q-A).
     FIXED.weights = {}
-    days = CAL.sessions_between(date(2027, 12, 20), date(2027, 12, 31))
+    days = CAL.sessions_between(date(2027, 11, 1), date(2027, 12, 31))
     bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
     div = Dividend("AAA", date(2027, 12, 27), D(10), pay_date=date(2027, 12, 30),
                    announced_on=date(2028, 1, 3), evidence_kind="date_only")
     hist = History(calendar=CAL, start=days[0], bars={"AAA": bars}, dividends={"AAA": (div,)})
     p = make_prereg()
-    initial = BookState(as_of=date(2027, 12, 23), cash=D(0), positions={"AAA": D(1)},
+    initial = BookState(as_of=date(2027, 12, 17), cash=D(0), positions={"AAA": D(1)},
                         prior_close_equity=D(100), peak_equity=D(100))
     result = run_backtest(hist, p, make_limits(), p.sizing,
                           RunSpec(date(2027, 12, 20), date(2027, 12, 31), SCHED, (1, 0), initial))
@@ -83,7 +83,7 @@ def test_f1_settlement_notice_beyond_calendar_keeps_the_residual():
     # A settlement notice beyond the calendar never posts; the residual stays in the
     # position as shares to the end, with no ex-date fallback (Q-A, R6/R7).
     FIXED.weights = {}
-    days = CAL.sessions_between(date(2027, 12, 20), date(2027, 12, 31))
+    days = CAL.sessions_between(date(2027, 11, 1), date(2027, 12, 31))
     bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
     split = Split("AAA", date(2027, 12, 27), D(1), D(4), announced_on=date(2027, 12, 10),
                   evidence_kind="date_only", cash_in_lieu=True,
@@ -91,7 +91,7 @@ def test_f1_settlement_notice_beyond_calendar_keeps_the_residual():
                   cash_in_lieu_announced_on=date(2028, 1, 3), cash_in_lieu_evidence_kind="date_only")
     hist = History(calendar=CAL, start=days[0], bars={"AAA": bars}, splits={"AAA": (split,)})
     p = make_prereg()
-    initial = BookState(as_of=date(2027, 12, 23), cash=D(0), positions={"AAA": D(3)},
+    initial = BookState(as_of=date(2027, 12, 17), cash=D(0), positions={"AAA": D(3)},
                         prior_close_equity=D(300), peak_equity=D(300))
     result = run_backtest(hist, p, make_limits(), _whole(p),
                           RunSpec(date(2027, 12, 20), date(2027, 12, 31), SCHED, (1, 0), initial))
@@ -376,17 +376,19 @@ def test_f8_all_variants_json_is_one_object(tmp_path, capsys):
 def test_f10_termination_retires_the_position_and_triggers_the_loss():
     # 200 cash + 1 share at 100, proceeds rate 80: equity 280 at the termination close
     # and a 6.67% daily loss triggers the kill; the position is retired (SME2, Q-C).
-    FIXED.weights = {}
-    days = CAL.sessions_between(date(2005, 2, 1), date(2005, 2, 4))
+    # The target holds the carried share so the warm-up-prefix decision does not sell it
+    # before the termination (F-3 fixture).
+    FIXED.weights = {"AAA": D("0.3333333333333333333333333333")}
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 4))
     term_day = date(2005, 2, 2)
     bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days if d <= term_day)
     hist = History(calendar=CAL, start=days[0], bars={"AAA": bars},
                    terminations={"AAA": Termination("AAA", term_day, D(80))})
     p = make_prereg()
-    initial = BookState(as_of=date(2005, 2, 1), cash=D(200), positions={"AAA": D(1)},
+    initial = BookState(as_of=date(2005, 1, 31), cash=D(200), positions={"AAA": D(1)},
                         prior_close_equity=D(300), peak_equity=D(300))
     result = run_backtest(hist, p, make_limits(), p.sizing,
-                          RunSpec(days[0], days[-1], SCHED, (1, 0), initial))
+                          RunSpec(date(2005, 2, 1), date(2005, 2, 4), SCHED, (1, 0), initial))
     trigger = next(d for d in result.days if d.day == term_day)
     assert trigger.equity == D(280)
     assert result.first_kill is not None and result.first_kill.rule in ("A1", "daily_loss_limit")
@@ -396,17 +398,17 @@ def test_f10_termination_retires_the_position_and_triggers_the_loss():
 
 def test_f10_termination_without_proceeds_stops():
     FIXED.weights = {}
-    days = CAL.sessions_between(date(2005, 2, 1), date(2005, 2, 4))
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 4))
     term_day = date(2005, 2, 2)
     bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days if d <= term_day)
     hist = History(calendar=CAL, start=days[0], bars={"AAA": bars},
                    terminations={"AAA": Termination("AAA", term_day, None)})
     p = make_prereg()
-    initial = BookState(as_of=date(2005, 2, 1), cash=D(200), positions={"AAA": D(1)},
+    initial = BookState(as_of=date(2005, 1, 31), cash=D(200), positions={"AAA": D(1)},
                         prior_close_equity=D(300), peak_equity=D(300))
     with pytest.raises(BacktestError):
         run_backtest(hist, p, make_limits(), p.sizing,
-                     RunSpec(days[0], days[-1], SCHED, (1, 0), initial))
+                     RunSpec(date(2005, 2, 1), date(2005, 2, 4), SCHED, (1, 0), initial))
 
 
 def test_f10_negative_liquidation_rate_rejected():

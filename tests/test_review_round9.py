@@ -119,7 +119,7 @@ def test_w4_four_buy_fee_allocations_are_never_negative():
 # --- W5: the held-part claim rounds once, after multiplying the numerator ---------
 
 def _w5_history():
-    days = CAL.sessions_between(date(2005, 2, 3), date(2005, 2, 15))
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 15))
     bars = tuple(regular_bar(d, D(10), D(10), D(10), D(10)) for d in days)
     return History(calendar=CAL, start=days[0], bars={"AAA": bars, "SPY": bars})
 
@@ -135,7 +135,7 @@ def test_w5_engine_held_part_claim_rounds_once():
     ent = Entitlement("AAA", D("0.17"), date(2005, 2, 2), date(2005, 2, 10), notice,
                       kind="cash_in_lieu", residual_qty=D("1.5"), frozen_residual=D("0.75"),
                       rate=D("0.22"))
-    initial = BookState(as_of=date(2005, 2, 4), cash=D(295), positions={"AAA": D("0.5")},
+    initial = BookState(as_of=date(2005, 2, 3), cash=D(295), positions={"AAA": D("0.5")},
                         prior_close_equity=D(300), peak_equity=D(300), deferred=(ent,))
     result = run_backtest(hist, p, make_limits(), p.sizing,
                           RunSpec(date(2005, 2, 4), notice,
