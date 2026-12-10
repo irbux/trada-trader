@@ -115,7 +115,7 @@ def test_r18_s14_runner_applies_a_reviewed_resolution():
     for d in days:
         if d == date(2005, 2, 2):
             price = D(300)  # one close-to-close return flag (check 3)
-        bars.append(regular_bar(d, price, price, price, price))
+        bars.append(regular_bar(d, price, price, price, price, D(1000), price))
         price += D("0.01")  # a small drift avoids an equal-closes run
     hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars)})
     rep = run_quality_checks(hist, p.quality, required_start=days[0], required_end=days[-1],

@@ -344,6 +344,7 @@ class PinnedReader:
         self.manifest = manifest
         self._bars: dict[str, tuple[Bar, ...]] = {}
         self._events: dict[str, tuple[tuple[Dividend, ...], tuple[Split, ...], tuple[Termination, ...]]] = {}
+        cutoff = manifest.get("cutoff_session")
         for entry in manifest["files"]:
             symbol, kind = entry["symbol"], entry["kind"]
             path = self.gen / kind / f"{symbol}.csv"
@@ -360,19 +361,19 @@ class PinnedReader:
                 content = event_content_digest(rows, columns)
             if content != entry["content_digest"]:
                 raise CacheError(f"{symbol} {kind}: content digest does not match")
+            # Convert only the training partition (ruling L-7). In an older-format file
+            # that mixes rows, later rows stay unread and unconverted; their content
+            # (malformed or not) never reaches a quality check or an output.
+            date_key = "date" if kind == "bars" else "ex_date"
+            train = [r for r in rows
+                     if r.get(date_key) and (cutoff is None or r[date_key] <= cutoff)]
             if kind == "bars":
-                self._bars[symbol] = tuple(row_to_bar(r) for r in rows)
+                self._bars[symbol] = tuple(row_to_bar(r) for r in train)
             else:
-                self._events[symbol] = rows_to_events(symbol, rows)
-        # Later-session rows stay in the cache unread (item 11). Verify only the raw
-        # file digest; never parse, check or print their content.
-        self._later: dict[str, bytes] = {}
-        for entry in manifest.get("later_files", []):
-            symbol = entry["symbol"]
-            raw = (self.gen / "later" / f"{symbol}.json").read_bytes()
-            if sha256_hex(raw) != entry["sha256"]:
-                raise CacheError(f"{symbol} later: file digest does not match")
-            self._later[symbol] = raw
+                self._events[symbol] = rows_to_events(symbol, train)
+        # The training reader never opens or hashes the later files (ruling L-7). They
+        # stay in the cache raw and unread; their content cannot change acceptance or
+        # any training output. The manifest records their digests for the fetcher only.
 
     def symbols(self) -> tuple[str, ...]:
         return tuple(sorted(self._bars))

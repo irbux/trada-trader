@@ -51,9 +51,6 @@ class Resolution:
     reviewer: str
     replacement_digest: str
     author: str = ""
-    # The inline replacement event row in cache row format (Q-A). A factual correction
-    # supplies the corrected record; it is applied only when a vintage is accepted.
-    replacement: Mapping[str, str] | None = None
 
     def valid(self) -> bool:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
@@ -65,10 +62,12 @@ class CorrectionError(ValueError):
     """A correction lacks evidence, applicability or a valid replacement."""
 
 
-def verify_issuer_evidence(independent_source: str, acceptance_dir) -> dict[str, str]:
+def verify_issuer_evidence(independent_source: str, acceptance_dir, *,
+                           vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None) -> dict[str, str]:
     """The independent source names a dated issuer document and a saved copy. Verify
     the date (not pending) and the SHA-256 of the saved copy under acceptance/ (R-4).
-    Shared by the fetch correction path and the guard so both bind the same evidence."""
+    The source must not be the data vendor itself (its host) or the fee document
+    (ruling L-4). Shared by the fetch path and the guard so both bind the same evidence."""
     import re
     from pathlib import Path
     from trada.canonical import sha256_hex
@@ -79,6 +78,11 @@ def verify_issuer_evidence(independent_source: str, acceptance_dir) -> dict[str,
     # (review 1). A scheme separator marks an address; a bare word is not one.
     if "://" not in independent_source:
         raise CorrectionError("the issuer evidence has no source address")
+    # The data vendor cannot confirm its own flagged price (ruling L-4, review 4 / SME 4).
+    m = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://([^/\s]+)", independent_source)
+    host = m.group(1).lower().split(":")[0] if m else ""
+    if host and host in {h.lower() for h in vendor_hosts}:
+        raise CorrectionError("the issuer evidence is the data vendor itself, not an independent source")
     dates = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", independent_source)
     if not dates:
         raise CorrectionError("the issuer evidence has no retrieval date")
@@ -91,24 +95,40 @@ def verify_issuer_evidence(independent_source: str, acceptance_dir) -> dict[str,
     if not shas:
         raise CorrectionError("the issuer evidence has no saved-copy SHA-256")
     for sha in shas:
+        if fee_sha256 is not None and sha == fee_sha256:
+            raise CorrectionError("the issuer evidence is the fee document, not price evidence")
         copy = acceptance_dir / f"{sha}.txt"
         if not copy.is_file() or sha256_hex(copy.read_bytes()) != sha:
             raise CorrectionError("the issuer saved copy is missing or its digest differs")
     return {"date": dates[0], "sha256": shas[0]}
 
 
-def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff):
+def _confirm_kind(issue: "QualityIssue") -> str | None:
+    """The three confirmable observation types of items 7 and 13 (ruling L-4): a large
+    move, a large dividend, or repeated equal closes. A no-eligible-price observation
+    is not confirmable. A dividend binds its event row; the others bind the price bar."""
+    if issue.detail.startswith("dividend above"):
+        return "dividend"
+    if issue.detail.startswith("close-to-close change") or "equal closes in a row" in issue.detail:
+        return "bar"
+    return None
+
+
+def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff,
+                         vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None):
     """Verify the committed confirmations (items 7, 13). Return (verified, errors).
 
     The only kind PR B applies is ``confirm_reported_value`` for an existing check-3
-    flag. Any other kind is an error and stops the check. A confirmation needs the
-    symbol-aware affected-record digest, the replacement digest of the unchanged
-    record, an independent source with a verified saved copy and a real date, and a
-    reviewer who is not the author. A confirmation that matches no flag has no effect;
-    one that matches a flag but fails verification stops the check, so the flag stays
-    blocking. Only verified, applicable confirmations are returned for clearing.
+    flag of a confirmable observation type. Any other kind is an error and stops the
+    check. A confirmation needs the symbol-aware affected-record digest, the replacement
+    digest of the unchanged record (the event row for a dividend, the price bar otherwise),
+    an independent source that is not the data vendor or the fee document, a verified
+    saved copy and a real date, and a reviewer who is not the author. A confirmation that
+    matches no flag has no effect; one that matches a flag but fails verification stops
+    the check, so the flag stays blocking. Only verified confirmations are returned.
     """
-    from trada.data.cache import bar_to_row, bar_content_digest
+    from trada.data.cache import (bar_to_row, bar_content_digest, event_content_digest,
+                                  events_to_rows)
     flags = {i.record_digest: i for i in report.issues
              if i.is_flag and i.check in _CONFIRM_CLEARABLE}
     verified: list = []
@@ -126,15 +146,31 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
         if issue.day is None or issue.day > cutoff:
             errors.append(f"resolution {res.record_digest}: a session after the cutoff")
             continue
+        kind = _confirm_kind(issue)
+        if kind is None:
+            errors.append(f"resolution {res.record_digest}: this observation is not confirmable in PR B")
+            continue
         try:
-            verify_issuer_evidence(res.independent_source, acceptance_dir)
+            verify_issuer_evidence(res.independent_source, acceptance_dir,
+                                   vendor_hosts=vendor_hosts, fee_sha256=fee_sha256)
         except CorrectionError as exc:
             errors.append(f"resolution {res.record_digest}: {exc}")
             continue
-        bar = history.bar_on(issue.symbol, issue.day)
-        if bar is None or bar_content_digest([bar_to_row(bar)]) != res.replacement_digest:
-            errors.append(f"resolution {res.record_digest}: replacement digest differs from the unchanged record")
-            continue
+        if kind == "dividend":
+            # Bind the unchanged event row, every field including the payment date
+            # (ruling L-4, review 5 / SME 4). A changed record leaves the flag blocking.
+            day_divs = tuple(d for d in history.dividends.get(issue.symbol, ())
+                             if d.ex_date == issue.day)
+            if not day_divs or not any(
+                    event_content_digest(events_to_rows((d,), (), ())) == res.replacement_digest
+                    for d in day_divs):
+                errors.append(f"resolution {res.record_digest}: replacement digest differs from the unchanged event row")
+                continue
+        else:
+            bar = history.bar_on(issue.symbol, issue.day)
+            if bar is None or bar_content_digest([bar_to_row(bar)]) != res.replacement_digest:
+                errors.append(f"resolution {res.record_digest}: replacement digest differs from the unchanged record")
+                continue
         verified.append(res)
     return tuple(verified), errors
 
@@ -334,44 +370,54 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
             issues.append(_issue(6, symbol, day,
                                  "missing vendor adjusted close for the event comparison",
                                  is_flag=False))
-    regular = [b for b in bars if b.close is not None and b.vendor_adj_close is not None]
-    if len(regular) < 2:
+    if len(valid) < 2:
         # The required adjusted series is absent: with events present the check
         # cannot silently pass (S14).
         if (dividends or splits) and not any(b.vendor_adj_close is not None for b in bars):
             issues.append(_issue(6, symbol, None,
                                  "missing vendor adjusted series for the adjustment check", is_flag=False))
         return
-    # Build a forward adjusted close from the raw data and the events.
-    adj: list[Decimal] = [regular[0].close]
-    for prev, bar in zip(regular, regular[1:]):
+    # Build a forward adjusted close from the raw data and the events over every valid
+    # close, so the period endpoints are the actual first and last valid closes (L-3).
+    adj: list[Decimal] = [valid[0].close]
+    for prev, bar in zip(valid, valid[1:]):
         factor = split_factor_on(splits, bar.day)
         dist = distribution_per_old_share(dividends, splits, bar.day)
         adj.append(adj[-1] * (factor * bar.close + dist) / prev.close)
-    for i in range(1, len(regular)):
-        bar = regular[i]
-        if bar.day in event_days:
+    for i in range(1, len(valid)):
+        bar = valid[i]
+        if (bar.day in event_days and bar.vendor_adj_close is not None
+                and valid[i - 1].vendor_adj_close is not None):
             ours = adj[i] / adj[i - 1]
-            vendor = bar.vendor_adj_close / regular[i - 1].vendor_adj_close
+            vendor = bar.vendor_adj_close / valid[i - 1].vendor_adj_close
             if abs(ours - vendor) > th.adjustment_tolerance_event:
                 issues.append(_issue(6, symbol, bar.day,
                                      "local adjustment differs from the vendor", is_flag=False))
-    # Period checks: each calendar year and the full range.
-    def period_error(days: tuple[date, ...], tol: Decimal, check: int, label: str) -> None:
-        idx = [i for i, b in enumerate(regular) if b.day in days]
-        if len(idx) < 2:
+    # Period checks: each calendar year and the full range. Each comparison needs a
+    # usable vendor reference at the FIRST and the LAST valid close of the period. A
+    # missing reference is an error, not a silent pass (ruling L-3, review 3 / SME 3).
+    def period_error(days: tuple[date, ...], tol: Decimal, label: str) -> None:
+        idx = [i for i, b in enumerate(valid) if b.day in days]
+        if not idx:
             return
         first, last = idx[0], idx[-1]
+        if valid[first].vendor_adj_close is None or valid[last].vendor_adj_close is None:
+            issues.append(_issue(7, symbol, valid[last].day,
+                                 f"{label}: missing vendor adjusted close at the period boundary",
+                                 is_flag=False))
+            return
+        if first == last:
+            return
         ours = adj[last] / adj[first]
-        vendor = regular[last].vendor_adj_close / regular[first].vendor_adj_close
+        vendor = valid[last].vendor_adj_close / valid[first].vendor_adj_close
         if abs(ours - vendor) > tol:
-            issues.append(_issue(check, symbol, regular[last].day,
+            issues.append(_issue(7, symbol, valid[last].day,
                                  f"{label} adjustment differs from the vendor", is_flag=False))
-    years = sorted({b.day.year for b in regular})
+    years = sorted({b.day.year for b in valid})
     for year in years:
-        period_error(tuple(b.day for b in regular if b.day.year == year),
-                     th.adjustment_tolerance_year, 7, f"year {year}")
-    period_error(tuple(b.day for b in regular), th.adjustment_tolerance_full, 7, "full range")
+        period_error(tuple(b.day for b in valid if b.day.year == year),
+                     th.adjustment_tolerance_year, f"year {year}")
+    period_error(tuple(b.day for b in valid), th.adjustment_tolerance_full, "full range")
 
 
 def run_quality_checks(history: History, thresholds: QualityThresholds, *,

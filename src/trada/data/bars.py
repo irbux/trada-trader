@@ -51,6 +51,18 @@ def regular_bar(day: date, open_: Decimal, high: Decimal, low: Decimal, close: D
     return Bar(day, "regular", open_, high, low, close, volume, vendor_adj_close)
 
 
+def _known_by_close(action, decision_session: date, close_time) -> bool:
+    """A distribution enters the strategy signal at decision ``d`` only when its terms
+    are known by the close of ``d`` (A.8, ruling L-1). A notice dated before ``d``, or
+    timed before the close of ``d``, is known. A distribution with no notice date is
+    known at the close of its posting session (its ex-date, which is <= ``d`` here).
+    Once known, it stays in the series from its ex-date in every later view."""
+    if action.announced_on is None:
+        return True
+    return is_known_before_open(action.announced_on, action.evidence_kind,
+                                decision_session, action.announced_at, close_time)
+
+
 def total_return_series(bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
                         splits: tuple[Split, ...]) -> tuple[Decimal, ...]:
     """The forward total-return index (A.8). The index at t uses data up to t only.
@@ -165,6 +177,7 @@ class History:
         axis = self.calendar.sessions_between(self.start, decision_session)
         execution = for_session if for_session is not None else self.calendar.session_after(decision_session)
         anchor = self.calendar.anchor_session(execution) if execution is not None else None
+        close_d = self.calendar.close_time(decision_session)
         terminated = frozenset(s for s in chosen
                                if s in self.terminations and self.terminations[s].day <= decision_session)
         dates_by: dict[str, tuple[date, ...]] = {}
@@ -172,8 +185,13 @@ class History:
         returns: dict[str, tuple[Decimal, ...]] = {}
         for symbol in chosen:
             bars = tuple(b for b in self.bars.get(symbol, ()) if b.day <= decision_session)
-            divs = tuple(d for d in self.dividends.get(symbol, ()) if d.ex_date <= decision_session)
-            spl = tuple(x for x in self.splits.get(symbol, ()) if x.ex_date <= decision_session)
+            # The signal sees a distribution only when its terms are known by the close
+            # of the decision session (L-1). The benchmark and report index keep the
+            # full event terms (A.8); this gate is the strategy view only.
+            divs = tuple(d for d in self.dividends.get(symbol, ())
+                         if d.ex_date <= decision_session and _known_by_close(d, decision_session, close_d))
+            spl = tuple(x for x in self.splits.get(symbol, ())
+                        if x.ex_date <= decision_session and _known_by_close(x, decision_session, close_d))
             dates_by[symbol] = tuple(b.day for b in bars)
             closes[symbol] = tuple((b.close if b.close is not None else ZERO) for b in bars)
             returns[symbol] = total_return_series(bars, divs, spl)
