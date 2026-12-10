@@ -222,9 +222,12 @@ def _complete_scenario(tmp_path):
     (snap / "manifest.json").write_text(json.dumps(snap_manifest, sort_keys=True, indent=1), encoding="utf-8")
     snap_digest = hash_canonical({"generation_digest": snap_manifest["generation_digest"],
                                   "calendar_sha256": CAL.sha256})
-    # The acceptance report lives beside the snapshot (item 4).
+    # The acceptance report lives beside the snapshot (item 4). It names the approved
+    # registration the run uses (ruling L-5) and the data-vendor hosts (ruling L-4).
     acceptance = {"schema": "trada/acceptance/2", "passing": True, "scope": "train-1",
                   "vintage": 1, "snapshot_digest": snap_digest,
+                  "registration": {"id": p.id, "sha256": p.sha256},
+                  "vendor_hosts": ["eodhd.com"],
                   "visible_issues": [], "visible_count": 0}
     (snap / "report.json").write_text(canonical_dumps(acceptance), encoding="utf-8")
     acc_digest = hash_canonical(acceptance)

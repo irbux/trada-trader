@@ -245,9 +245,10 @@ class _SyntheticSource:
 
     def __init__(self, prereg, *, spike_day=None, spike_price=D(1000)):
         from trada.data.synthetic import build_synthetic_history
-        from trada.data.quality import SHV_INCEPTION
         self.risk_free = prereg.risk_free_proxy
-        self.shv_start = SHV_INCEPTION
+        # A literal historical date, not a new module constant, so the fixture also loads
+        # against an older head (review 14). SHV's first session is 2007-01-05.
+        self.shv_start = date(2007, 1, 5)
         symbols = list(prereg.symbols)
         if self.risk_free and self.risk_free not in symbols:
             symbols = symbols + [self.risk_free]
