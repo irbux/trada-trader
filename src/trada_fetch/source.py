@@ -10,15 +10,38 @@ write the same cache format.
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from typing import Callable, Protocol
 
+import trada.data
 from trada.data.bars import Bar
+from trada.data.calendar import load_calendar
 from trada.data.events import Dividend, Split
 
 Opener = Callable[[str], bytes]
+
+_CALENDAR = None
+
+
+def _calendar():
+    global _CALENDAR
+    if _CALENDAR is None:
+        _CALENDAR = load_calendar(Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json")
+    return _CALENDAR
+
+
+def _api_token() -> str | None:
+    """The paid-plan credential comes from the environment only, never from code (C.2)."""
+    return os.environ.get("EODHD_API_TOKEN") or None
+
+
+def _with_token(url: str) -> str:
+    token = _api_token()
+    return f"{url}&api_token={token}" if token else url
 
 
 class Source(Protocol):
@@ -75,7 +98,11 @@ class _Adapter:
             raise SourceError("only HTTPS is allowed")
         if _host_of(url) != self.data_host:
             raise SourceError(f"{self.name}: request to {_host_of(url)!r} is not its data host {self.data_host!r}")
-        return self._opener(url)
+        try:
+            return self._opener(url)
+        except Exception:
+            # Keep the credential and the full request URL out of error output (finding 12).
+            raise SourceError(f"{self.name}: the data host request failed") from None
 
 
 def _classify_bar(row: dict) -> Bar:
@@ -94,14 +121,21 @@ def _classify_bar(row: dict) -> Bar:
         return Decimal(str(value))
 
     open_, high, low, close = dec("open"), dec("high"), dec("low"), dec("close")
-    volume = dec("volume") or Decimal(0)
+    volume = dec("volume")
     adj = dec("adjusted_close")
     if open_ is not None and close is not None:
         if high is None or low is None:
             raise SourceError(f"{day}: a regular bar needs high and low")
+        if volume is None:
+            raise SourceError(f"{day}: a regular bar needs a volume")
         return Bar(day, "regular", open_, high, low, close, volume, adj)
     if open_ is not None and close is None:
         raise SourceError(f"{day}: an eligible open with no close is a data error")
+    # A missing volume is not an explicit zero: with no price it cannot be told apart
+    # from a genuine no-trade session, so it is a data error, not a documented no_trade
+    # (finding 12). An explicit "0" is a no_trade; a positive volume is no_eligible_price.
+    if volume is None:
+        raise SourceError(f"{day}: no eligible price and no volume; the session class is unknown")
     if volume > 0:
         return Bar(day, "no_eligible_price", None, None, None, None, volume, adj)
     return Bar(day, "no_trade", None, None, None, None, volume, adj)
@@ -114,17 +148,32 @@ class EodhdSource(_Adapter):
     data_host = "eodhd.com"
 
     def fetch_bars(self, symbol: str, start: date, end: date) -> tuple[Bar, ...]:
-        url = (f"https://{self.data_host}/api/eod/{symbol}"
-               f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
+        url = _with_token(f"https://{self.data_host}/api/eod/{symbol}"
+                          f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
         rows = json.loads(self._get(url).decode("utf-8"))
-        return tuple(_classify_bar(row) for row in rows)
+        cal = _calendar()
+        bars: list[Bar] = []
+        for row in rows:
+            day = date.fromisoformat(row["date"])
+            # A returned date must lie in the requested range and be a closed exchange
+            # session; the adapter does not store an out-of-range or non-session row
+            # (finding 12).
+            if not start <= day <= end:
+                raise SourceError(f"{symbol}: a returned date is outside the requested range")
+            if not cal.is_session_day(day):
+                raise SourceError(f"{symbol}: a returned date is not an exchange session")
+            bars.append(_classify_bar(row))
+        return tuple(bars)
 
     def fetch_events(self, symbol: str, start: date, end: date):
-        url = (f"https://{self.data_host}/api/div/{symbol}"
-               f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
+        url = _with_token(f"https://{self.data_host}/api/div/{symbol}"
+                          f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
         rows = json.loads(self._get(url).decode("utf-8"))
         divs: list[Dividend] = []
         for row in rows:
+            ex = date.fromisoformat(row["date"])
+            if not start <= ex <= end:
+                raise SourceError(f"{symbol}: a dividend date is outside the requested range")
             announced = row.get("declarationDate") or row.get("announced_on")
             # The as-traded book uses the historical amount as paid on the ex-date
             # basis, not the vendor value restated for later splits (S3). EODHD
@@ -141,14 +190,16 @@ class EodhdSource(_Adapter):
                 date.fromisoformat(row["recordDate"]) if row.get("recordDate") else None,
                 date.fromisoformat(announced) if announced else None,
                 "date_only" if announced else None))
-        surl = (f"https://{self.data_host}/api/splits/{symbol}"
-                f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
+        surl = _with_token(f"https://{self.data_host}/api/splits/{symbol}"
+                           f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
         srows = json.loads(self._get(surl).decode("utf-8"))
         splits: list[Split] = []
         for row in srows:
+            ex = date.fromisoformat(row["date"])
+            if not start <= ex <= end:
+                raise SourceError(f"{symbol}: a split date is outside the requested range")
             new, old = str(row["split"]).split("/")
-            splits.append(Split(symbol, date.fromisoformat(row["date"]),
-                                Decimal(new), Decimal(old)))
+            splits.append(Split(symbol, ex, Decimal(new), Decimal(old)))
         return tuple(divs), tuple(splits)
 
 
