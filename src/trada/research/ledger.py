@@ -126,6 +126,7 @@ class Ledger:
         run_completed record is an orphan and fails the check."""
         reports = Path(reports_dir)
         completed: dict[int, str] = {}
+        failed: set[int] = set()
         started: set[int] = set()
         for record in self.records():
             if record["type"] == "run_started":
@@ -135,7 +136,23 @@ class Ledger:
                 digest = record["data"].get("report_digest")
                 if seq is None or digest is None:
                     return False, f"seq {record['seq']}: run_completed lacks sequence or digest"
-                completed[int(seq)] = digest
+                seq = int(seq)
+                # Each completion must reference its actual start (finding 17).
+                if seq not in started:
+                    return False, f"run {seq} completed but has no run_started record"
+                if seq in failed:
+                    return False, f"run {seq} has both a failed and a completed record"
+                completed[seq] = digest
+            elif record["type"] == "run_failed":
+                seq = record["data"].get("sequence")
+                if seq is None:
+                    return False, f"seq {record['seq']}: run_failed lacks sequence"
+                seq = int(seq)
+                if seq not in started:
+                    return False, f"run {seq} failed but has no run_started record"
+                if seq in completed:
+                    return False, f"run {seq} has both a completed and a failed record"
+                failed.add(seq)
         for seq, digest in completed.items():
             path = reports / str(seq) / "report.json"
             if not path.is_file():

@@ -17,6 +17,7 @@ from trada.canonical import canonical_dumps
 from trada.certificate import basic_certificate_check
 from trada.clock import FixedClock, SystemClock, WeekdayCalendar
 from trada.config import ConfigError, TradaConfig, load_config, load_limits
+from trada.data.synthetic import SyntheticError
 from trada.journal import Journal, verify
 from trada.killswitch import KillSwitchError, engage, is_engaged, release
 from trada.models import ExitCode, Mode
@@ -534,6 +535,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _err(f"registration error: {exc}")
         return int(ExitCode.USAGE)
     except BacktestError as exc:
+        _err(f"data error: {exc}")
+        return int(ExitCode.DATA)
+    except SyntheticError as exc:
         _err(f"data error: {exc}")
         return int(ExitCode.DATA)
     except StateDirMissing as exc:

@@ -247,7 +247,8 @@ def test_r8_adapter_supplies_adjusted_close_splits_and_classes():
                           "close": "100", "adjusted_close": "95", "volume": "1000"},
                          {"date": "2005-01-04", "open": "", "high": "", "low": "", "close": "",
                           "volume": "0"}]).encode(),
-        div: json.dumps([{"date": "2005-01-03", "value": "1", "paymentDate": "2005-01-10",
+        div: json.dumps([{"date": "2005-01-03", "value": "1", "unadjustedValue": "1",
+                          "currency": "USD", "paymentDate": "2005-01-10",
                           "declarationDate": "2004-12-20"}]).encode(),
         spl: json.dumps([{"date": "2005-01-04", "split": "2/1"}]).encode(),
     })

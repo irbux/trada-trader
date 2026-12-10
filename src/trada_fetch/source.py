@@ -126,8 +126,17 @@ class EodhdSource(_Adapter):
         divs: list[Dividend] = []
         for row in rows:
             announced = row.get("declarationDate") or row.get("announced_on")
+            # The as-traded book uses the historical amount as paid on the ex-date
+            # basis, not the vendor value restated for later splits (S3). EODHD
+            # documents it in unadjustedValue and the payment currency in currency.
+            currency = row.get("currency")
+            if currency is not None and currency != "USD":
+                raise SourceError(f"{symbol}: dividend currency {currency!r} is not USD")
+            amount = row.get("unadjustedValue")
+            if amount is None:
+                raise SourceError(f"{symbol}: dividend has no unadjustedValue (as-paid amount)")
             divs.append(Dividend(
-                symbol, date.fromisoformat(row["date"]), Decimal(str(row["value"])),
+                symbol, date.fromisoformat(row["date"]), Decimal(str(amount)),
                 date.fromisoformat(row["paymentDate"]) if row.get("paymentDate") else None,
                 date.fromisoformat(row["recordDate"]) if row.get("recordDate") else None,
                 date.fromisoformat(announced) if announced else None,

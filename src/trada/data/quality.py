@@ -243,6 +243,15 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
                 issues.append(_issue(6, symbol, bar.day,
                                      "missing vendor adjusted close for the event comparison",
                                      is_flag=False))
+    # An event on a no-trade day has no close to compare. The check must not silently
+    # pass it: the vendor adjustment evidence is missing for that event (F-1).
+    by_day = {b.day: b for b in bars}
+    for day in sorted(event_days):
+        bar = by_day.get(day)
+        if bar is None or bar.close is None:
+            issues.append(_issue(6, symbol, day,
+                                 "missing vendor adjusted close for the event comparison",
+                                 is_flag=False))
     regular = [b for b in bars if b.close is not None and b.vendor_adj_close is not None]
     if len(regular) < 2:
         # The required adjusted series is absent: with events present the check
