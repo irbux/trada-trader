@@ -510,11 +510,15 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 active_target = target
             account = AccountSnapshot(equity_pre, cash, state.prior_close_equity,
                                       "active", False, _noon(e))
+            # R-9: sizing, delayed cutting and funding share one spendable budget
+            # (confirmed cash minus locked liquidation cash). Equity uses total cash.
+            sizing_account = AccountSnapshot(equity_pre, cash - locked_cash, state.prior_close_equity,
+                                             "active", False, _noon(e))
             pos_models = {s: Position(s, q, marks.get(s, ZERO)) for s, q in positions.items()}
             if delay == 1:
                 # The due queue takes over its own reservations once: spendable is cash.
                 cut = cut_to_book(queued=queue, marks=marks, stale=frozenset(stale),
-                                  account=account, positions=positions, limits=limits,
+                                  account=sizing_account, positions=positions, limits=limits,
                                   sizing=sizing, fee_model=fees, cost_per_side=cost_per_side,
                                   order_type="market", time_in_force="day",
                                   cost_multiplier=cost_multiplier)
@@ -534,7 +538,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                     due_pending = _pending_with_fees(plan_orders, marks, limits, cost_per_side,
                                                      fees, cost_multiplier)
                     nxt = size_plan(session_date=e, target_weights=active_target, marks=marks,
-                                    stale=frozenset(stale), blocked={}, account=account,
+                                    stale=frozenset(stale), blocked={}, account=sizing_account,
                                     positions=positions, pending=due_pending, limits=limits,
                                     sizing=sizing, share_mode=sizing.share_mode,
                                     cost_per_side=cost_per_side, fee_model=fees,
@@ -549,7 +553,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                                                    fees, cost_multiplier)
             elif active_target is not None:
                 result = size_plan(session_date=e, target_weights=active_target, marks=marks,
-                                   stale=frozenset(stale), blocked={}, account=account,
+                                   stale=frozenset(stale), blocked={}, account=sizing_account,
                                    positions=positions, pending=(), limits=limits, sizing=sizing,
                                    share_mode=sizing.share_mode, cost_per_side=cost_per_side,
                                    fee_model=fees, order_type="market", time_in_force="day",

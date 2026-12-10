@@ -52,6 +52,30 @@ def test_f2_liquidation_cash_stays_locked_until_the_next_allocation():
     assert mar.final_state.locked_cash == D(0)
 
 
+# --- R-9: sizing uses the spendable budget, not total cash --------------------------
+
+def test_r9_sizing_uses_spendable_cash_not_locked_cash():
+    # 130 USD cash, 90 USD locked liquidation cash, a due 1-share SPY buy in the delay
+    # path. The due-order cut at the mid-month session 2005-02-02 must use the 40 USD
+    # spendable budget, not the 130 USD total cash (review 10 / SME 11). Fails on aacaf6b.
+    from trada.sizing import PendingIntent
+    FIXED.weights = {"SPY": D("1.0")}
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 3, 2))
+    bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
+    hist = History(calendar=CAL, start=days[0], bars={"SPY": bars})
+    p = make_prereg(symbols=("SPY",))
+    initial = BookState(as_of=date(2005, 2, 1), cash=D(130), locked_cash=D(90), positions={},
+                        prior_close_equity=D(130), peak_equity=D(130),
+                        pending=(PendingIntent("SPY", "buy", D(1), D(105)),))
+    sched = ((date(2005, 2, 1), {"lookback_sessions": 1, "top_k": 1}),)
+    result = run_backtest(hist, p, make_limits(allowed_symbols=("SPY",), max_weight_per_symbol="1.0"),
+                          p.sizing, RunSpec(date(2005, 2, 2), date(2005, 3, 2), sched, (1, 1), initial))
+    first_buy = next(t for t in result.trades if t.side == "buy")
+    assert first_buy.day == date(2005, 2, 2)
+    # The due buy is cut to the 40 USD spendable budget, not the 130 USD total cash.
+    assert first_buy.qty * D(100) <= D(40)
+
+
 # --- F-3: a supplied/restored state must follow a valid scored session --------------
 
 def _registered_history(end):
