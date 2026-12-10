@@ -86,6 +86,9 @@ class BookState:
     funding_failure: FundingRecord | None = None
     deferred: tuple[Entitlement, ...] = ()
     active_target: Mapping[str, Decimal] | None = None
+    # Released liquidation proceeds stay in cash but are not spendable until the next
+    # scheduled allocation (A.2, F-2).
+    locked_cash: Decimal = ZERO
 
 
 @dataclass(frozen=True)
@@ -378,6 +381,10 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         close_d = calendar.close_time(d) if d is not None else None
         positions = dict(state.positions)
         cash = state.cash
+        locked_cash = state.locked_cash
+        if calendar.is_month_start(e):
+            # The scheduled monthly allocation releases the locked liquidation cash (A.2).
+            locked_cash = ZERO
         receivables = list(state.receivables)
         deferred = list(state.deferred)
         positions_before = dict(positions)
@@ -466,10 +473,11 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         plan_orders: tuple = ()
         plan_notional = ZERO
         equity_pre = _equity(cash, positions, marks, tuple(receivables))
-        spendable = cash - sum((p.reserved_cost for p in queue if p.side == "buy"), ZERO)
+        spendable = cash - locked_cash - sum((p.reserved_cost for p in queue if p.side == "buy"), ZERO)
         # The due queue transfers its own reservations once, so the submission's
-        # spendable cash is the confirmed cash in the delay run (A.3, R12/S6).
-        submission_spendable = cash if delay == 1 else spendable
+        # spendable cash is the confirmed cash in the delay run (A.3, R12/S6). Locked
+        # liquidation cash is not spendable before the next allocation (A.2, F-2).
+        submission_spendable = (cash - locked_cash) if delay == 1 else spendable
 
         # 3. Pre-submission account check on the carried book (A.7, S15).
         if not latched:
@@ -506,7 +514,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 queue = ()
                 if plan_orders:
                     reserved = {s: m * (ONE + limits.buy_reserve) for s, m in marks.items()}
-                    funding = FundingInputs(cash, reserved, cost_per_side, fees, cost_multiplier)
+                    funding = FundingInputs(cash - locked_cash, reserved, cost_per_side, fees, cost_multiplier)
                     report = check_plan(plan_orders, account, pos_models, marks, limits, funding,
                                         registered=True)
                     if not report.passed:
@@ -585,6 +593,10 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         for receivable in receivables:
             if receivable.release_session is not None and receivable.release_session <= e:
                 cash += receivable.amount
+                if receivable.kind == "termination":
+                    # Liquidation proceeds stay in cash, locked until the next scheduled
+                    # allocation (A.2, F-2).
+                    locked_cash += receivable.amount
             else:
                 still.append(receivable)
         receivables = still
@@ -680,7 +692,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         state = BookState(as_of=e, cash=cash, positions=positions, receivables=tuple(receivables),
                           pending=queue, prior_close_equity=equity, peak_equity=peak,
                           kill=kill, funding_failure=funding_failure, deferred=tuple(deferred),
-                          active_target=active_target)
+                          active_target=active_target, locked_cash=locked_cash)
 
     counters = {
         "rejected_plans": len(rejected),
