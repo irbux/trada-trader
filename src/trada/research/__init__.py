@@ -1,0 +1,1 @@
+"""Research: the selection rule and the synthetic backtest runner."""

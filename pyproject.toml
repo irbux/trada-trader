@@ -22,5 +22,8 @@ version = { attr = "trada.__version__" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"trada.data" = ["calendars/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

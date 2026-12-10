@@ -1,4 +1,5 @@
-# Image with code and tests only. Config, state and keys come in at `docker run`.
+# Image with code, tests and the shipped paper-mode config. Runtime state and keys
+# come in at `docker run`; no secret is baked in.
 FROM python:3.12-slim-bookworm AS build
 WORKDIR /build
 COPY pyproject.toml README.md ./
@@ -16,6 +17,9 @@ RUN useradd --create-home --shell /usr/sbin/nologin trada
 WORKDIR /app
 COPY pyproject.toml ./
 COPY tests ./tests
+COPY prereg ./prereg
+COPY config ./config
+COPY docs ./docs
 RUN chown -R trada:trada /app
 USER trada
 CMD ["trada", "--help"]

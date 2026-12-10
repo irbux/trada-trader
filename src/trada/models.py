@@ -45,6 +45,7 @@ class ExitCode(enum.IntEnum):
     KILL_SWITCH = 4
     JOURNAL_INVALID = 5
     STATE_DIR = 6
+    DATA = 7
     USAGE = 64
 
 

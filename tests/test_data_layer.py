@@ -1,0 +1,352 @@
+"""Step 1 tests: calendar, bars, total-return index, quality, cache, synthetic (T3, T4,
+T24, T41-T45, T49, T89)."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+import trada.data
+from trada.data.bars import Bar, DataError, History, carried_mark, regular_bar, total_return_series
+from trada.data.cache import (CACHE_SCHEMA, CacheError, GenerationMeta, PinnedReader,
+                              bar_content_digest, event_content_digest, read_current, write_generation)
+from trada.data.calendar import CalendarError, compute_folds, load_calendar, check_t24
+from trada.data.events import Dividend, EventError, Split, is_known_before_open
+from trada.data.quality import QualityThresholds, Resolution, run_quality_checks
+from trada.data.synthetic import build_synthetic_history, load_fixture
+
+D = Decimal
+CAL_PATH = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
+TH = QualityThresholds(D("0.20"), D("0.10"), 5, D("0.01"), D("100"),
+                       D("0.001"), D("0.002"), D("0.005"))
+
+
+@pytest.fixture(scope="module")
+def calendar():
+    return load_calendar(CAL_PATH)
+
+
+def test_t24_yearly_counts(calendar):
+    check_t24(calendar)  # raises on a mismatch
+    counts = calendar.yearly_counts()
+    assert counts[2005] == 252 and counts[2025] == 250
+    assert len(calendar.sessions) == 5785
+
+
+def test_t24_fold_dates_match_design(calendar):
+    folds = compute_folds(calendar, train_sessions=1260, gap_sessions=5, test_sessions=252,
+                          step_sessions=252, first_train_open=date(2006, 2, 1), count=15)
+    assert [f.train_start.isoformat() for f in folds] == [
+        "2006-02-01", "2007-02-02", "2008-02-04", "2009-02-03", "2010-02-03",
+        "2011-02-02", "2012-02-02", "2013-02-05", "2014-02-05", "2015-02-05",
+        "2016-02-05", "2017-02-06", "2018-02-06", "2019-02-07", "2020-02-07"]
+    assert [f.test_start.isoformat() for f in folds] == [
+        "2011-02-09", "2012-02-09", "2013-02-12", "2014-02-12", "2015-02-12",
+        "2016-02-12", "2017-02-13", "2018-02-13", "2019-02-14", "2020-02-14",
+        "2021-02-16", "2022-02-14", "2023-02-15", "2024-02-16", "2025-02-20"]
+    assert folds[-1].test_end == date(2026, 2, 20)
+
+
+def test_calendar_navigation(calendar):
+    assert calendar.is_session_day(date(2005, 1, 3))
+    assert not calendar.is_session_day(date(2007, 1, 2))  # Ford closure
+    assert calendar.session_before(date(2007, 1, 3)) == date(2006, 12, 29)
+    assert calendar.last_session_of_month(2006, 1) == date(2006, 1, 31)
+    assert calendar.is_month_end(date(2006, 1, 31))
+    assert calendar.first_session_of_month(2006, 2) == date(2006, 2, 1)
+
+
+def test_calendar_hash_is_stable(calendar):
+    assert calendar.sha256 == "ce1edb44900e482adae86a92acda3bd437912d3810364553411a5108cb5f107d"
+
+
+def test_calendar_rejects_bad_file(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"name": "XNYS"}))
+    with pytest.raises(CalendarError):
+        load_calendar(bad)
+
+
+def _bars(prices, start=date(2005, 1, 3)):
+    from trada.data.calendar import ExchangeCalendar
+    days = [date(2005, 1, 3 + i) for i in range(len(prices))]
+    return tuple(regular_bar(d, D(p), D(p), D(p), D(p)) for d, p in zip(days, prices))
+
+
+def _history(prices, symbol="AAA", dividends=(), splits=()):
+    cal = load_calendar(CAL_PATH)
+    bars = _bars(prices)
+    return History(calendar=cal, start=bars[0].day, bars={symbol: bars},
+                   dividends={symbol: tuple(dividends)}, splits={symbol: tuple(splits)})
+
+
+def test_t89_bar_has_no_time_field():
+    fields = set(Bar.__dataclass_fields__)
+    assert "day" in fields
+    assert not any("time" in f for f in fields)
+
+
+def test_t3_view_has_no_later_bar_and_no_volume(calendar):
+    bars = tuple(regular_bar(d, D(100), D(101), D(99), D(100), D(1000))
+                 for d in calendar.sessions_between(date(2005, 1, 3), date(2005, 3, 1)))
+    hist = History(calendar=calendar, start=date(2005, 1, 3), bars={"AAA": bars})
+    view = hist.as_of(date(2005, 2, 1))
+    assert view.decision_session == date(2005, 2, 1)
+    assert all(d <= date(2005, 2, 1) for d in view.symbol_dates("AAA"))
+    assert not hasattr(view, "volume")
+    assert "volume" not in dir(view)
+
+
+def test_t4_total_return_index_is_forward(calendar):
+    # A dividend of 2 on day 3 and a 2-for-1 split on day 5.
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))
+    prices = [D(100), D(101), D(102), D(100), D(101), D(50), D(51)]
+    bars = tuple(regular_bar(d, p, p, p, p) for d, p in zip(days, prices))
+    div = Dividend("AAA", days[3], D(2), pay_date=days[5], announced_on=days[0], evidence_kind="date_only")
+    spl = Split("AAA", days[5], D(2), D(1), announced_on=days[0], evidence_kind="date_only")
+    tr = total_return_series(bars, (div,), (spl,))
+    # The index at day 2 (before the dividend) does not change when a later event changes.
+    tr_no_events = total_return_series(bars, (), ())
+    assert tr[2] == tr_no_events[2]
+    # On the split day the index does not jump: F*close = 2*50 = 100 ~ prior 101.
+    assert abs(tr[5] / tr[4] - D(1)) < D("0.02")
+
+
+def test_t41_clean_data_passes(calendar):
+    hist = _history([100, 101, 102, 103, 104])
+    report = run_quality_checks(hist, TH, required_start=date(2005, 1, 3),
+                                required_end=date(2005, 1, 7))
+    # Coverage expects every calendar session in the range; our bars use 5 consecutive
+    # calendar days which include a weekend, so restrict to actual sessions.
+    sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:5]
+    bars = tuple(regular_bar(d, D(100 + i), D(101 + i), D(99 + i), D(100 + i))
+                 for i, d in enumerate(sessions))
+    hist = History(calendar=calendar, start=sessions[0], bars={"AAA": bars})
+    report = run_quality_checks(hist, TH, required_start=sessions[0], required_end=sessions[-1])
+    assert report.ok, [i.detail for i in report.issues]
+
+
+def test_t41_move_flag_and_split_no_flag(calendar):
+    sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    # +25% move gives a flag.
+    bars = tuple(regular_bar(d, p, p, p, p) for d, p in zip(sessions, [D(100), D(125), D(125)]))
+    hist = History(calendar=calendar, start=sessions[0], bars={"AAA": bars})
+    report = run_quality_checks(hist, TH, required_start=sessions[0], required_end=sessions[-1])
+    assert any(i.check == 3 and i.is_flag for i in report.issues)
+    # -25% on a split date with F=0.8 gives abs(0.8*75/100 - 1) = 0.4 -> flag;
+    # a real 3% move on a 2-for-1 split date gives no flag.
+    bars2 = (regular_bar(sessions[0], D(100), D(100), D(100), D(100)),
+             regular_bar(sessions[1], D(51.5), D(51.5), D(51.5), D(51.5)))
+    spl = Split("AAA", sessions[1], D(2), D(1), announced_on=sessions[0], evidence_kind="date_only")
+    hist2 = History(calendar=calendar, start=sessions[0], bars={"AAA": bars2}, splits={"AAA": (spl,)})
+    rep2 = run_quality_checks(hist2, TH, required_start=sessions[0], required_end=sessions[-1])
+    assert not any(i.check == 3 and i.day == sessions[1] for i in rep2.issues)
+
+
+def test_t42_bad_split_and_negative_distribution_rejected(calendar):
+    sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:2]
+    bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in sessions)
+    with pytest.raises(EventError):
+        Split("AAA", sessions[1], D(0), D(1))
+    with pytest.raises(EventError):
+        Dividend("AAA", sessions[1], D(-1))
+    # A factor outside the range is a check-4 error that a confirmation cannot clear.
+    spl = Split("AAA", sessions[1], D(200), D(1), announced_on=sessions[0], evidence_kind="date_only")
+    hist = History(calendar=calendar, start=sessions[0], bars={"AAA": bars}, splits={"AAA": (spl,)})
+    rep = run_quality_checks(hist, TH, required_start=sessions[0], required_end=sessions[-1])
+    errors = [i for i in rep.issues if i.check == 4]
+    assert errors
+    res = Resolution("confirm_reported_value", errors[0].record_digest, "issuer", "sme", "sha256:x", author="impl")
+    assert rep.unresolved((res,))  # still blocked
+
+
+def test_t43_resolution_needs_source_reviewer_digest(calendar):
+    sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:2]
+    bars = (regular_bar(sessions[0], D(100), D(100), D(100), D(100)),
+            regular_bar(sessions[1], D(130), D(130), D(130), D(130)))
+    hist = History(calendar=calendar, start=sessions[0], bars={"AAA": bars})
+    rep = run_quality_checks(hist, TH, required_start=sessions[0], required_end=sessions[-1])
+    flag = next(i for i in rep.issues if i.is_flag)
+    good = Resolution("confirm_reported_value", flag.record_digest, "issuer", "sme", "sha256:x", author="impl")
+    assert not any(i.record_digest == flag.record_digest for i in rep.unresolved((good,)))
+    for bad in (
+        Resolution("confirm_reported_value", flag.record_digest, "", "sme", "sha256:x", author="impl"),
+        Resolution("confirm_reported_value", flag.record_digest, "issuer", "", "sha256:x", author="impl"),
+        Resolution("confirm_reported_value", "sha256:wrong", "issuer", "sme", "sha256:x", author="impl"),
+        Resolution("not_a_kind", flag.record_digest, "issuer", "sme", "sha256:x", author="impl"),
+        Resolution("confirm_reported_value", flag.record_digest, "issuer", "impl", "sha256:x", author="impl"),
+    ):
+        assert any(i.record_digest == flag.record_digest for i in rep.unresolved((bad,)))
+
+
+def _meta(source="eodhd"):
+    return GenerationMeta(source, "All World", "2026-12-08", "2026-12-09T00:00:00Z",
+                          "2026-12-04", "XNYS", 1, "ce1edb44")
+
+
+def test_t44_generations_isolation_and_crash(tmp_path, calendar):
+    sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    bars1 = {"AAA": tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in sessions)}
+    write_generation(tmp_path, "g1", _meta(), bars=bars1)
+    reader = PinnedReader(tmp_path, "eodhd")
+    assert reader.generation_id == "g1"
+    assert reader.bars("AAA")[0].close == D(100)
+    # Write generation 2 but do not switch CURRENT (simulate a crash before the rename).
+    bars2 = {"AAA": tuple(regular_bar(d, D(200), D(200), D(200), D(200)) for d in sessions)}
+    base = tmp_path / "v1" / "eodhd"
+    gen2 = base / "generations" / "g2"
+    (gen2 / "bars").mkdir(parents=True)
+    from trada.data.cache import BAR_COLUMNS, _csv_bytes, bar_to_row
+    raw = _csv_bytes(BAR_COLUMNS, [bar_to_row(b) for b in bars2["AAA"]])
+    (gen2 / "bars" / "AAA.csv").write_bytes(raw)
+    # CURRENT still points at g1.
+    assert read_current(tmp_path, "eodhd") == "g1"
+    reader2 = PinnedReader(tmp_path, "eodhd")
+    assert reader2.bars("AAA")[0].close == D(100)  # sees no g2 file
+
+
+def test_t45_content_digest_ignores_volume_and_vendor_adj_close():
+    row = {"date": "2005-01-03", "bar_class": "regular", "open": "100", "high": "101",
+           "low": "99", "close": "100", "volume": "1000", "vendor_adj_close": "100"}
+    base = bar_content_digest([row])
+    restated = {**row, "volume": "2000", "vendor_adj_close": "50"}
+    assert bar_content_digest([restated]) == base
+    changed_close = {**row, "close": "101"}
+    assert bar_content_digest([changed_close]) != base
+    changed_class = {**row, "bar_class": "no_trade"}
+    assert bar_content_digest([changed_class]) != base
+    ev = {"kind": "dividend", "ex_date": "2005-01-03", "pay_date": "2005-01-10",
+          "record_date": "", "amount": "1", "split_new": "", "split_old": "",
+          "announced_on": "2004-12-20", "announcement_evidence_kind": "date_only"}
+    ev_base = event_content_digest([ev])
+    assert event_content_digest([{**ev, "amount": "2"}]) != ev_base
+
+
+def test_t49_second_reader_and_unknown_schema(tmp_path, calendar):
+    sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:2]
+    bars = {"AAA": tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in sessions)}
+    write_generation(tmp_path, "g1", _meta(), bars=bars)
+    # A second reader that uses only the format document: read CURRENT, then the files.
+    gen_id = (tmp_path / "v1" / "eodhd" / "CURRENT").read_text().strip()
+    manifest = json.loads((tmp_path / "v1" / "eodhd" / "generations" / gen_id / "manifest.json").read_text())
+    assert manifest["schema"] == CACHE_SCHEMA
+    reader = PinnedReader(tmp_path, "eodhd", gen_id)
+    assert reader.bars("AAA")[0].close == D(100)
+    # Unknown schema is refused.
+    manifest["schema"] = "trada/price-cache/99"
+    (tmp_path / "v1" / "eodhd" / "generations" / gen_id / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(CacheError):
+        PinnedReader(tmp_path, "eodhd", gen_id)
+
+
+def test_synthetic_builder_is_seeded(calendar, tmp_path):
+    fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": ["AAA", "BBB"],
+               "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
+    path = tmp_path / "fixture.json"
+    path.write_text(json.dumps(fixture))
+    loaded = load_fixture(path)
+    h1 = build_synthetic_history(loaded, calendar, start=date(2005, 1, 3), end=date(2005, 6, 30))
+    h2 = build_synthetic_history(loaded, calendar, start=date(2005, 1, 3), end=date(2005, 6, 30))
+    assert h1.bars_of("AAA") == h2.bars_of("AAA")
+    assert h1.bars_of("AAA") != h1.bars_of("BBB")
+    assert all(b.bar_class == "regular" for b in h1.bars_of("AAA"))
+
+
+def test_carried_mark_sme_example(calendar):
+    sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))
+    # M = 100 on day 0; distribution 2 per old share and 2-for-1 split on day 2.
+    bars = (regular_bar(sessions[0], D(100), D(100), D(100), D(100)),
+            regular_bar(sessions[1], D(100), D(100), D(100), D(100)),
+            regular_bar(sessions[2], D(49), D(49), D(49), D(49)))
+    div = Dividend("AAA", sessions[2], D(1), pay_date=sessions[3], announced_on=sessions[0], evidence_kind="date_only")
+    spl = Split("AAA", sessions[2], D(2), D(1), announced_on=sessions[0], evidence_kind="date_only")
+    # Carried mark at day 2 from M=100 (day 0 stale), D=2, F=2 -> 49.
+    mark = carried_mark(bars[:1], (div,), (spl,), execution_session=sessions[2], decision_session=sessions[1])
+    assert mark == D(49)
+
+
+def test_known_before_open_rule():
+    from datetime import time
+    d = date(2005, 1, 5)
+    assert is_known_before_open(date(2005, 1, 4), "date_only", d)
+    assert not is_known_before_open(date(2005, 1, 5), "date_only", d)
+    # A timed notice on d is known only before the close of d (R2).
+    assert is_known_before_open(date(2005, 1, 5), "date_time", d, time(15, 0), time(16, 0))
+    assert not is_known_before_open(date(2005, 1, 5), "date_time", d, time(17, 0), time(16, 0))
+    # A date_time kind with no time cannot establish that it was before the close.
+    assert not is_known_before_open(date(2005, 1, 5), "date_time", d)
+    assert not is_known_before_open(None, None, d)
+    assert not is_known_before_open(date(2005, 1, 6), "date_time", d, time(15, 0), time(16, 0))
+
+
+def test_r2_known_terms_uses_the_early_close(calendar):
+    from datetime import time
+    # 2005-11-25 is a scheduled early close at 13:00.
+    d = date(2005, 11, 25)
+    assert calendar.close_time(d) == time(13, 0)
+    assert calendar.close_time(date(2005, 11, 23)) == time(16, 0)
+    # A notice at 14:00 on the early-close day is AFTER the close: not known.
+    assert not is_known_before_open(d, "date_time", d, time(14, 0), calendar.close_time(d))
+    # The same notice before a regular 16:00 close is known.
+    assert is_known_before_open(date(2005, 11, 23), "date_time", date(2005, 11, 23),
+                                  time(14, 0), calendar.close_time(date(2005, 11, 23)))
+
+
+def test_r15_split_on_no_trade_bar_gives_no_false_return(calendar):
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:4]
+    # A 2-for-1 split on a no-trade session: the index must not jump (R15/S8).
+    bars = (regular_bar(days[0], D(100), D(100), D(100), D(100)),
+            regular_bar(days[1], D(100), D(100), D(100), D(100)),
+            Bar(days[2], "no_trade"),
+            regular_bar(days[3], D(50), D(50), D(50), D(50)))
+    spl = Split("AAA", days[2], D(2), D(1), announced_on=days[0], evidence_kind="date_only")
+    tr = total_return_series(bars, (), (spl,))
+    assert tr[2] == tr[1]                       # no economic gain on the split
+    assert abs(tr[3] / tr[2] - D(1)) < D("1e-9")  # the next regular close at 50 carries flat
+
+
+def test_r15_carried_mark_on_current_basis(calendar):
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:4]
+    bars = (regular_bar(days[0], D(100), D(100), D(100), D(100)),
+            regular_bar(days[1], D(100), D(100), D(100), D(100)),
+            Bar(days[2], "no_trade"))
+    spl = Split("AAA", days[2], D(2), D(1), announced_on=days[0], evidence_kind="date_only")
+    mark = carried_mark(bars, (), (spl,), execution_session=days[2], decision_session=days[1])
+    assert mark == D(50)  # 100 on the old basis / 2 = 50 on the current basis
+
+
+def test_q4_split_settlement_terms_round_trip(tmp_path, calendar):
+    from datetime import time
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    spl = Split("AAA", days[1], D(2), D(1), announced_on=days[0], evidence_kind="date_time",
+                announced_at=time(15, 0), cash_in_lieu=True,
+                cash_in_lieu_pay_date=days[2], cash_in_lieu_amount=D("0.50"))
+    div = Dividend("AAA", days[1], D(1), pay_date=days[2], announced_on=days[0],
+                   evidence_kind="date_time", announced_at=time(9, 30))
+    bars = {"AAA": tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)}
+    write_generation(tmp_path, "g1", _meta(), bars=bars, splits={"AAA": (spl,)},
+                     dividends={"AAA": (div,)})
+    reader = PinnedReader(tmp_path, "eodhd")
+    rdiv, rspl, _ = reader.events("AAA")
+    assert rspl[0].cash_in_lieu is True                 # the flag survives the cache (S8)
+    assert rspl[0].cash_in_lieu_pay_date == days[2]
+    assert rspl[0].cash_in_lieu_amount == D("0.50")
+    assert rspl[0].announced_at == time(15, 0)
+    assert rdiv[0].announced_at == time(9, 30)
+
+
+def test_r22_reused_generation_id_refused(tmp_path, calendar):
+    days = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:2]
+    bars = {"AAA": tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)}
+    write_generation(tmp_path, "g1", _meta(), bars=bars)
+    pinned = PinnedReader(tmp_path, "eodhd")
+    with pytest.raises(CacheError):
+        write_generation(tmp_path, "g1", _meta(), bars=bars)  # a reused id is refused
+    # The pinned generation is unchanged.
+    again = PinnedReader(tmp_path, "eodhd")
+    assert again.bars("AAA") == pinned.bars("AAA")
+    assert read_current(tmp_path, "eodhd") == "g1"

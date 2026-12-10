@@ -1,0 +1,313 @@
+"""Data-quality checks and resolutions (design C.2).
+
+An error stops the backtest and blocks a session. A flag is an error until a
+resolution clears it. The thresholds come from ``[data_quality]`` of the
+registration; this module takes them as a value and never reads a file.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Mapping
+
+from trada.canonical import hash_canonical
+from trada.data.bars import Bar, History
+from trada.data.calendar import ExchangeCalendar
+from trada.data.events import Dividend, Split, is_known_before_open
+
+ZERO = Decimal(0)
+ONE = Decimal(1)
+RESOLUTION_KINDS = frozenset({
+    "confirm_reported_value", "supply_missing_fact", "correct_fact",
+    "document_halt", "document_termination",
+})
+# A confirmation can clear only a flag of check 3, never these errors.
+_CONFIRM_CLEARABLE = frozenset({3})
+
+
+@dataclass(frozen=True)
+class QualityThresholds:
+    return_flag: Decimal
+    dividend_flag: Decimal
+    equal_closes_flag: int
+    split_factor_min: Decimal
+    split_factor_max: Decimal
+    adjustment_tolerance_event: Decimal
+    adjustment_tolerance_year: Decimal
+    adjustment_tolerance_full: Decimal
+
+
+@dataclass(frozen=True)
+class Resolution:
+    kind: str
+    record_digest: str
+    independent_source: str
+    reviewer: str
+    replacement_digest: str
+    author: str = ""
+
+    def valid(self) -> bool:
+        return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
+                and bool(self.independent_source) and bool(self.reviewer)
+                and bool(self.replacement_digest) and self.reviewer != self.author)
+
+
+@dataclass(frozen=True)
+class QualityIssue:
+    check: int
+    symbol: str
+    day: date | None
+    detail: str
+    is_flag: bool
+    record_digest: str
+
+    def to_data(self) -> dict[str, object]:
+        return {"check": self.check, "symbol": self.symbol,
+                "day": self.day.isoformat() if self.day else None,
+                "detail": self.detail, "is_flag": self.is_flag,
+                "record_digest": self.record_digest}
+
+
+def _bar_content(bar: Bar) -> dict[str, str]:
+    """The registered content of the affected bar record (C.2). The open takes part
+    because it sets a simulated fill, so a changed open invalidates a confirmation."""
+    return {"bar_class": bar.bar_class,
+            "open": str(bar.open) if bar.open is not None else "",
+            "high": str(bar.high) if bar.high is not None else "",
+            "low": str(bar.low) if bar.low is not None else "",
+            "close": str(bar.close) if bar.close is not None else ""}
+
+
+def _digest(check: int, symbol: str, day: date | None, detail: str, inputs: object = None) -> str:
+    return hash_canonical({"check": check, "symbol": symbol,
+                           "day": day.isoformat() if day else None, "detail": detail,
+                           "inputs": inputs})
+
+
+def _issue(check: int, symbol: str, day: date | None, detail: str, *, is_flag: bool,
+           inputs: object = None) -> QualityIssue:
+    return QualityIssue(check, symbol, day, detail, is_flag,
+                        _digest(check, symbol, day, detail, inputs))
+
+
+@dataclass
+class QualityReport:
+    issues: tuple[QualityIssue, ...] = ()
+    field_definitions_ok: bool = True
+    unknown_distribution_count: int = 0
+
+    def unresolved(self, resolutions: tuple[Resolution, ...] = ()) -> tuple[QualityIssue, ...]:
+        by_digest = {r.record_digest: r for r in resolutions if r.valid()}
+        out: list[QualityIssue] = []
+        for issue in self.issues:
+            res = by_digest.get(issue.record_digest)
+            if res is not None and issue.is_flag and issue.check in _CONFIRM_CLEARABLE \
+                    and res.kind == "confirm_reported_value":
+                continue
+            if res is not None and not issue.is_flag and res.kind in {
+                    "document_halt", "document_termination"}:
+                # A documented halt or termination explains the error without a data
+                # correction, so it clears the named error.
+                continue
+            # A factual correction (supply_missing_fact, correct_fact) makes a new
+            # vintage: the corrected record must appear in the accepted data before
+            # the stop clears. It does not clear an error still present here (R9/S10).
+            out.append(issue)
+        return tuple(out)
+
+    @property
+    def ok(self) -> bool:
+        return self.field_definitions_ok and not self.issues
+
+
+def _check_coverage(history: History, calendar: ExchangeCalendar, required_start: date,
+                    required_end: date, issues: list[QualityIssue],
+                    required_symbols: tuple[str, ...] | None = None) -> None:
+    symbols = required_symbols if required_symbols is not None else history.symbols
+    for symbol in symbols:
+        bars = history.bars_of(symbol)
+        termination = history.terminations.get(symbol)
+        end = termination.day if termination is not None else required_end
+        if not bars:
+            issues.append(_issue(1, symbol, required_start,
+                                 "the registered instrument has no history", is_flag=False))
+            continue
+        expected = calendar.sessions_between(required_start, end)
+        have = {b.day for b in bars}
+        expected_set = set(expected)
+        for day in expected:
+            if day not in have:
+                issues.append(_issue(1, symbol, day, "missing bar for a calendar session", is_flag=False))
+        for bar in bars:
+            if bar.day not in expected_set:
+                issues.append(_issue(1, symbol, bar.day, "bar outside the required range", is_flag=False))
+        if termination is None and bars[-1].day < required_end:
+            issues.append(_issue(8, symbol, bars[-1].day,
+                                 "bars end before the required end with no termination", is_flag=False))
+
+
+def _check_bar_fields(symbol: str, bars: tuple[Bar, ...], issues: list[QualityIssue]) -> None:
+    prev_day: date | None = None
+    for bar in bars:
+        if prev_day is not None and bar.day <= prev_day:
+            issues.append(_issue(2, symbol, bar.day, "dates must increase with no duplicate", is_flag=False))
+        prev_day = bar.day
+        if bar.bar_class == "regular":
+            for name in ("open", "high", "low", "close"):
+                value = getattr(bar, name)
+                if value is None or not value > ZERO:
+                    issues.append(_issue(2, symbol, bar.day, f"regular bar needs {name} > 0", is_flag=False))
+            if bar.open is not None and bar.close is not None and bar.high is not None and bar.low is not None:
+                if not bar.low <= bar.open <= bar.high or not bar.low <= bar.close <= bar.high:
+                    issues.append(_issue(2, symbol, bar.day, "low <= open, close <= high", is_flag=False))
+        if bar.volume is not None and bar.volume < ZERO:
+            issues.append(_issue(2, symbol, bar.day, "volume must be >= 0", is_flag=False))
+        if bar.bar_class == "no_eligible_price":
+            # Volume with no eligible open is a quality flag (C.2, T39, R9/S10).
+            issues.append(_issue(3, symbol, bar.day,
+                                 "no eligible price with positive volume", is_flag=True,
+                                 inputs={**_bar_content(bar), "volume": str(bar.volume)}))
+
+
+def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
+                 splits: tuple[Split, ...], th: QualityThresholds,
+                 issues: list[QualityIssue]) -> None:
+    from trada.data.events import split_factor_on
+    closes: list[Decimal] = []
+    equal_run = 0
+    prev_close: Decimal | None = None
+    for bar in bars:
+        if bar.close is None:
+            continue
+        close = bar.close
+        if prev_close is not None and prev_close > ZERO:
+            factor = split_factor_on(splits, bar.day)
+            change = abs(factor * close / prev_close - ONE)
+            if change > th.return_flag:
+                issues.append(_issue(3, symbol, bar.day,
+                                     f"close-to-close change {change} above {th.return_flag}", is_flag=True,
+                                     inputs={**_bar_content(bar), "prev_close": str(prev_close)}))
+        if prev_close is not None and close == prev_close:
+            equal_run += 1
+            if equal_run >= th.equal_closes_flag:
+                issues.append(_issue(3, symbol, bar.day,
+                                     f"{equal_run} equal closes in a row", is_flag=True,
+                                     inputs={**_bar_content(bar), "run": equal_run}))
+        else:
+            equal_run = 1
+        for div in dividends:
+            if div.ex_date == bar.day and prev_close is not None and prev_close > ZERO:
+                if div.amount > th.dividend_flag * prev_close:
+                    issues.append(_issue(3, symbol, bar.day,
+                                         f"dividend above {th.dividend_flag} of the close before", is_flag=True,
+                                         inputs={**_bar_content(bar), "amount": str(div.amount),
+                                                 "prev_close": str(prev_close)}))
+        closes.append(close)
+        prev_close = close
+
+
+def _check_events(symbol: str, dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
+                  th: QualityThresholds, issues: list[QualityIssue]) -> None:
+    for split in splits:
+        factor = split.factor
+        if not factor > ZERO or factor < th.split_factor_min or factor > th.split_factor_max:
+            issues.append(_issue(4, symbol, split.ex_date,
+                                 f"split factor {factor} outside the allowed range", is_flag=False))
+        if split.new is None or split.old is None:
+            issues.append(_issue(5, symbol, split.ex_date, "split needs both numbers", is_flag=False))
+    for div in dividends:
+        if div.amount < ZERO:
+            issues.append(_issue(4, symbol, div.ex_date, "negative distribution is rejected", is_flag=False))
+        if div.pay_date is None:
+            issues.append(_issue(5, symbol, div.ex_date, "dividend needs a pay date", is_flag=False))
+        if div.amount is None:
+            issues.append(_issue(5, symbol, div.ex_date, "dividend needs an amount", is_flag=False))
+
+
+def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
+                      splits: tuple[Split, ...], th: QualityThresholds,
+                      issues: list[QualityIssue]) -> None:
+    """Checks 6 and 7: our event handling agrees with the vendor's adjusted series."""
+    from trada.data.events import distribution_per_old_share, split_factor_on
+    event_days = {d.ex_date for d in dividends} | {s.ex_date for s in splits}
+    # Each event comparison needs the event-day bar and its prior valid close, both
+    # with a vendor adjusted close. Dropping the affected bar must not let the event
+    # pass unchecked (R12, re-review blocker 4).
+    valid = [b for b in bars if b.close is not None]
+    for i, bar in enumerate(valid):
+        if bar.day in event_days:
+            prior = valid[i - 1] if i > 0 else None
+            if bar.vendor_adj_close is None or prior is None or prior.vendor_adj_close is None:
+                issues.append(_issue(6, symbol, bar.day,
+                                     "missing vendor adjusted close for the event comparison",
+                                     is_flag=False))
+    regular = [b for b in bars if b.close is not None and b.vendor_adj_close is not None]
+    if len(regular) < 2:
+        # The required adjusted series is absent: with events present the check
+        # cannot silently pass (S14).
+        if (dividends or splits) and not any(b.vendor_adj_close is not None for b in bars):
+            issues.append(_issue(6, symbol, None,
+                                 "missing vendor adjusted series for the adjustment check", is_flag=False))
+        return
+    # Build a forward adjusted close from the raw data and the events.
+    adj: list[Decimal] = [regular[0].close]
+    for prev, bar in zip(regular, regular[1:]):
+        factor = split_factor_on(splits, bar.day)
+        dist = distribution_per_old_share(dividends, splits, bar.day)
+        adj.append(adj[-1] * (factor * bar.close + dist) / prev.close)
+    for i in range(1, len(regular)):
+        bar = regular[i]
+        if bar.day in event_days:
+            ours = adj[i] / adj[i - 1]
+            vendor = bar.vendor_adj_close / regular[i - 1].vendor_adj_close
+            if abs(ours - vendor) > th.adjustment_tolerance_event:
+                issues.append(_issue(6, symbol, bar.day,
+                                     "local adjustment differs from the vendor", is_flag=False))
+    # Period checks: each calendar year and the full range.
+    def period_error(days: tuple[date, ...], tol: Decimal, check: int, label: str) -> None:
+        idx = [i for i, b in enumerate(regular) if b.day in days]
+        if len(idx) < 2:
+            return
+        first, last = idx[0], idx[-1]
+        ours = adj[last] / adj[first]
+        vendor = regular[last].vendor_adj_close / regular[first].vendor_adj_close
+        if abs(ours - vendor) > tol:
+            issues.append(_issue(check, symbol, regular[last].day,
+                                 f"{label} adjustment differs from the vendor", is_flag=False))
+    years = sorted({b.day.year for b in regular})
+    for year in years:
+        period_error(tuple(b.day for b in regular if b.day.year == year),
+                     th.adjustment_tolerance_year, 7, f"year {year}")
+    period_error(tuple(b.day for b in regular), th.adjustment_tolerance_full, 7, "full range")
+
+
+def run_quality_checks(history: History, thresholds: QualityThresholds, *,
+                       required_start: date, required_end: date,
+                       field_definitions_ok: bool = True,
+                       known_through: date | None = None,
+                       required_symbols: tuple[str, ...] | None = None) -> QualityReport:
+    """Run the checks of C.2. ``known_through`` is the decision session for check 11.
+    ``required_symbols`` enforces the registered universe (R13/S14)."""
+    issues: list[QualityIssue] = []
+    _check_coverage(history, history.calendar, required_start, required_end, issues, required_symbols)
+    unknown = 0
+    for symbol in history.symbols:
+        bars = history.bars_of(symbol)
+        divs = history.dividends.get(symbol, ())
+        spl = history.splits.get(symbol, ())
+        _check_bar_fields(symbol, bars, issues)
+        _check_flags(symbol, bars, divs, spl, thresholds, issues)
+        _check_events(symbol, divs, spl, thresholds, issues)
+        _check_adjustment(symbol, bars, divs, spl, thresholds, issues)
+        if known_through is not None:
+            for split in spl:
+                if split.ex_date > known_through and not is_known_before_open(
+                        split.announced_on, split.evidence_kind, known_through):
+                    issues.append(_issue(11, symbol, split.ex_date,
+                                         "split not known before the open of its ex-date", is_flag=False))
+            for div in divs:
+                if not is_known_before_open(div.announced_on, div.evidence_kind, known_through):
+                    unknown += 1
+    return QualityReport(tuple(issues), field_definitions_ok, unknown)

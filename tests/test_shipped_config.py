@@ -28,7 +28,9 @@ def test_shipped_files_load():
     assert cfg.broker.kind == "simulated"
     assert cfg.broker.simulated is not None and cfg.broker.simulated.fixed_now is None
     assert cfg.certificate.max_age_days <= 90
-    assert limits.allowed_symbols == ()
+    assert limits.allowed_symbols == ("SPY", "IJR", "EFA", "EEM", "IYR", "IEF", "TLT", "LQD", "GLD")
     assert limits.allowed_order_types == ("market",)
     assert limits.max_gross_exposure <= Decimal(1)
     assert limits.max_order_notional == Decimal("25000.00")
+    assert limits.max_price_deviation == Decimal("0.01")
+    assert limits.buy_reserve == Decimal("0.05")

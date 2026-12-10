@@ -34,3 +34,10 @@ max_age_days = 90               # the loader refuses a value above 90
 
 [status]
 last_sessions = 5
+
+# The registered sizing of base-trend-001 (design A.7, C.3). Must equal the registration.
+[sizing]
+headroom = 0.01
+rebalance_band = 0.03
+min_order_notional_usd = 1.00
+share_mode = "fractional"        # one value: "fractional" or "whole"; no list, no fallback

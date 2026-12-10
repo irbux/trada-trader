@@ -11,6 +11,7 @@ from typing import Any, NoReturn, Sequence
 
 from trada import __version__
 from trada.alerts import LogAlertSink
+from trada.backtest.engine import BacktestError
 from trada.broker import make_broker
 from trada.canonical import canonical_dumps
 from trada.certificate import basic_certificate_check
@@ -19,6 +20,7 @@ from trada.config import ConfigError, TradaConfig, load_config, load_limits
 from trada.journal import Journal, verify
 from trada.killswitch import KillSwitchError, engage, is_engaged, release
 from trada.models import ExitCode, Mode
+from trada.prereg import PreregError
 from trada.session import SessionResult, SessionRunner
 from trada.signals import FileSignalSource, NullOverlay, SessionInputsFile, StaticMarketData
 from trada.state import StateDir, StateDirMissing, StateLocked
@@ -74,6 +76,15 @@ def build_parser() -> argparse.ArgumentParser:
     jsub.required = True
     jverify = jsub.add_parser("verify", help="verify the hash chain (read-only)")
     jverify.add_argument("--json", action="store_true")
+
+    backtest = sub.add_parser("backtest", help="run a cost-aware synthetic backtest")
+    backtest.add_argument("--prereg", metavar="FILE", required=True, help="registration TOML")
+    backtest.add_argument("--synthetic", metavar="FILE", required=True, help="seeded synthetic fixture")
+    backtest.add_argument("--start", metavar="YYYY-MM-DD", help="synthetic start")
+    backtest.add_argument("--end", metavar="YYYY-MM-DD", help="synthetic end")
+    backtest.add_argument("--variant", default="all", help="grid order number or 'all'")
+    backtest.add_argument("--pair", default="1,0", help="cost,delay pair: 1,0 | 2,0 | 1,1")
+    backtest.add_argument("--json", action="store_true")
     return parser
 
 
@@ -261,11 +272,91 @@ def cmd_journal_verify(args: argparse.Namespace) -> int:
     return ExitCode.OK if result.ok else ExitCode.JOURNAL_INVALID
 
 
+def _parse_pair(text: str) -> tuple[int, int]:
+    parts = text.split(",")
+    if len(parts) != 2:
+        raise UsageError("--pair must be cost,delay (1,0 | 2,0 | 1,1)")
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except ValueError as exc:
+        raise UsageError("--pair must be two integers") from exc
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    from datetime import date as _date
+    from trada.prereg import load_registration, check_calendar
+    from trada.research import runner
+
+    config = _config(args)
+    limits, _ = load_limits(config.limits_path)
+    prereg = load_registration(args.prereg)
+    calendar = runner.load_default_calendar()
+    check_calendar(prereg, calendar)
+    sizing = runner._sizing_from_config(config, prereg)
+    pair = _parse_pair(args.pair)
+    if not args.start or not args.end:
+        raise UsageError("--synthetic needs --start and --end")
+    fixture = runner.load_fixture(args.synthetic)
+    try:
+        start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
+    except ValueError as exc:
+        raise UsageError(f"--start and --end must be ISO dates (YYYY-MM-DD): {exc}") from exc
+
+    if args.variant == "all":
+        outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,
+                                           start=start, end=end, pair=pair)
+        selection = outcome["selection"]
+        stress = outcome["stress_report"]
+        if args.json:
+            # One machine-readable object: the baseline selection over all six
+            # variants and any requested stress result (finding 8, SME should-fix 9).
+            payload = {
+                "source": "synthetic",
+                "selection": {
+                    "baseline_pair": list(runner.BASELINE_PAIR),
+                    "variants": [{"variant": number, "score": str(selection.scores[number]),
+                                  "comparison_score": (str(selection.rounded[number])
+                                                       if selection.rounded[number] is not None
+                                                       else None),
+                                  "eligible": selection.eligible[number]}
+                                 for number in range(1, prereg.trials + 1)],
+                    "winner": selection.winner,
+                },
+                "requested_pair": list(pair),
+                "stress": stress,
+            }
+            _out(canonical_dumps(payload))
+            return ExitCode.OK
+        _out("SYNTHETIC DATA")
+        _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
+        for number in range(1, prereg.trials + 1):
+            score = selection.scores[number]
+            mark = "eligible" if selection.eligible[number] else "cannot win"
+            _out(f"variant {number}: score {score} ({mark})")
+        _out(f"winner: {selection.winner}" if selection.winner is not None
+             else "winner: none (cannot certify)")
+        if stress is not None:
+            _out(f"stress pair {pair[0]},{pair[1]}: baseline winner {selection.winner}")
+            from trada.backtest.report import render_text
+            _out(render_text(stress))
+        return ExitCode.OK
+
+    report = runner.run_synthetic_variant(prereg, limits, sizing, calendar, fixture,
+                                          start=start, end=end, variant=int(args.variant), pair=pair)
+    if args.json:
+        _out(canonical_dumps(report))
+    else:
+        from trada.backtest.report import render_text
+        _out(render_text(report))
+    return ExitCode.OK
+
+
 COMMANDS: dict[str, Any] = {
     "run": cmd_run,
     "status": cmd_status,
     "kill": cmd_kill,
     "release": cmd_release,
+    "backtest": lambda args: cmd_backtest(args),
 }
 
 
@@ -282,6 +373,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (UsageError, ConfigError) as exc:
         _err(f"error: {exc}")
         return int(ExitCode.USAGE)
+    except PreregError as exc:
+        _err(f"registration error: {exc}")
+        return int(ExitCode.USAGE)
+    except BacktestError as exc:
+        _err(f"data error: {exc}")
+        return int(ExitCode.DATA)
     except StateDirMissing as exc:
         _err(f"error: {exc}")
         return int(ExitCode.STATE_DIR)

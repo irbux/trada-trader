@@ -89,6 +89,8 @@ class TradaConfig:
     reconciliation: ReconciliationConfig
     certificate: CertificateConfig
     status: StatusConfig
+    sizing: SizingConfig | None = None
+    strategy: StrategyConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,25 @@ class Limits:
     min_cash_buffer: Decimal
     daily_loss_limit: Decimal
     max_drawdown_from_peak: Decimal
+    max_price_deviation: Decimal
+    buy_reserve: Decimal
+
+
+@dataclass(frozen=True)
+class SizingConfig:
+    headroom: Decimal
+    rebalance_band: Decimal
+    min_order_notional_usd: Decimal
+    share_mode: str
+    quantity_step: Decimal
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    source: str
+    prereg: str
+    lookback_sessions: int
+    top_k: int
 
 
 class _Table:
@@ -307,6 +328,36 @@ def load_config(path: str | Path) -> TradaConfig:
     _range("status.last_sessions", last_sessions, ge=1)
     status_t.done()
 
+    sizing: SizingConfig | None = None
+    sizing_t = root.table("sizing", optional=True)
+    if sizing_t is not None:
+        headroom = sizing_t.number("headroom")
+        _range("sizing.headroom", headroom, ge=0, lt=1)
+        band = sizing_t.number("rebalance_band")
+        _range("sizing.rebalance_band", band, gt=0, lt=1)
+        min_notional = sizing_t.number("min_order_notional_usd")
+        _range("sizing.min_order_notional_usd", min_notional, gt=0)
+        share_mode = sizing_t.string("share_mode")
+        if share_mode not in ("fractional", "whole"):
+            raise ConfigError("sizing.share_mode must be 'fractional' or 'whole' (one value, no list)")
+        sizing_t.done()
+        step = Decimal("0.000001") if share_mode == "fractional" else Decimal(1)
+        sizing = SizingConfig(headroom, band, min_notional, share_mode, step)
+
+    strategy: StrategyConfig | None = None
+    strategy_t = root.table("strategy", optional=True)
+    if strategy_t is not None:
+        source = strategy_t.string("source")
+        if source not in ("file", "strategy"):
+            raise ConfigError("strategy.source must be 'file' or 'strategy'")
+        prereg = strategy_t.string("prereg")
+        lookback = strategy_t.integer("lookback_sessions")
+        _range("strategy.lookback_sessions", lookback, ge=1)
+        top_k = strategy_t.integer("top_k")
+        _range("strategy.top_k", top_k, ge=1)
+        strategy_t.done()
+        strategy = StrategyConfig(source, prereg, lookback, top_k)
+
     root.done()
     return TradaConfig(
         path=config_path,
@@ -319,6 +370,8 @@ def load_config(path: str | Path) -> TradaConfig:
         reconciliation=ReconciliationConfig(cash_tolerance),
         certificate=CertificateConfig(cert_file, max_age_days),
         status=StatusConfig(last_sessions),
+        sizing=sizing,
+        strategy=strategy,
     )
 
 
@@ -355,6 +408,10 @@ def load_limits(path: str | Path) -> tuple[Limits, str]:
     _range("limits.daily_loss_limit", daily_loss, gt=0, lt=1)
     drawdown = t.number("max_drawdown_from_peak")
     _range("limits.max_drawdown_from_peak", drawdown, gt=0, lt=1)
+    price_deviation = t.number("max_price_deviation")
+    _range("limits.max_price_deviation", price_deviation, gt=0, le=Decimal("0.05"))
+    buy_reserve = t.number("buy_reserve")
+    _range("limits.buy_reserve", buy_reserve, ge=0, lt=1)
     t.done()
     root.done()
     limits = Limits(
@@ -368,5 +425,7 @@ def load_limits(path: str | Path) -> tuple[Limits, str]:
         min_cash_buffer=cash_buffer,
         daily_loss_limit=daily_loss,
         max_drawdown_from_peak=drawdown,
+        max_price_deviation=price_deviation,
+        buy_reserve=buy_reserve,
     )
     return limits, limits_hash
