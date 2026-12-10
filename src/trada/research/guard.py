@@ -202,7 +202,8 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
     return manifest["files"], snap_digest, history, manifest
 
 
-def _quality_errors(history: History, prereg: Prereg, resolutions, research: Path) -> list[str]:
+def _quality_errors(history: History, prereg: Prereg, resolutions, research: Path,
+                    vendor_hosts: tuple[str, ...] = ()) -> list[str]:
     """The same bounded quality checks as acceptance, including the SHV start, check 11
     with the calendar close, and verified confirmations (review 8 / SME 5, 9)."""
     from trada.data.quality import run_quality_checks, verify_confirmations, SHV_INCEPTION
@@ -220,7 +221,9 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
                                     required_end=TRAIN_CUTOFF, required_symbols=required_symbols,
                                     symbol_starts=symbol_starts, notice_check=True)
         verified, conf_errors = verify_confirmations(resolutions, report, history,
-                                                     research / "acceptance", cutoff=TRAIN_CUTOFF)
+                                                     research / "acceptance", cutoff=TRAIN_CUTOFF,
+                                                     vendor_hosts=vendor_hosts,
+                                                     fee_sha256=prereg.fees.document_sha256)
         errors.extend(conf_errors)
         unresolved = report.unresolved(verified)
         if not report.field_definitions_ok or unresolved:
@@ -333,6 +336,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     files: tuple[dict, ...] = ()
     acceptance_digest = None
     history = None
+    vendor_hosts: tuple[str, ...] = ()
     try:
         vintages = load_vintages(pdir / "base-trend-001.vintages.toml")
         vintages_sha256 = vintages.sha256
@@ -352,15 +356,23 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                 if not report_path.is_file():
                     errors.append("the acceptance report is missing")
                 else:
-                    acceptance_digest = hash_canonical(json.loads(report_path.read_text("utf-8")))
+                    report_doc = json.loads(report_path.read_text("utf-8"))
+                    acceptance_digest = hash_canonical(report_doc)
+                    vendor_hosts = tuple(report_doc.get("vendor_hosts", ()))
                     if acceptance_digest != vintage.acceptance_report_digest:
                         errors.append("the acceptance report digest differs from the vintage entry")
+                    # L-5: the accepted report must name the approved registration the
+                    # run uses, not another registration's vintage.
+                    reg = report_doc.get("registration", {})
+                    if reg.get("sha256") != prereg.sha256 or reg.get("id") != prereg.id:
+                        errors.append("the acceptance report names a different registration")
     except (GuardError, FileNotFoundError, OSError, PreregError) as exc:
         errors.append(f"vintage check failed: {exc}")
 
     # 7. The same bounded quality checks as acceptance, before any run_started record.
     if history is not None and vintage is not None:
-        errors.extend(_quality_errors(history, prereg, resolutions.entries, research))
+        errors.extend(_quality_errors(history, prereg, resolutions.entries, research,
+                                      vendor_hosts=vendor_hosts))
 
     # 8. The ledger chain is intact, its identity equals the vintage entry, and the
     #    newest vintage_accepted record matches the vintage snapshot, report and scope.
@@ -374,6 +386,11 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
         if vintage is not None and ledger.identity() != vintage.ledger_identity:
             errors.append("the ledger identity differs from the vintage entry")
         records = ledger.records()
+        # L-5: the ledger genesis must name the approved registration used for the run.
+        if records and records[0]["type"] == "genesis":
+            g = records[0]["data"]
+            if g.get("registration_sha256") != prereg.sha256 or g.get("registration") != prereg.id:
+                errors.append("the ledger genesis names a different registration")
         if vintage is not None:
             accepted_numbers = [r["data"].get("number") for r in records
                                 if r["type"] == "vintage_accepted"]

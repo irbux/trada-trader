@@ -170,12 +170,15 @@ def run_real_window(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCa
     result = run_backtest(history, prereg, limits, sizing, spec)
     bench = run_benchmark(history, prereg, sizing, start=TRAIN_START, end=TRAIN_CUTOFF, pair=(1, 0))
     # Fold 1 starts before SHV exists: the report shows the rate-0 value only (A.9).
+    # L-6: this internal calculation returns an UNLABELED result. Only the guarded,
+    # ledger-backed CLI entry point labels a report as real data (source, synthetic=False).
     report = build_report(result, bench, registration=prereg.id, registration_sha256=prereg.sha256,
-                          variant=variant, pair=(1, 0), source=prereg.data_source,
+                          variant=variant, pair=(1, 0), source="unlabeled",
                           start=TRAIN_START.isoformat(), end=TRAIN_CUTOFF.isoformat(),
                           initial_equity=prereg.initial_equity_usd,
                           costs_per_side_bps=prereg.costs.per_side * Decimal(10000),
                           synthetic=False)
+    report["real_data"] = False
     outcome = VariantOutcome(variant, [float(d.daily_return) for d in result.days],
                              result.first_kill is not None, result.first_funding_failure is not None)
     return report, outcome

@@ -371,16 +371,11 @@ def load_resolutions(path: str | Path) -> ResolutionsFile:
         raise PreregError("resolutions entry must be a list of tables")
     entries: list[Resolution] = []
     for item in entries_raw:
-        item = dict(item)
-        replacement = item.pop("replacement", None)
-        if replacement is not None and (
-                not isinstance(replacement, dict)
-                or not all(isinstance(k, str) and isinstance(v, str) for k, v in replacement.items())):
-            raise PreregError("entry.replacement must be a table of string fields (Q-A)")
-        v = _validate(item, _ENTRY_SCHEMA, "entry")
+        # The removed inline replacement table is an unknown field (ruling L-8). Only
+        # the fields retained by items 7 and 13 are accepted.
+        v = _validate(dict(item), _ENTRY_SCHEMA, "entry")
         entries.append(Resolution(v["kind"], v["record_digest"], v["independent_source"],
-                                  v["reviewer"], v["replacement_digest"], v["author"],
-                                  replacement=replacement))
+                                  v["reviewer"], v["replacement_digest"], v["author"]))
     extra = set(data) - {"schema", "registration", "entry"}
     if extra:
         raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
@@ -552,6 +547,16 @@ def load_vintages(path: str | Path) -> VintagesFile:
         v = _validate(item, _VINTAGE_ENTRY_SCHEMA, "entry")
         if v["scope"] not in ("train-1", "full"):
             raise PreregError("vintage scope must be 'train-1' or 'full'")
+        # A finalized owner entry, not the printed template (ruling L-5). The acceptance
+        # date must be a real ISO date; the owner and reason must be completed fields.
+        try:
+            date.fromisoformat(v["accepted_on"])
+        except ValueError:
+            raise PreregError("vintage accepted_on must be a real ISO date (YYYY-MM-DD)")
+        if re.fullmatch(r"<[^>]*>", v["accepted_by"]):
+            raise PreregError("vintage accepted_by must name the owner, not the printed template")
+        if re.fullmatch(r"<[^>]*>", v["reason"]):
+            raise PreregError("vintage reason must be completed, not the printed template")
         entries.append(Vintage(v["number"], v["snapshot_digest"], v["source"], v["plan"],
                                v["schema"], v["retrieval_time"], v["calendar_hash"], v["scope"],
                                v["ledger_identity"], v["acceptance_report_digest"],
