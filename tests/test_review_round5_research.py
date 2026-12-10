@@ -183,22 +183,64 @@ class _FakeSource:
 
 
 def _fetch_env(tmp_path, monkeypatch, *, with_build=True, with_ledger=True):
+    """A temp git repo with a committed proposal, approval (2) and reviewed build (3),
+    plus a ledger whose genesis matches the registration (finding 1 / SME 6)."""
+    import hashlib
+    import subprocess
     import uuid
+    import trada
+    from trada.config import SizingConfig, load_limits
+    from trada.prereg import load_registration
+    from trada.research.guard import settings_digest, source_tree_digest
     base = tmp_path / uuid.uuid4().hex
     repo = base / "repo"
     (repo / "prereg").mkdir(parents=True)
-    for name in ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml",
-                 "base-trend-001.approval.toml"):
+    for name in ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml"):
         (repo / "prereg" / name).write_bytes((REPO / "prereg" / name).read_bytes())
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    def commit(msg):
+        git("add", "-A")
+        git("commit", "-qm", msg)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    proposal = commit("proposal")
+
+    def sha(name):
+        return hashlib.sha256((repo / "prereg" / name).read_bytes()).hexdigest()
+
+    (repo / "prereg" / "base-trend-001.approval.toml").write_text(
+        'schema = "trada/prereg-approval/1"\nregistration = "base-trend-001"\n'
+        f'proposal_commit = "{proposal}"\n'
+        f'registration_sha256 = "{sha("base-trend-001.toml")}"\n'
+        f'evidence_sha256 = "{sha("base-trend-001.evidence.md")}"\n'
+        f'resolutions_initial_sha256 = "{sha("base-trend-001.resolutions.toml")}"\n'
+        'approved_by = "irbux"\napproved_on = "2026-12-09"\ngate = "test"\n')
+    commit("approval")  # commit 2
+
+    p = load_registration(repo / "prereg" / "base-trend-001.toml")
+    package_dir = Path(trada.__file__).resolve().parent
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
+                          p.sizing.share_mode, p.sizing.quantity_step)
     if with_build:
         (repo / "prereg" / "base-trend-001.build.toml").write_text(
             'schema = "trada/prereg-build/1"\nregistration = "base-trend-001"\n'
-            'code_commit = "x"\nsource_tree_digest = "sha256:x"\nsettings_digest = "sha256:x"\n'
+            f'code_commit = "{proposal}"\n'
+            f'source_tree_digest = "{source_tree_digest(package_dir)}"\n'
+            f'settings_digest = "{settings_digest(p, limits, sizing)}"\n'
             'review_references = ["qa"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-09"\n')
+        commit("build")  # commit 3
     research = base / "research"
     research.mkdir()
     if with_ledger:
-        init_ledger(research, FixedClock(NOW), "base-trend-001", "sha256:reg")
+        init_ledger(research, FixedClock(NOW), p.id, p.sha256)
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
     monkeypatch.setenv("TRADA_PREREG_DIR", str(repo / "prereg"))
     monkeypatch.setenv("TRADA_CACHE_DIR", str(base / "cache"))

@@ -484,6 +484,19 @@ def cmd_research(args: argparse.Namespace) -> int:
         if prereg_path is None:
             raise UsageError("research init needs --prereg")
         prereg = load_registration(prereg_path)
+        # A.11 / Q1: the ledger is initialized only after the reviewed build (commit 3)
+        # is committed. A registration alone is not enough (finding 1 / SME 6).
+        from trada.research.guard import check_fetch_authorization
+        import trada as _trada
+        prereg_dir = prereg_path.parent
+        errors = check_fetch_authorization(repo_dir=prereg_dir.parent, prereg_dir=prereg_dir,
+                                           research_dir=research_dir,
+                                           package_dir=Path(_trada.__file__).resolve().parent,
+                                           need_ledger=False)
+        if errors:
+            for error in errors:
+                _err(f"research init: {error}")
+            return ExitCode.USAGE
         record = init_ledger(research_dir, SystemClock(), prereg.id, prereg.sha256)
         _out(f"ledger started: identity {record['hash']}")
         return ExitCode.OK

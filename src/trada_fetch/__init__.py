@@ -23,22 +23,14 @@ from trada_fetch.source import EodhdSource, FakeOpener, SourceError
 SEAL_AFTER = date(2011, 2, 1)
 
 
-def _prerequisites() -> list[str]:
-    """A.11 step 5: commit 2, the build authorization and the ledger must exist."""
-    missing: list[str] = []
-    research = os.environ.get("TRADA_RESEARCH_DIR")
-    if not research:
-        missing.append("TRADA_RESEARCH_DIR is required")
-        return missing
-    research_dir = Path(research)
-    if not (research_dir / "ledger" / "run-ledger.jsonl").exists():
-        missing.append("the run ledger does not exist (trada research init)")
-    prereg_dir = Path(os.environ.get("TRADA_PREREG_DIR", "prereg"))
-    if not (prereg_dir / "base-trend-001.approval.toml").exists():
-        missing.append("the owner approval (commit 2) does not exist")
-    if not (prereg_dir / "base-trend-001.build.toml").exists():
-        missing.append("the build authorization (commit 3) does not exist")
-    return missing
+def _prerequisites(research: Path, prereg_dir: Path) -> list[str]:
+    """A.11 step 5 / Q1: the committed approval (2), the committed reviewed build (3)
+    and a ledger whose identity matches the registration. Not a vintage (finding 1)."""
+    from trada.research.guard import check_fetch_authorization
+    import trada
+    package_dir = Path(trada.__file__).resolve().parent
+    return check_fetch_authorization(repo_dir=prereg_dir.parent, prereg_dir=prereg_dir,
+                                     research_dir=research, package_dir=package_dir)
 
 
 def _dirs() -> tuple[Path, Path, Path]:
@@ -175,13 +167,19 @@ def _fetch_snapshot(prereg, cache: Path, research: Path) -> int:
 
 def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
          start: date | None = None, end: date | None = None) -> int:
-    missing = _prerequisites()
+    if not os.environ.get("TRADA_RESEARCH_DIR"):
+        print("refused: TRADA_RESEARCH_DIR is required")
+        return 64
+    if not os.environ.get("TRADA_CACHE_DIR"):
+        print("refused: TRADA_CACHE_DIR is required")
+        return 64
+    research, prereg_dir, cache = _dirs()
+    missing = _prerequisites(research, prereg_dir)
     if missing:
         for item in missing:
             print(f"refused: {item}")
         return 64
     from trada.prereg import load_registration
-    research, prereg_dir, cache = _dirs()
     prereg = load_registration(prereg_dir / "base-trend-001.toml")
     if source_obj is None:
         if source != "eodhd":

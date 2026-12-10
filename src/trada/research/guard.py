@@ -20,9 +20,9 @@ from trada.config import Limits, SizingConfig
 from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_content_digest,
                               event_content_digest, generation_digest, _read_csv)
 from trada.data.calendar import ExchangeCalendar
-from trada.prereg import (Approval, Prereg, VintagesFile, check_fold_dates, check_limits_and_sizing,
-                          load_approval, load_build, load_registration, load_resolutions,
-                          load_vintages)
+from trada.prereg import (Approval, Prereg, PreregError, VintagesFile, check_fold_dates,
+                          check_limits_and_sizing, load_approval, load_build, load_registration,
+                          load_resolutions, load_vintages)
 
 
 class GuardError(ValueError):
@@ -141,6 +141,62 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
     if snap_digest != vintage.snapshot_digest:
         raise GuardError("the snapshot digest differs from the vintage entry")
     return manifest["files"], snap_digest
+
+
+def check_fetch_authorization(*, repo_dir: str | Path, prereg_dir: str | Path,
+                              research_dir: str | Path, package_dir: str | Path,
+                              limits: Limits | None = None,
+                              sizing_config: SizingConfig | None = None,
+                              need_ledger: bool = True) -> list[str]:
+    """A.11 / Q1: fetch needs the committed approval (commit 2), the committed reviewed
+    build (commit 3) and a ledger whose genesis matches the registration. It does NOT
+    need a vintage. The build must be a valid, committed authorization, not an empty or
+    uncommitted file (finding 1 / SME 6)."""
+    errors: list[str] = []
+    repo, pdir, research = Path(repo_dir), Path(prereg_dir), Path(research_dir)
+    try:
+        prereg = load_registration(pdir / "base-trend-001.toml")
+    except (PreregError, OSError) as exc:
+        return [f"the registration is missing or invalid: {exc}"]
+    try:
+        head = _git(repo, "rev-parse", "HEAD")
+        approval = load_approval(pdir / "base-trend-001.approval.toml")
+        if not _is_ancestor(repo, approval.proposal_commit, head):
+            errors.append("the approval does not come after the proposal commit")
+        approval_commit = _added_commit(repo, "prereg/base-trend-001.approval.toml")
+        build = load_build(pdir / "base-trend-001.build.toml")
+        build_commit = _added_commit(repo, "prereg/base-trend-001.build.toml")
+        if approval_commit == build_commit:
+            errors.append("the approval and the build must be distinct commits")
+        elif not _is_ancestor(repo, approval_commit, build_commit):
+            errors.append("the build authorization does not follow the approval commit")
+        if not _is_ancestor(repo, build.code_commit, head):
+            errors.append("the reviewed code commit is not in the history")
+        if source_tree_digest(package_dir) != build.source_tree_digest:
+            errors.append("the running source tree differs from the reviewed build")
+        if limits is not None and sizing_config is not None:
+            if settings_digest(prereg, limits, sizing_config) != build.settings_digest:
+                errors.append("the effective settings differ from the reviewed build")
+    except (GuardError, PreregError, FileNotFoundError, OSError) as exc:
+        errors.append(f"the build authorization is missing, uncommitted or invalid: {exc}")
+    if need_ledger:
+        try:
+            from trada.research.ledger import Ledger
+            from trada.clock import SystemClock
+            ledger = Ledger(research, SystemClock())
+            ok, detail = ledger.verify()
+            if not ok:
+                errors.append(f"the ledger chain is broken: {detail}")
+            records = ledger.records()
+            if not records or records[0]["type"] != "genesis":
+                errors.append("the ledger has no genesis record")
+            else:
+                g = records[0]["data"]
+                if g.get("registration") != prereg.id or g.get("registration_sha256") != prereg.sha256:
+                    errors.append("the ledger identity does not match the registration")
+        except Exception as exc:
+            errors.append(f"the ledger check failed: {exc}")
+    return errors
 
 
 def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
