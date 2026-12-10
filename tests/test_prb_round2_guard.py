@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 import subprocess
+from datetime import date
 from pathlib import Path
 
 import trada
@@ -75,9 +76,9 @@ def test_f4_head_mismatch_is_refused(tmp_path, monkeypatch):
 
 def test_f4_dirty_checkout_is_refused(tmp_path, monkeypatch):
     repo, research, p = _complete_scenario(tmp_path)
-    _provenance(monkeypatch, repo)
     # An untracked file makes the checkout dirty without touching any frozen hash.
     (repo / "scratch.txt").write_text("dirty", encoding="utf-8")
+    _provenance(monkeypatch, repo)
     result = _auth(repo, research, p)
     assert not result.ok
     assert any("not clean" in e for e in result.errors)
@@ -85,26 +86,23 @@ def test_f4_dirty_checkout_is_refused(tmp_path, monkeypatch):
 
 def test_f4_uncommitted_build_blob_is_refused(tmp_path, monkeypatch):
     repo, research, p = _complete_scenario(tmp_path)
-    # Change the working build file and commit it: the checkout is clean and HEAD matches,
-    # but the bytes differ from the blob at the commit that authorized the build.
+    # An uncommitted working change differs from the committed bytes at HEAD (R-2).
     build = repo / "prereg" / "base-trend-001.build.toml"
     build.write_text(build.read_text() + "\n# tampered\n", encoding="utf-8")
-    _commit(repo, "tamper build")
     _provenance(monkeypatch, repo)
     result = _auth(repo, research, p)
     assert not result.ok
-    assert any("working build file differs" in e for e in result.errors)
+    assert any("committed bytes at HEAD" in e for e in result.errors)
 
 
 def test_f4_uncommitted_vintages_blob_is_refused(tmp_path, monkeypatch):
     repo, research, p = _complete_scenario(tmp_path)
     vintages = repo / "prereg" / "base-trend-001.vintages.toml"
     vintages.write_text(vintages.read_text() + "\n# tampered\n", encoding="utf-8")
-    _commit(repo, "tamper vintages")
     _provenance(monkeypatch, repo)
     result = _auth(repo, research, p)
     assert not result.ok
-    assert any("working vintages file differs" in e for e in result.errors)
+    assert any("committed bytes at HEAD" in e for e in result.errors)
 
 
 def test_f4_vintage_receipt_must_match_the_vintage(tmp_path, monkeypatch):
@@ -187,3 +185,61 @@ def test_sme6_guard_refuses_a_full_scope_vintage_without_runner_frozen(tmp_path,
     result = _auth(repo, research, p)
     assert not result.ok
     assert any("runner_frozen" in e for e in result.errors)
+
+
+def test_r1_zero_tracked_package_files_at_head_fails(tmp_path, monkeypatch):
+    repo, research, p = _complete_scenario(tmp_path)
+    # Remove the package files from HEAD: the running package has no committed source.
+    subprocess.run(["git", "rm", "-r", "-q", "--cached", "src"], cwd=repo, check=True,
+                   capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "drop src"], cwd=repo, check=True, capture_output=True)
+    _provenance(monkeypatch, repo)
+    result = _auth(repo, research, p)
+    assert not result.ok
+    assert any("zero tracked package files" in e for e in result.errors)
+
+
+def test_r1_writable_checkout_fails(tmp_path, monkeypatch):
+    import os
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    os.chmod(repo, 0o755)  # a writable mount is not the read-only deploy checkout
+    result = _auth(repo, research, p)
+    assert not result.ok
+    assert any("read-only mount" in e for e in result.errors)
+
+
+def test_r11_guard_refuses_a_stress_pair(tmp_path, monkeypatch):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
+                                sizing_config=_sizing(p), allowed_symbols=limits.allowed_symbols,
+                                calendar=CAL, research_dir=research, package_dir=PKG,
+                                window="train-1", pair=(2, 0))
+    assert not result.ok
+    assert any("pair (1, 0)" in e for e in result.errors)
+
+
+def test_r11_guard_refuses_a_non_train1_window(tmp_path, monkeypatch):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    result = authorize_real_run(repo_dir=repo, prereg_dir=repo / "prereg", limits=limits,
+                                sizing_config=_sizing(p), allowed_symbols=limits.allowed_symbols,
+                                calendar=CAL, research_dir=research, package_dir=PKG,
+                                window="oos-1", pair=(1, 0))
+    assert not result.ok
+    assert any("train-1 window" in e for e in result.errors)
+
+
+def test_r8_guard_returns_a_verified_history(tmp_path, monkeypatch):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    result = _auth(repo, research, p)
+    assert result.ok, result.errors
+    # The guard returns one immutable History built from the hashed bytes (R-8).
+    assert result.history is not None
+    assert set(result.history.symbols) == set(p.symbols)
+    assert all(b.day <= date(2011, 2, 1) for s in result.history.symbols
+               for b in result.history.bars_of(s))

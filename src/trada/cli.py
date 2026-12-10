@@ -417,31 +417,28 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     if not research_dir:
         _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
         return ExitCode.USAGE
-    from trada.research.guard import authorize_real_run, deploy_checkout, GuardError
-    from trada.prereg import load_approval, load_build
+    import trada.research.guard as guard
     import trada as _trada
     package_dir = Path(_trada.__file__).resolve().parent
-    prereg_dir = Path(args.prereg).parent
-    try:
-        checkout = deploy_checkout()
-    except GuardError as exc:
-        _err(f"refused: {exc}")
-        return ExitCode.USAGE
-    result = authorize_real_run(repo_dir=checkout, prereg_dir=prereg_dir,
-                                limits=limits, sizing_config=config.sizing,
-                                allowed_symbols=limits.allowed_symbols, calendar=calendar,
-                                research_dir=research_dir, package_dir=package_dir,
-                                window=args.window, pair=pair)
+    # R-1: the checkout is the one fixed container path; the registration and
+    # authorizations come from that verified checkout, not a separate argument.
+    checkout = guard.CHECKOUT
+    prereg_dir = checkout / "prereg"
+    result = guard.authorize_real_run(prereg_dir=prereg_dir,
+                                      limits=limits, sizing_config=config.sizing,
+                                      allowed_symbols=limits.allowed_symbols, calendar=calendar,
+                                      research_dir=research_dir, package_dir=package_dir,
+                                      window=args.window, pair=pair)
     if not result.ok:
         for error in result.errors:
             _err(f"guard: {error}")
         return ExitCode.USAGE
-    # The guard authorized the run: use the registration it verified throughout (R3).
+    # The guard authorized the run: use the inputs it verified, parsed once (R3, R-8).
     prereg = result.registration
     vintage = result.vintage
-    approval = load_approval(prereg_dir / "base-trend-001.approval.toml")
-    build = load_build(prereg_dir / "base-trend-001.build.toml")
-    resolutions = load_resolutions(prereg_dir / "base-trend-001.resolutions.toml").entries
+    approval = result.approval
+    build = result.build
+    resolutions = result.resolutions
     identity = _run_identity(prereg, approval, build, vintage, calendar, limits, config.sizing,
                              package_dir, args.window, pair, vintage.snapshot_digest, guard=result)
     from trada.clock import SystemClock
@@ -452,6 +449,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     from trada.backtest.report import render_text
     from trada.research.selection import select_winner
     outcomes = []
+    displays = []
     for variant in variants:
         run_identity = {**identity, "variant": variant}
         # The dated parameter schedule is part of the run identity (A.10, finding 11).
@@ -465,7 +463,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         try:
             report, outcome = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir,
                                                      variant=variant, resolutions=resolutions,
-                                                     files=list(result.files))
+                                                     history=result.history)
             outcomes.append(outcome)
             report["identity"] = run_identity
             report["vintage"] = vintage.number
@@ -482,25 +480,24 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             ledger.append("run_failed", {"sequence": seq, "error": str(exc)})
             _err(f"run failed: {exc}")
             return ExitCode.DATA if isinstance(exc, BacktestError) else ExitCode.INTERNAL
-        display = {**report, "ledger": {"sequence": seq, "head": completed["hash"]}}
-        if args.json:
-            _out(canonical_dumps(display))
-        else:
-            _out(render_text(display))
+        displays.append({**report, "ledger": {"sequence": seq, "head": completed["hash"]}})
+        if not args.json:
+            _out(render_text(displays[-1]))
     if args.variant == "all":
         # Select once from the six baseline (1, 0) training results; report the verdict
         # separately from the individual reports (A.5, A.6, SME 1 / R10 / finding 10).
         selection = select_winner(outcomes)
+        selection_payload = {
+            "baseline_pair": list(runner.BASELINE_PAIR),
+            "variants": [{"variant": n, "score": str(selection.scores[n]),
+                          "comparison_score": (str(selection.rounded[n])
+                                               if selection.rounded[n] is not None else None),
+                          "eligible": selection.eligible[n]}
+                         for n in range(1, prereg.trials + 1)],
+            "winner": selection.winner, "cannot_certify": selection.cannot_certify}
         if args.json:
-            payload = {"selection": {
-                "baseline_pair": list(runner.BASELINE_PAIR),
-                "variants": [{"variant": n, "score": str(selection.scores[n]),
-                              "comparison_score": (str(selection.rounded[n])
-                                                   if selection.rounded[n] is not None else None),
-                              "eligible": selection.eligible[n]}
-                             for n in range(1, prereg.trials + 1)],
-                "winner": selection.winner, "cannot_certify": selection.cannot_certify}}
-            _out(canonical_dumps(payload))
+            # One JSON document for the whole real --variant all output (review 15).
+            _out(canonical_dumps({"selection": selection_payload, "results": displays}))
         else:
             _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
             for n in range(1, prereg.trials + 1):
@@ -508,6 +505,8 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                 _out(f"variant {n}: score {selection.scores[n]} ({mark})")
             _out(f"winner: {selection.winner}" if selection.winner is not None
                  else "winner: none (cannot certify)")
+    elif args.json:
+        _out(canonical_dumps(displays[0]))
     return ExitCode.OK
 
 
@@ -526,11 +525,18 @@ def cmd_research(args: argparse.Namespace) -> int:
         # A.11 / Q1: the ledger is initialized only after the reviewed build (commit 3)
         # is committed. A registration alone is not enough (finding 1 / SME 6).
         from trada.research.guard import check_fetch_authorization
+        from trada.config import SizingConfig, load_limits
         import trada as _trada
         prereg_dir = prereg_path.parent
-        errors = check_fetch_authorization(repo_dir=prereg_dir.parent, prereg_dir=prereg_dir,
+        repo = prereg_dir.parent
+        limits, _ = load_limits(repo / "config" / "limits.toml")
+        sizing = SizingConfig(prereg.sizing.headroom, prereg.sizing.rebalance_band,
+                              prereg.sizing.min_order_notional_usd, prereg.sizing.share_mode,
+                              prereg.sizing.quantity_step)
+        errors = check_fetch_authorization(repo_dir=repo, prereg_dir=prereg_dir,
                                            research_dir=research_dir,
                                            package_dir=Path(_trada.__file__).resolve().parent,
+                                           limits=limits, sizing_config=sizing,
                                            need_ledger=False)
         if errors:
             for error in errors:

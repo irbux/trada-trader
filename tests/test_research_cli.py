@@ -145,6 +145,9 @@ def _complete_scenario(tmp_path):
     (repo / "prereg").mkdir(parents=True)
     for name in ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml"):
         (repo / "prereg" / name).write_bytes((REPO / "prereg" / name).read_bytes())
+    # R-1: the checkout tracks the running package files at HEAD; commit src and config.
+    shutil.copytree(REPO / "src", repo / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(REPO / "config", repo / "config")
 
     def git(*args):
         subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
@@ -238,12 +241,15 @@ def _complete_scenario(tmp_path):
 
 
 def _provenance(monkeypatch, repo):
-    """Bind the image code commit to the checkout HEAD and point the image deploy
-    checkout at the temp repo (finding 4)."""
+    """Bind the image code commit to the checkout HEAD, point the fixed container
+    checkout at the temp repo, and make it a read-only mount (R-1)."""
+    import os
+    import trada.research.guard as guard
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                           text=True, check=True).stdout.strip()
     monkeypatch.setenv("TRADA_CODE_COMMIT", head)
-    monkeypatch.setenv("TRADA_DEPLOY_CHECKOUT", str(repo))
+    monkeypatch.setattr(guard, "CHECKOUT", repo, raising=False)
+    os.chmod(repo, 0o555)
     return head
 
 

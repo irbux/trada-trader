@@ -207,6 +207,8 @@ def _fetch_env(tmp_path, monkeypatch, *, with_build=True, with_ledger=True):
     (repo / "prereg").mkdir(parents=True)
     for name in ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml"):
         (repo / "prereg" / name).write_bytes((REPO / "prereg" / name).read_bytes())
+    import shutil
+    shutil.copytree(REPO / "config", repo / "config")  # R-2: the fetch prereq reads the settings
 
     def git(*args):
         subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)

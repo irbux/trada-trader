@@ -9,7 +9,6 @@ RUN pip wheel --no-cache-dir --no-deps --wheel-dir /dist .
 FROM python:3.12-slim-bookworm
 ARG TRADA_CODE_COMMIT=unknown
 ENV TRADA_CODE_COMMIT=${TRADA_CODE_COMMIT} \
-    TRADA_DEPLOY_CHECKOUT=/srv/agent-hub/deploy/trada/trada-trader \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 COPY --from=build /dist /tmp/dist

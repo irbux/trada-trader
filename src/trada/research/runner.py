@@ -198,9 +198,13 @@ def read_snapshot(snapshot_dir: Path, calendar: ExchangeCalendar, *, cutoff: dat
 def run_real_window(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
                     snapshot_dir: Path, *, variant: int = 1,
                     resolutions: tuple[Resolution, ...] = (),
-                    files: list[dict] | None = None) -> dict[str, Any]:
-    """The first training window only, the pair (1, 0), rows up to 2011-02-01."""
-    history = read_snapshot(snapshot_dir, calendar, cutoff=TRAIN_CUTOFF, files=files)
+                    files: list[dict] | None = None,
+                    history: History | None = None) -> dict[str, Any]:
+    """The first training window only, the pair (1, 0), rows up to 2011-02-01.
+    ``history`` is the guard's verified, bounded input (R-8); when given, no file is
+    opened again. Without it the snapshot is read (used by direct tests)."""
+    if history is None:
+        history = read_snapshot(snapshot_dir, calendar, cutoff=TRAIN_CUTOFF, files=files)
     _quality(history, prereg, required_start=prereg.history_start, required_end=TRAIN_CUTOFF,
              resolutions=resolutions)
     params = prereg.variant_params(variant)

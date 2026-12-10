@@ -25,12 +25,22 @@ SEAL_AFTER = date(2011, 2, 1)
 
 def _prerequisites(research: Path, prereg_dir: Path) -> list[str]:
     """A.11 step 5 / Q1: the committed approval (2), the committed reviewed build (3)
-    and a ledger whose identity matches the registration. Not a vintage (finding 1)."""
+    and a ledger whose identity matches the registration. Not a vintage (finding 1).
+    R-2: also check the effective execution settings against the committed build."""
     from trada.research.guard import check_fetch_authorization
+    from trada.config import SizingConfig, load_limits
+    from trada.prereg import load_registration
     import trada
     package_dir = Path(trada.__file__).resolve().parent
-    return check_fetch_authorization(repo_dir=prereg_dir.parent, prereg_dir=prereg_dir,
-                                     research_dir=research, package_dir=package_dir)
+    repo = prereg_dir.parent
+    prereg = load_registration(prereg_dir / "base-trend-001.toml")
+    limits, _ = load_limits(repo / "config" / "limits.toml")
+    sizing = SizingConfig(prereg.sizing.headroom, prereg.sizing.rebalance_band,
+                          prereg.sizing.min_order_notional_usd, prereg.sizing.share_mode,
+                          prereg.sizing.quantity_step)
+    return check_fetch_authorization(repo_dir=repo, prereg_dir=prereg_dir,
+                                     research_dir=research, package_dir=package_dir,
+                                     limits=limits, sizing_config=sizing)
 
 
 def _dirs() -> tuple[Path, Path, Path]:

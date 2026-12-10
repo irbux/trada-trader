@@ -60,6 +60,22 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TRADA_CODE_COMMIT", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def restore_tmp_write(tmp_path: Path):
+    """The provenance tests make a checkout read-only (R-1). Restore write permission
+    after the test so pytest can clean the temporary tree."""
+    yield
+    for path in tmp_path.rglob("*"):
+        try:
+            os.chmod(path, 0o777)
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp_path, 0o777)
+    except OSError:
+        pass
+
+
 @pytest.fixture
 def state_dir(tmp_path: Path) -> Path:
     path = tmp_path / "state"
