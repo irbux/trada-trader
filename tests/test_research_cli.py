@@ -133,14 +133,15 @@ def test_t52_guard_refuses_without_build_and_vintage(tmp_path):
 def _bounded_bars(p):
     """Synthetic training bars: the 9 funds from 2005-01-03 and SHV from 2007-01-05."""
     from trada.data.synthetic import build_synthetic_history
-    from trada.data.quality import SHV_INCEPTION
     symbols = list(p.symbols) + [p.risk_free_proxy]
     fixture = {"schema": "trada/synthetic/1", "seed": 3, "symbols": symbols,
                "base_price": "100", "drift_bps": "2", "vol_bps": "50"}
     hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2011, 2, 1))
     bars = {s: hist.bars_of(s) for s in p.symbols}
+    # A literal historical date, not a new implementation constant, so the fixture also
+    # loads against an older head (review 6). SHV's first session is 2007-01-05.
     bars[p.risk_free_proxy] = tuple(b for b in hist.bars_of(p.risk_free_proxy)
-                                    if b.day >= SHV_INCEPTION)
+                                    if b.day >= date(2007, 1, 5))
     return bars
 
 

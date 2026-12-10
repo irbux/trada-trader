@@ -58,6 +58,10 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TRADA_CONFIG", raising=False)
     monkeypatch.delenv("TRADA_STATE_DIR", raising=False)
     monkeypatch.delenv("TRADA_CODE_COMMIT", raising=False)
+    # The vendor credential and endpoint are injected per test; no ambient key or URL
+    # leaks into a test (E1). Tests never use a real key.
+    monkeypatch.delenv("EODHD_API_TOKEN", raising=False)
+    monkeypatch.delenv("EODHD_API_URL", raising=False)
 
 
 @pytest.fixture(autouse=True)

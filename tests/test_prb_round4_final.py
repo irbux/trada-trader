@@ -495,7 +495,14 @@ def test_shouldfix_acceptance_report_carries_source_facts(tmp_path, monkeypatch)
     repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
     report = json.loads((research / "snapshots" / "vintage-1" / "report.json").read_text())
     facts = report["source_facts"]
-    for key in ("V9", "V13", "V14", "V15", "V17"):
+    for key in ("V9", "V13", "V14", "V15", "V17", "V20"):
         assert key in facts
         assert facts[key]["outstanding_limits"]
         assert facts[key]["topic"]
+    # The labels must carry the design B.2 meaning, not only a topic string (review 4).
+    assert "capital" in facts["V14"]["topic"].lower()
+    assert "payment-date" in facts["V15"]["topic"].lower() and "2005" in facts["V15"]["topic"]
+    assert "volume" in facts["V17"]["topic"].lower() and "adjusted_close" in facts["V17"]["topic"]
+    assert "notice" in facts["V20"]["topic"].lower()
+    assert "pay date" in facts["V15"]["registered_statement"]
+    assert facts["V17"]["registered_statement"] == p.raw["data"]["adjustment"]
