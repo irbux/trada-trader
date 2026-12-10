@@ -217,9 +217,10 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
 
 
 def _quality_errors(history: History, prereg: Prereg, resolutions, research: Path,
-                    vendor_hosts: tuple[str, ...] = ()) -> list[str]:
+                    vendor_hosts: tuple[str, ...] = (), source_url_validator=None) -> list[str]:
     """The same bounded quality checks as acceptance, including the SHV start, check 11
-    with the calendar close, and verified confirmations (review 8 / SME 5, 9)."""
+    with the calendar close, and verified confirmations (review 8 / SME 5, 9). The
+    shared source_url validator is injected by the real-backtest handler (X1)."""
     from trada.data.quality import run_quality_checks, verify_confirmations, SHV_INCEPTION
     errors: list[str] = []
     required_symbols = tuple(prereg.symbols)
@@ -237,7 +238,8 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
         verified, conf_errors = verify_confirmations(resolutions, report, history,
                                                      research / "acceptance", cutoff=TRAIN_CUTOFF,
                                                      vendor_hosts=vendor_hosts,
-                                                     fee_sha256=prereg.fees.document_sha256)
+                                                     fee_sha256=prereg.fees.document_sha256,
+                                                     source_url_validator=source_url_validator)
         errors.extend(conf_errors)
         unresolved = report.unresolved(verified)
         if not report.field_definitions_ok or unresolved:
@@ -251,18 +253,20 @@ def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Pat
                               package_dir: str | Path, limits: Limits | None = None,
                               sizing_config: SizingConfig | None = None,
                               need_ledger: bool = True,
-                              requested_path: str | Path | None = None) -> list[str]:
+                              requested_path: str | Path | None = None) -> tuple[list[str], Any]:
     """A.11 / Q1: fetch needs the approval (commit 2), the reviewed build (commit 3) and
     a ledger whose genesis matches the registration. It does NOT need a vintage. The
     registration, evidence and initial resolutions hashes must equal the approval, and
     the running build and effective settings must equal the newest build entry (item 12,
-    review 7 / SME 11). A requested registration file must equal the approved bytes (B1)."""
+    review 7 / SME 11). A requested registration file must equal the approved bytes (B1).
+    Return (errors, approved registration); fetch uses that object and never reopens the
+    file (X4, review 5). The registration is None when it cannot be loaded."""
     errors: list[str] = []
     pdir, research = Path(prereg_dir), Path(research_dir)
     try:
         prereg = load_registration(pdir / "base-trend-001.toml")
     except (PreregError, OSError) as exc:
-        return [f"the registration is missing or invalid: {exc}"]
+        return [f"the registration is missing or invalid: {exc}"], None
     errors.extend(_requested_registration_errors(requested_path, prereg))
     try:
         approval = load_approval(pdir / "base-trend-001.approval.toml")
@@ -288,7 +292,7 @@ def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Pat
                     errors.append("the ledger identity does not match the registration")
         except Exception as exc:
             errors.append(f"the ledger check failed: {exc}")
-    return errors
+    return errors, prereg
 
 
 def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
@@ -296,7 +300,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                        allowed_symbols: tuple[str, ...], calendar: ExchangeCalendar,
                        research_dir: str | Path, package_dir: str | Path,
                        window: str, pair: tuple[int, int],
-                       requested_path: str | Path | None = None) -> GuardResult:
+                       requested_path: str | Path | None = None,
+                       source_url_validator=None) -> GuardResult:
     errors: list[str] = []
     pdir = Path(prereg_dir)
     research = Path(research_dir)
@@ -391,7 +396,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     # 7. The same bounded quality checks as acceptance, before any run_started record.
     if history is not None and vintage is not None:
         errors.extend(_quality_errors(history, prereg, resolutions.entries, research,
-                                      vendor_hosts=vendor_hosts))
+                                      vendor_hosts=vendor_hosts,
+                                      source_url_validator=source_url_validator))
 
     # 8. The ledger chain is intact, its identity equals the vintage entry, and the
     #    newest vintage_accepted record matches the vintage snapshot, report and scope.

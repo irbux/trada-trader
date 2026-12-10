@@ -372,10 +372,16 @@ def load_resolutions(path: str | Path) -> ResolutionsFile:
     entries: list[Resolution] = []
     for item in entries_raw:
         # The removed inline replacement table is an unknown field (ruling L-8). Only
-        # the fields retained by items 7 and 13 are accepted.
-        v = _validate(dict(item), _ENTRY_SCHEMA, "entry")
+        # the fields retained by items 7 and 13 are accepted. The structured source_url
+        # is optional in the file but required for a confirmation (X1); the free-text
+        # independent_source carries the date, digest and explanation.
+        item = dict(item)
+        source_url = item.pop("source_url", "")
+        if not isinstance(source_url, str):
+            raise PreregError("entry.source_url must be a string")
+        v = _validate(item, _ENTRY_SCHEMA, "entry")
         entries.append(Resolution(v["kind"], v["record_digest"], v["independent_source"],
-                                  v["reviewer"], v["replacement_digest"], v["author"]))
+                                  v["reviewer"], v["replacement_digest"], v["author"], source_url))
     extra = set(data) - {"schema", "registration", "entry"}
     if extra:
         raise PreregError(f"unknown key: {', '.join(sorted(extra))}")

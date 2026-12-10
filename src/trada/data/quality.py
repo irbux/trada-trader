@@ -56,6 +56,10 @@ class Resolution:
     reviewer: str
     replacement_digest: str
     author: str = ""
+    # The structured independent source: exactly one URL, the only host authority (X1).
+    # The free-text independent_source carries the date, digest and explanation; no host
+    # check reads it. A confirmation with no source_url is refused.
+    source_url: str = ""
 
     def valid(self) -> bool:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
@@ -67,55 +71,30 @@ class CorrectionError(ValueError):
     """A correction lacks evidence, applicability or a valid replacement."""
 
 
-def _source_urls(reference: str) -> list[str]:
-    """Every URL in a source reference, wherever it starts (B2, review 2 / SME 1).
-    Both gates share this parser, so a prefixed citation cannot hide its host."""
-    import re
-    return re.findall(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s]+", reference)
-
-
-def _url_host(url: str) -> str:
-    # The host follows the scheme separator, up to the first path, query or fragment
-    # marker; userinfo and a port suffix are dropped. Parsed by hand so the core package
-    # keeps no network import (test_no_network).
-    rest = url.split("://", 1)[-1]
-    host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-    host = host.rsplit("@", 1)[-1].split(":", 1)[0]
-    return host.lower()
-
-
-def _is_host_or_subdomain(host: str, forbidden: str) -> bool:
-    return host == forbidden or host.endswith("." + forbidden)
-
-
-def verify_issuer_evidence(independent_source: str, acceptance_dir, *,
-                           vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None) -> dict[str, str]:
+def verify_issuer_evidence(source_url: str, independent_source: str, acceptance_dir, *,
+                           vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
+                           source_url_validator) -> dict[str, str]:
     """The independent source names a dated issuer document and a saved copy. Verify
     the date (not pending) and the SHA-256 of the saved copy under acceptance/ (R-4).
-    The reference must hold exactly one URL; its host must not be the data vendor
-    (any adapter host or a subdomain of it) or the fee document, whatever the copy
-    hash (ruling L-4, B2). Shared by the fetch path and the guard so both bind the
-    same evidence."""
+    The structured ``source_url`` holds exactly one URL; the shared validator parses it
+    and refuses the data vendor (any adapter host or a subdomain) and the fee document,
+    whatever the copy hash (ruling L-4, B2, X1). The free-text reference carries the date
+    and digest; no host check reads it. Shared by the fetch path and the guard so both
+    bind the same evidence."""
     import re
     from pathlib import Path
     from trada.canonical import sha256_hex
     acceptance_dir = Path(acceptance_dir)
+    # The structured source_url is the only host authority. The shared validator (in
+    # trada_fetch, injected) parses it with urllib.parse and refuses vendor/fee hosts.
+    try:
+        source_url_validator(source_url, vendor_hosts=vendor_hosts, fee_host=FEE_DOCUMENT_HOST)
+    except CorrectionError:
+        raise
+    except Exception as exc:
+        raise CorrectionError(str(exc))
     if not independent_source or independent_source.strip().lower() in {"vendor", "pending", "source pending"}:
         raise CorrectionError("the correction has no independent issuer evidence")
-    # Exactly one real source address, parsed wherever it appears in the reference.
-    urls = _source_urls(independent_source)
-    if len(urls) != 1:
-        raise CorrectionError("the issuer evidence must name exactly one source address")
-    host = _url_host(urls[0])
-    if not host:
-        raise CorrectionError("the issuer evidence has no identifiable source host")
-    # The data vendor cannot confirm its own flagged price (ruling L-4, review 4 / SME 4).
-    for vendor in {h.lower() for h in vendor_hosts}:
-        if _is_host_or_subdomain(host, vendor):
-            raise CorrectionError("the issuer evidence is the data vendor itself, not an independent source")
-    # The fee-document address is refused whatever the copy hash (B2, review 2).
-    if _is_host_or_subdomain(host, FEE_DOCUMENT_HOST):
-        raise CorrectionError("the issuer evidence is the fee document, not price evidence")
     dates = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", independent_source)
     if not dates:
         raise CorrectionError("the issuer evidence has no retrieval date")
@@ -148,14 +127,15 @@ def _confirm_kind(issue: "QualityIssue") -> str | None:
 
 
 def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff,
-                         vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None):
+                         vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
+                         source_url_validator):
     """Verify the committed confirmations (items 7, 13). Return (verified, errors).
 
     The only kind PR B applies is ``confirm_reported_value`` for an existing check-3
     flag of a confirmable observation type. Any other kind is an error and stops the
     check. A confirmation needs the symbol-aware affected-record digest, the replacement
     digest of the unchanged record (the event row for a dividend, the price bar otherwise),
-    an independent source that is not the data vendor or the fee document, a verified
+    a structured ``source_url`` that is not the data vendor or the fee document, a verified
     saved copy and a real date, and a reviewer who is not the author. A confirmation that
     matches no flag has no effect; one that matches a flag but fails verification stops
     the check, so the flag stays blocking. Only verified confirmations are returned.
@@ -184,18 +164,21 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
             errors.append(f"resolution {res.record_digest}: this observation is not confirmable in PR B")
             continue
         try:
-            verify_issuer_evidence(res.independent_source, acceptance_dir,
-                                   vendor_hosts=vendor_hosts, fee_sha256=fee_sha256)
+            verify_issuer_evidence(res.source_url, res.independent_source, acceptance_dir,
+                                   vendor_hosts=vendor_hosts, fee_sha256=fee_sha256,
+                                   source_url_validator=source_url_validator)
         except CorrectionError as exc:
             errors.append(f"resolution {res.record_digest}: {exc}")
             continue
         if kind == "dividend":
             # Bind the unchanged event row of the exact distribution that raised the
-            # flag: its ex-date AND its amount (ruling L-4; review 8 / SME 7). A second
-            # distribution on the same date cannot supply the replacement digest.
-            flagged_amount = Decimal(issue.inputs["amount"])
+            # flag: its full event identity, including the payment date and every event
+            # field (ruling L-4; review 8 / SME 7; X4 review 4 / SME 4). Two equal
+            # distributions on one ex-date are distinct observations and need their own
+            # confirmations.
+            flagged_event = (issue.inputs or {}).get("event")
             day_divs = tuple(d for d in history.dividends.get(issue.symbol, ())
-                             if d.ex_date == issue.day and d.amount == flagged_amount)
+                             if events_to_rows((d,), (), ())[0] == flagged_event)
             if not day_divs or not any(
                     event_content_digest(events_to_rows((d,), (), ())) == res.replacement_digest
                     for d in day_divs):
@@ -355,10 +338,15 @@ def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, 
         for div in dividends:
             if div.ex_date == bar.day and prev_close is not None and prev_close > ZERO:
                 if div.amount > th.dividend_flag * prev_close:
+                    # The flagged observation carries the full event identity (payment
+                    # date and every event field), so two equal distributions on one
+                    # ex-date are distinct observations (X4, review 4 / SME 4).
+                    from trada.data.cache import events_to_rows
+                    event_row = events_to_rows((div,), (), ())[0]
                     issues.append(_issue(3, symbol, bar.day,
                                          f"dividend above {th.dividend_flag} of the close before", is_flag=True,
                                          inputs={**_bar_content(bar), "amount": str(div.amount),
-                                                 "prev_close": str(prev_close)}))
+                                                 "prev_close": str(prev_close), "event": event_row}))
         closes.append(close)
         prev_close = close
 
@@ -425,6 +413,14 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
         bar = valid[i]
         if (bar.day in event_days and bar.vendor_adj_close is not None
                 and valid[i - 1].vendor_adj_close is not None):
+            # Both event references must be finite and positive before division: two
+            # negative closes give a positive ratio and must not pass (X4, SME 5).
+            refs = (bar.vendor_adj_close, valid[i - 1].vendor_adj_close)
+            if any(not r.is_finite() or r <= ZERO for r in refs):
+                issues.append(_issue(6, symbol, bar.day,
+                                     "vendor adjusted close on the event date and the session before must be finite and positive",
+                                     is_flag=False))
+                continue
             ours = adj[i] / adj[i - 1]
             vendor = bar.vendor_adj_close / valid[i - 1].vendor_adj_close
             if abs(ours - vendor) > th.adjustment_tolerance_event:
