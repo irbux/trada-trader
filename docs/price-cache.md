@@ -10,6 +10,7 @@ change needs a new version folder (`v2/`) and a task that names both repositorie
 ```text
 <cache>/v1/<source>/generations/<generation-id>/bars/<SYMBOL>.csv
 <cache>/v1/<source>/generations/<generation-id>/events/<SYMBOL>.csv
+<cache>/v1/<source>/generations/<generation-id>/later/<SYMBOL>.json
 <cache>/v1/<source>/generations/<generation-id>/manifest.json
 <cache>/v1/<source>/CURRENT
 ```
@@ -27,35 +28,53 @@ folder. Then it replaces `CURRENT` with one atomic rename. A reader reads
 a new bar file with an old split file. The fetcher keeps old generations for 7
 days. Readers open the cache read-only; only the fetcher writes.
 
+The `bars/` and `events/` files hold only the training rows (sessions up to and
+including 2011-02-01). The `later/<SYMBOL>.json` files hold the vendor rows for later
+sessions exactly as delivered, raw and unread. No code parses, checks, stores in a
+report or prints anything about a later session. The manifest lists each later file
+with its SHA-256 only. Changing a later row, even a malformed one, changes neither the
+training acceptance decision nor any training result.
+
 ## Fetch commands
 
 `trada fetch` ships three commands. They run in this order:
 
-1. `trada fetch bars` writes one generation. It fetches the nine traded funds
-   from the registered start and the risk-free proxy SHV from its first session
-   (2007-01-05). It compares the new generation with the prior one and records
-   the visible revisions; later revisions stay sealed.
+1. `trada fetch bars` writes one generation. It requests the nine traded funds from the
+   registered start (2005-01-03) and the risk-free proxy SHV from its own first session
+   (2007-01-05), through the registered end. It validates the training rows and keeps the
+   later rows raw and unread. It records a ledger `fetch` record naming the generation.
 2. `trada fetch check` runs the quality checks on the bounded train-1 rows (up to
-   2011-02-01). It applies the valid committed resolutions first, verifies the
-   dated vendor field evidence, and writes an acceptance report and a ledger
-   `acceptance_report` receipt. A failed recheck records a non-passing receipt
-   that invalidates an earlier pass.
-3. `trada fetch snapshot` is the owner's acceptance act. It refuses unless the
-   newest recorded check for the current generation is a pass whose digest equals
-   the report file. It writes the read-only `snapshots/vintage-N` with exactly the
-   resolved bounded rows, stages them privately and publishes with one atomic
-   rename, records `vintage_accepted`, and prints the `vintages.toml` entry.
+   2011-02-01) as a preview. It verifies the dated vendor field evidence and the
+   committed confirmations, and accepts nothing: it writes no report and no receipt.
+3. `trada fetch snapshot` is the owner's acceptance act. It runs the same checks on
+   exactly those rows in the same process, so acceptance never depends on an earlier
+   report file. Only when every check passes does it write the read-only
+   `snapshots/vintage-N`, the acceptance report beside it, and a ledger
+   `vintage_accepted` record, and print the `vintages.toml` entry. It checks its running
+   build and settings against the build authorization. A failed check writes nothing.
 
-Prerequisites for every fetch command: the committed approval (commit 2), the
-committed reviewed build (commit 3) whose source-tree and settings digests match
-the running package, and a ledger whose genesis matches the registration. The
-working authorization files must equal their committed bytes at HEAD. A vintage
-is not a prerequisite for `bars` or `check`. `check` also needs
+Prerequisites for every fetch command: the approval (commit 2), the reviewed build
+(commit 3), and a ledger whose genesis matches the registration. The registration,
+evidence and initial resolutions hashes must equal the approval file, and the running
+source tree and effective settings must equal the newest build entry. A vintage is not
+a prerequisite for `bars` or `check`. `check` and `snapshot` also need
 `TRADA_FIELD_EVIDENCE`, the dated vendor field documentation with saved copies.
 
-After `fetch snapshot` prints the entry, the owner commits it as
-`prereg/base-trend-001.vintages.toml` (commit 4). Only then can the guarded
-real-data run use the accepted vintage.
+Only `confirm_reported_value` resolutions are applied. A confirmation clears one
+check-3 flag (a large move, a large dividend or repeated equal closes); it changes no
+data. Any other resolution kind stops the check.
+
+### The SME PASS step and the owner commit
+
+The acceptance report names the checked snapshot digest, the approved build and
+registration, the field evidence with its per-field references, and one proposed
+registered close form. Whether the cited vendor definitions cover all three fields for
+the whole registered range (2005-01-03 through 2026-12-04), and which close form applies,
+is a human judgement. The SME reviews the report and records PASS in a review note. The
+owner commits only the vintage and report digests named in that PASS, as
+`prereg/base-trend-001.vintages.toml` (commit 4). Only then can the guarded real-data run
+use the accepted vintage. The guard requires the matching committed entry, snapshot,
+report and `vintage_accepted` record before a run.
 
 ## Bar rows
 
@@ -139,6 +158,8 @@ fields default to empty.
 - `files`: one entry for each bar and event file with `symbol`, `kind`,
   `first_date`, `last_date`, `row_count`, `sha256` (of the file bytes) and
   `content_digest`.
+- `later_files`: one entry for each raw later-session file with `symbol` and `sha256`
+  (of the file bytes) only. The later content is never parsed.
 - `generation_digest`: the canonical-JSON SHA-256 over all of the above.
 
 ## Content digest
@@ -155,6 +176,9 @@ it; a changed bar class, close or event does.
 
 - A reader pins one generation and reads no row after its as-of cutoff.
 - An unknown schema version is refused.
+- The guard reads each snapshot file one time, hashes those bytes and builds the
+  History from the same bytes. The runner never opens a snapshot; every run and report
+  uses that one verified History.
 - A later reader may fall back to its own vendor call when the cache is missing,
   stale or unknown, and must log the source of each fallback value. A fallback
   value can never supply a certified base signal and can never enter a research
