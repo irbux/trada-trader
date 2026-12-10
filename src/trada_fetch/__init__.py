@@ -71,6 +71,9 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
     import trada.data
     calendar = load_calendar(Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json")
     bars, dividends, splits = {}, {}, {}
+    # Seal later-session source diagnostics so a clean train-1 prefix completes (SME 10).
+    if hasattr(source_obj, "seal_after"):
+        source_obj.seal_after = SEAL_AFTER
     # Fetch the traded funds and the risk-free proxy SHV from its inception (R-6).
     symbols = tuple(prereg.symbols)
     if prereg.risk_free_proxy and prereg.risk_free_proxy not in symbols:
@@ -126,6 +129,8 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
     manifest = write_generation(cache, gen_id, meta, bars=bars, dividends=dividends, splits=splits)
     visible = [d for d in differences if d["date"] <= SEAL_AFTER.isoformat()]
     sealed = [d for d in differences if d["date"] > SEAL_AFTER.isoformat()]
+    # Later-session source data errors stay private; they never print a date (SME 10).
+    sealed = sealed + list(getattr(source_obj, "sealed", []))
     sealed_digest = hash_canonical(sealed)
     ledger = _ledger(research)
     ledger.append("fetch", {"generation_id": gen_id, "generation_digest": manifest["generation_digest"],

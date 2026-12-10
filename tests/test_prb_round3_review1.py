@@ -439,3 +439,31 @@ def test_staged_snapshot_recovers_an_orphan_directory(tmp_path, monkeypatch, cap
     assert (orphan / "manifest.json").is_file()
     accepted = [r for r in Ledger(research, FixedClock(NOW)).records() if r["type"] == "vintage_accepted"]
     assert accepted and accepted[-1]["data"]["number"] == 1
+
+
+# --- A.10: the build file supports a later reviewed authorization -------------------
+
+def test_build_file_supports_a_reviewed_update(tmp_path):
+    from trada.prereg import load_build
+    f = tmp_path / "build.toml"
+    f.write_text(
+        'schema = "trada/prereg-build/1"\nregistration = "base-trend-001"\n'
+        '[[entry]]\ncode_commit = "aaa"\nsource_tree_digest = "sha256:1"\nsettings_digest = "sha256:2"\n'
+        'review_references = ["qa"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-08"\n'
+        '[[entry]]\ncode_commit = "bbb"\nsource_tree_digest = "sha256:3"\nsettings_digest = "sha256:4"\n'
+        'review_references = ["qa2"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-09"\n')
+    assert load_build(f).code_commit == "bbb"  # the newest reviewed authorization
+
+
+# --- SME 10: a later-session source data error is sealed, not printed ---------------
+
+def test_adapter_seals_a_later_session_data_error():
+    from trada_fetch.source import EodhdSource, FakeOpener
+    url = "https://eodhd.com/api/eod/AAA?from=2005-01-03&to=2011-03-01&fmt=json"
+    rows = [{"date": "2005-01-03", "open": "100", "high": "101", "low": "99", "close": "100", "volume": "1000"},
+            {"date": "2011-03-01", "open": "", "high": "", "low": "", "close": "", "volume": ""}]
+    opener = FakeOpener({url: json.dumps(rows).encode()})
+    src = EodhdSource(opener, seal_after=date(2011, 2, 1))
+    bars = src.fetch_bars("AAA", date(2005, 1, 3), date(2011, 3, 1))
+    assert len(bars) == 1  # the clean train-1 prefix completes
+    assert src.sealed and src.sealed[0]["date"] == "2011-03-01"

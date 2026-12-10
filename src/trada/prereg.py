@@ -477,6 +477,23 @@ def load_build(path: str | Path) -> Build:
     data, digest = _read_toml(Path(path))
     if data.get("schema") != BUILD_SCHEMA:
         raise PreregError(f"build schema must be {BUILD_SCHEMA!r}")
+    # A.10: the build file supports later reviewed authorizations as append-only
+    # [[entry]] tables; the newest entry authorizes the running package (review 4).
+    if "entry" in data:
+        entries_raw = data["entry"]
+        if not isinstance(entries_raw, list) or not entries_raw:
+            raise PreregError("build entry must be a non-empty list of tables")
+        extra = set(data) - {"schema", "registration", "entry"}
+        if extra:
+            raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
+        entry_schema = {k: v for k, v in _BUILD_SCHEMA.items() if k not in {"schema", "registration"}}
+        newest = None
+        for item in entries_raw:
+            v = _validate(item, entry_schema, "entry")
+            newest = Build(data["registration"], v["code_commit"], v["source_tree_digest"],
+                           v["settings_digest"], v["review_references"], v["authorized_by"],
+                           v["authorized_on"], digest)
+        return newest
     v = _validate(data, _BUILD_SCHEMA, "")
     return Build(v["registration"], v["code_commit"], v["source_tree_digest"],
                  v["settings_digest"], v["review_references"], v["authorized_by"],

@@ -148,11 +148,16 @@ class EodhdSource(_Adapter):
     name = "eodhd"
     data_host = "eodhd.com"
 
-    def __init__(self, opener: Opener | None = None, *, retrieval_time: datetime | None = None) -> None:
+    def __init__(self, opener: Opener | None = None, *, retrieval_time: datetime | None = None,
+                 seal_after: date | None = None) -> None:
         super().__init__(opener)
         # The retrieval time bounds which sessions have closed (review 11). An aware
         # datetime; tests inject one, production uses the current UTC time.
         self._retrieval_time = retrieval_time
+        # A data error in a session after this date is sealed, not printed, so a clean
+        # train-1 prefix can complete (SME 10). The diagnostics stay available privately.
+        self.seal_after = seal_after
+        self.sealed: list[dict] = []
 
     def _closed(self, day: date, cal) -> bool:
         rt = self._retrieval_time or datetime.now(timezone.utc)
@@ -178,7 +183,13 @@ class EodhdSource(_Adapter):
                 raise SourceError(f"{symbol}: a returned date is not an exchange session")
             if not self._closed(day, cal):
                 raise SourceError(f"{symbol}: a returned session has not closed at retrieval time")
-            bars.append(_classify_bar(row))
+            try:
+                bars.append(_classify_bar(row))
+            except SourceError as exc:
+                if self.seal_after is not None and day > self.seal_after:
+                    self.sealed.append({"symbol": symbol, "date": day.isoformat(), "detail": str(exc)})
+                    continue
+                raise
         return tuple(bars)
 
     def fetch_events(self, symbol: str, start: date, end: date):
