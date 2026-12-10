@@ -28,13 +28,14 @@ from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hos
 SEAL_AFTER = date(2011, 2, 1)
 
 
-def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = None) -> list[str]:
+def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = None) -> tuple[list[str], object]:
     """A.11 step 5: the approval (commit 2), the reviewed build (commit 3) and a ledger
     whose genesis matches the registration. Not a vintage. The registration, evidence
     and initial resolutions hashes must equal the approval, and the running build and
     effective settings must equal the newest build entry (item 12, review 7 / SME 11).
     The effective settings come from the operative config (the selected --config), not
-    the registration. A missing [sizing] table is refused, not defaulted (ruling L-9)."""
+    the registration. A missing [sizing] table is refused, not defaulted (ruling L-9).
+    Return (errors, approved registration); fetch uses that object, never reopens (X4)."""
     from trada.research.guard import check_fetch_authorization
     from trada.config import load_config, load_limits, resolve_config_path
     from trada.prereg import load_registration
@@ -47,9 +48,9 @@ def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = N
         limits, _ = load_limits(config.limits_path)
         sizing = config.sizing
     except Exception as exc:
-        return [f"the operative config or registration is missing or invalid: {exc}"]
+        return [f"the operative config or registration is missing or invalid: {exc}"], None
     if sizing is None:
-        return ["the operative config has no [sizing] table; the registered sizing is required"]
+        return ["the operative config has no [sizing] table; the registered sizing is required"], None
     return check_fetch_authorization(prereg_dir=prereg_dir, research_dir=research,
                                      package_dir=package_dir, limits=limits, sizing_config=sizing)
 
@@ -119,6 +120,7 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     from trada.data.quality import run_quality_checks, verify_confirmations, SHV_INCEPTION
     from trada.prereg import load_resolutions
     from trada_fetch.field_evidence import verify_field_evidence, FieldEvidenceError
+    from trada_fetch.source_url import validate_source_url
     import json
     calendar = load_calendar(_calendar_path())
     gen_id = read_current(cache, prereg.data_source)
@@ -189,7 +191,8 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     verified, conf_errors = verify_confirmations(resolutions, report, history,
                                                  acceptance_dir, cutoff=cutoff,
                                                  vendor_hosts=adapter_hosts(prereg.data_source),
-                                                 fee_sha256=prereg.fees.document_sha256)
+                                                 fee_sha256=prereg.fees.document_sha256,
+                                                 source_url_validator=validate_source_url)
     unresolved = report.unresolved(verified)
     result.update({"history": history, "report": report, "verified": verified,
                    "evidence": evidence, "close_form": close_form})
@@ -346,13 +349,13 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
         print("refused: TRADA_CACHE_DIR is required")
         return 64
     research, prereg_dir, cache = _dirs()
-    missing = _prerequisites(research, prereg_dir, config_path)
+    missing, prereg = _prerequisites(research, prereg_dir, config_path)
     if missing:
         for item in missing:
             print(f"refused: {item}")
         return 64
-    from trada.prereg import load_registration
-    prereg = load_registration(prereg_dir / "base-trend-001.toml")
+    # Use the approved registration object the authorization step returned; never reopen
+    # the file, so a concurrent replacement cannot change the bytes fetch uses (X4).
     if source_obj is None:
         if source != "eodhd":
             print(f"refused: unknown source {source!r}")

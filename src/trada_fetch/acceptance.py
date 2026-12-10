@@ -27,7 +27,7 @@ SOURCE_FACT_TOPICS = {
     "V14": "vendor treatment of cash distributions (capital gains, returns of capital)",
     "V15": "payment-date coverage back to 2005",
     "V17": "volume split adjustment and the adjusted_close formula",
-    "V20": "split notice coverage back to 2005",
+    "V20": "declaration-date coverage of dividends and splits back to 2005",
 }
 SOURCE_FACT_LIMITS = [
     "Actual EODHD field definitions, split notices and broker behavior remain unverified.",
@@ -43,8 +43,9 @@ def _source_facts(prereg, evidence: dict) -> dict[str, Any]:
         "V14": "cash distributions only; a non-cash or due-bill marker stops the data path (A.8)",
         "V15": "every distribution needs its payment date; a missing pay date stops the run (C.2 check 5)",
         "V17": prereg.raw["data"]["adjustment"],
-        "V20": "a notice dated before the decision, or timed before the close, is known (A.8); "
-               "a visible split with no known notice stops the snapshot (check 11)",
+        "V20": "declaration dates for dividends and splits back to 2005; a notice dated before "
+               "the decision, or timed before the close, is known (A.8); a visible event with "
+               "no known notice stops the snapshot (check 11)",
     }
     supplied = evidence.get("source_facts", {}) if isinstance(evidence, dict) else {}
     facts: dict[str, Any] = {}
