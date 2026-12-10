@@ -10,6 +10,7 @@ validator lives here and is injected into the guard by the real-backtest handler
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from urllib.parse import urlsplit
 
@@ -42,6 +43,21 @@ def validate_source_url(source_url, *, vendor_hosts: tuple[str, ...] = (), fee_h
     host = (parts.hostname or "").lower()
     if not host or not _HOST_RE.fullmatch(host):
         raise SourceUrlError("source_url has no hostname made only of letters, digits, dots and hyphens")
+    # Validate the hostname labels before the vendor comparison: a trailing dot
+    # (eodhd.com.) otherwise equals no vendor host and bypasses the check. Refuse an
+    # empty label (a leading or trailing dot, or '..'), a label that starts or ends with
+    # a hyphen, and an IP-address hostname.
+    labels = host.split(".")
+    if any(not label for label in labels):
+        raise SourceUrlError("source_url hostname has an empty label (a leading or trailing dot, or '..')")
+    if any(label.startswith("-") or label.endswith("-") for label in labels):
+        raise SourceUrlError("source_url hostname label starts or ends with a hyphen")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass  # a named host, not an IP literal
+    else:
+        raise SourceUrlError("source_url hostname must not be an IP address")
     for vendor in vendor_hosts:
         v = vendor.lower()
         if host == v or host.endswith("." + v):

@@ -144,6 +144,76 @@ def test_x1_validate_source_url_accepts_an_issuer_host():
     assert host == "issuer.example"
 
 
+@pytest.mark.parametrize("url", [
+    "https://eodhd.com./x",
+    "https://www.eodhd.com./x",
+    "https://.eodhd.com/x",
+    "https://127.0.0.1/x",
+    "https://eodhd..com/x",
+    "https://-eodhd.com/x",
+    "https://eodhd-.com/x",
+])
+def test_x1_validate_source_url_refuses_dot_hyphen_and_ip_hosts(url):
+    from trada_fetch.source_url import validate_source_url, SourceUrlError
+    with pytest.raises(SourceUrlError):
+        validate_source_url(url, vendor_hosts=("eodhd.com",), fee_host="files.alpaca.markets")
+
+
+@pytest.mark.parametrize("url", [
+    "https://eodhd.com./x",
+    "https://www.eodhd.com./x",
+    "https://.eodhd.com/x",
+    "https://127.0.0.1/x",
+])
+def test_x1_trailing_dot_and_ip_source_url_is_refused_at_snapshot(tmp_path, monkeypatch, url):
+    repo, research, src, p, rd, repd, close = _setup_flag(tmp_path, monkeypatch)
+    sha = _issuer_copy(research)
+    _append(repo, _confirmation_toml(rd, repd,
+                                     independent_source=f"issuer notice 2026-12-08 sha256:{sha}",
+                                     source_url=url))
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+
+
+def test_x1_trailing_dot_vendor_source_url_is_refused_at_the_guard(tmp_path, monkeypatch, capsys):
+    repo, research, src, p, rd, repd, close = _setup_flag(tmp_path, monkeypatch)
+    sha = _issuer_copy(research)
+    good_url = "https://issuer.example/notice"
+    _append(repo, _confirmation_toml(rd, repd,
+                                     independent_source=f"issuer notice 2026-12-08 sha256:{sha}",
+                                     source_url=good_url))
+    rc, out, err = _snapshot(src)
+    assert rc == 0, (rc, out, err)
+    head = _authorize(repo, out)
+    monkeypatch.setenv("TRADA_CODE_COMMIT", head)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    res = repo / "prereg" / "base-trend-001.resolutions.toml"
+    res.write_text(res.read_text().replace(f'source_url = "{good_url}"',
+                                           'source_url = "https://eodhd.com./x"'))
+    ledger = Ledger(research, SystemClock())
+    n = len(ledger.records())
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
+    assert code == 64, (code, o, e)
+    assert not books
+    refused, starts = _refused_records(ledger, n)
+    assert len(refused) == 1 and not starts
+
+
+def test_x1_issuer_source_url_passes_the_guard(tmp_path, monkeypatch, capsys):
+    repo, research, src, p, rd, repd, close = _setup_flag(tmp_path, monkeypatch)
+    sha = _issuer_copy(research)
+    _append(repo, _confirmation_toml(rd, repd,
+                                     independent_source=f"issuer notice 2026-12-08 sha256:{sha}",
+                                     source_url="https://issuer.example/notice"))
+    rc, out, err = _snapshot(src)
+    assert rc == 0, (rc, out, err)
+    head = _authorize(repo, out)
+    monkeypatch.setenv("TRADA_CODE_COMMIT", head)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
+    assert code == 0, (code, o, e)
+
+
 # --- X2: abbreviated long options are off; parsing and refusal use the same names -----
 
 def test_x2_abbreviated_window_missing_pair_records_one_failure(tmp_path, monkeypatch, capsys):
