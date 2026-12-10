@@ -503,6 +503,9 @@ def test_shouldfix_acceptance_report_carries_source_facts(tmp_path, monkeypatch)
     assert "capital" in facts["V14"]["topic"].lower()
     assert "payment-date" in facts["V15"]["topic"].lower() and "2005" in facts["V15"]["topic"]
     assert "volume" in facts["V17"]["topic"].lower() and "adjusted_close" in facts["V17"]["topic"]
-    assert "notice" in facts["V20"]["topic"].lower()
+    # V20 names declaration-date coverage of both dividends and splits back to 2005 (X3).
+    assert "declaration" in facts["V20"]["topic"].lower()
+    assert "dividend" in facts["V20"]["topic"].lower() and "split" in facts["V20"]["topic"].lower()
+    assert "2005" in facts["V20"]["topic"]
     assert "pay date" in facts["V15"]["registered_statement"]
     assert facts["V17"]["registered_statement"] == p.raw["data"]["adjustment"]

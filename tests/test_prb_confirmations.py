@@ -71,8 +71,15 @@ def _issuer_copy(research, body=b"issuer confirms the reported close on 2006-01-
 
 
 def _confirmation_toml(record_digest, replacement_digest, *, independent_source,
-                       reviewer="qa", author="irbux", kind="confirm_reported_value"):
+                       reviewer="qa", author="irbux", kind="confirm_reported_value", source_url=None):
+    # The structured source_url holds exactly one URL (X1). By default it is the URL in
+    # the reference; a test can pass an explicit (possibly invalid) source_url.
+    if source_url is None:
+        import re
+        m = re.search(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s]+", independent_source)
+        source_url = m.group(0) if m else ""
     lines = ['\n[[entry]]', f'kind = "{kind}"', f'record_digest = "{record_digest}"',
+             f'source_url = "{source_url}"',
              f'independent_source = "{independent_source}"', f'reviewer = "{reviewer}"',
              f'replacement_digest = "{replacement_digest}"', f'author = "{author}"']
     return "\n".join(lines) + "\n"

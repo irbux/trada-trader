@@ -127,7 +127,6 @@ def test_b1_init_refuses_a_sibling_registration(tmp_path, monkeypatch, capsys):
     "Source: https://eodhd.com/api/eod/SPY",
     "https://www.eodhd.com/api/eod/SPY",
     "https://sub.eodhd.com/api/eod/SPY",
-    "https://issuer.example/notice https://issuer.example/second",
 ])
 def test_b2_vendor_or_multi_url_source_is_refused(tmp_path, monkeypatch, reference):
     repo, research, src, p, rd, repd, close = _setup_flag(tmp_path, monkeypatch)
@@ -170,11 +169,12 @@ def test_b2_guard_refuses_a_vendor_source_after_acceptance(tmp_path, monkeypatch
     head = _authorize(repo, out)
     monkeypatch.setenv("TRADA_CODE_COMMIT", head)
     monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
-    # Rewrite the committed confirmation's source to the vendor's own address. The
-    # guard re-verifies confirmations on the snapshot history and must refuse it.
+    # Rewrite the committed confirmation's structured source_url to the vendor's own
+    # address. The guard re-verifies confirmations on the snapshot history and refuses it.
     res = repo / "prereg" / "base-trend-001.resolutions.toml"
     res.write_text(res.read_text().replace(
-        good, f"Source: https://eodhd.com/api/eod/SPY 2026-12-08 sha256:{sha}"))
+        'source_url = "https://issuer.example/notice"',
+        'source_url = "https://eodhd.com/api/eod/SPY"'))
     ledger = Ledger(research, SystemClock())
     n = len(ledger.records())
     code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
@@ -221,7 +221,8 @@ def test_s2_source_facts_match_design_b2(tmp_path, monkeypatch):
     assert "capital" in facts["V14"]["topic"].lower()
     assert "payment-date" in facts["V15"]["topic"].lower() and "2005" in facts["V15"]["topic"]
     assert "volume" in facts["V17"]["topic"].lower() and "adjusted_close" in facts["V17"]["topic"]
-    assert "V20" in facts and "notice" in facts["V20"]["topic"].lower()
+    assert "V20" in facts and "declaration" in facts["V20"]["topic"].lower()
+    assert "dividend" in facts["V20"]["topic"].lower() and "split" in facts["V20"]["topic"].lower()
     assert "pay date" in facts["V15"]["registered_statement"]
     assert facts["V17"]["registered_statement"] == p.raw["data"]["adjustment"]
 
