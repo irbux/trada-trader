@@ -47,6 +47,9 @@ class Resolution:
     reviewer: str
     replacement_digest: str
     author: str = ""
+    # The inline replacement event row in cache row format (Q-A). A factual correction
+    # supplies the corrected record; it is applied only when a vintage is accepted.
+    replacement: Mapping[str, str] | None = None
 
     def valid(self) -> bool:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)

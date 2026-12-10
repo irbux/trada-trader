@@ -371,9 +371,16 @@ def load_resolutions(path: str | Path) -> ResolutionsFile:
         raise PreregError("resolutions entry must be a list of tables")
     entries: list[Resolution] = []
     for item in entries_raw:
+        item = dict(item)
+        replacement = item.pop("replacement", None)
+        if replacement is not None and (
+                not isinstance(replacement, dict)
+                or not all(isinstance(k, str) and isinstance(v, str) for k, v in replacement.items())):
+            raise PreregError("entry.replacement must be a table of string fields (Q-A)")
         v = _validate(item, _ENTRY_SCHEMA, "entry")
         entries.append(Resolution(v["kind"], v["record_digest"], v["independent_source"],
-                                  v["reviewer"], v["replacement_digest"], v["author"]))
+                                  v["reviewer"], v["replacement_digest"], v["author"],
+                                  replacement=replacement))
     extra = set(data) - {"schema", "registration", "entry"}
     if extra:
         raise PreregError(f"unknown key: {', '.join(sorted(extra))}")

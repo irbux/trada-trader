@@ -374,6 +374,15 @@ def authorize_real_run(*, repo_dir: str | Path, prereg_dir: str | Path,
             else:
                 verified_files, _ = _verify_snapshot(snapshot_dir, vintage, calendar)
                 files = tuple(verified_files)
+                # Every applied correction must have a valid matching resolution (Q-A).
+                # A resolution with no matching applied record has no effect (T43).
+                snap_manifest = json.loads((snapshot_dir / "manifest.json").read_text("utf-8"))
+                applicable = {r.record_digest: r for r in resolutions.entries
+                              if r.valid() and r.independent_source != "vendor"}
+                for a in snap_manifest.get("resolutions_applied", []):
+                    r = applicable.get(a.get("record_digest"))
+                    if r is None or r.replacement_digest != a.get("replacement_digest"):
+                        errors.append("a snapshot correction has no valid matching resolution (Q-A)")
                 acceptance_path = research / "acceptance" / f"vintage-{vintage.number}" / "report.json"
                 if not acceptance_path.is_file():
                     errors.append("the acceptance report is missing")

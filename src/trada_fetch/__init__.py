@@ -254,6 +254,20 @@ def _fetch_snapshot(prereg, cache: Path, research: Path) -> int:
     (snap / "events").mkdir(parents=True)
     files: list[dict] = []
     cutoff_text = cutoff.isoformat()
+    # Apply valid factual corrections (Q-A): the replacement event row takes the place
+    # of the vendor row it names. A correction needs independent issuer evidence (not
+    # "vendor"), a matching replacement digest, and a valid entry; otherwise no effect.
+    from trada.data.cache import event_content_digest
+    from trada.prereg import load_resolutions
+    prereg_dir = Path(os.environ.get("TRADA_PREREG_DIR", "prereg"))
+    resolutions = load_resolutions(prereg_dir / "base-trend-001.resolutions.toml").entries
+    replacements: dict[str, tuple[dict, str]] = {}
+    for res in resolutions:
+        if res.valid() and res.replacement and res.independent_source != "vendor":
+            row = dict(res.replacement)
+            if event_content_digest([row]) == res.replacement_digest:
+                replacements[res.record_digest] = (row, res.replacement_digest)
+    applied: list[dict] = []
     for symbol in reader.symbols():
         bars = tuple(b for b in reader.bars(symbol) if b.day <= cutoff)
         rows = [bar_to_row(b) for b in bars]
@@ -261,7 +275,17 @@ def _fetch_snapshot(prereg, cache: Path, research: Path) -> int:
         (snap / "bars" / f"{symbol}.csv").write_bytes(raw)
         files.append(_file_entry(symbol, "bars", rows, raw, BAR_COLUMNS))
         d, sp, t = reader.events(symbol)
-        ev_rows = [r for r in events_to_rows(d, sp, t) if r["ex_date"] <= cutoff_text]
+        ev_rows = []
+        for r in events_to_rows(d, sp, t):
+            digest = event_content_digest([r])
+            if digest in replacements:
+                row, rdigest = replacements[digest]
+                ev_rows.append(row)
+                applied.append({"record_digest": digest, "replacement_digest": rdigest,
+                                "symbol": symbol, "kind": row.get("kind", "")})
+            else:
+                ev_rows.append(r)
+        ev_rows = [r for r in ev_rows if r["ex_date"] <= cutoff_text]
         raw = _csv_bytes(EVENT_COLUMNS, ev_rows)
         (snap / "events" / f"{symbol}.csv").write_bytes(raw)
         files.append(_file_entry(symbol, "events", ev_rows, raw, EVENT_COLUMNS))
@@ -271,6 +295,7 @@ def _fetch_snapshot(prereg, cache: Path, research: Path) -> int:
                 "cutoff_session": cutoff_text, "scope": scope,
                 "calendar_name": calendar.name, "calendar_version": calendar.version,
                 "calendar_sha256": calendar.sha256, "generation_id": f"vintage-{number}",
+                "resolutions_applied": applied,
                 "files": files}
     manifest["generation_digest"] = generation_digest(manifest)
     (snap / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="utf-8")
