@@ -36,14 +36,14 @@ def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = N
     The effective settings come from the operative config (the selected --config), not
     the registration. A missing [sizing] table is refused, not defaulted (ruling L-9)."""
     from trada.research.guard import check_fetch_authorization
-    from trada.config import load_config, load_limits
+    from trada.config import load_config, load_limits, resolve_config_path
     from trada.prereg import load_registration
     import trada
     package_dir = Path(trada.__file__).resolve().parent
-    repo = prereg_dir.parent
     try:
         prereg = load_registration(prereg_dir / "base-trend-001.toml")
-        config = load_config(config_path or (repo / "config" / "trada.toml"))
+        # One config lookup rule for init, preview, snapshot and run (L-9, SME 5).
+        config = load_config(resolve_config_path(config_path, prereg_dir.parent))
         limits, _ = load_limits(config.limits_path)
         sizing = config.sizing
     except Exception as exc:
@@ -122,6 +122,19 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     import json
     calendar = load_calendar(_calendar_path())
     gen_id = read_current(cache, prereg.data_source)
+    # A legacy mixed generation carries the requested delivery end as its cutoff and
+    # mixes later rows into the market files. The real path cannot isolate its training
+    # prefix, so it is refused before any market row is read (review 7 / SME 6). The
+    # current writer bounds the files at 2011-02-01 and keeps later rows separate.
+    manifest_path = cache / "v1" / prereg.data_source / "generations" / gen_id / "manifest.json"
+    try:
+        cutoff_text = json.loads(manifest_path.read_text("utf-8")).get("cutoff_session")
+        legacy = cutoff_text is None or date.fromisoformat(cutoff_text) > SEAL_AFTER
+    except (OSError, ValueError):
+        legacy = True
+    if legacy:
+        return {"ok": False, "blocking": (),
+                "messages": [f"generation {gen_id} is a legacy mixed generation; fetch a new generation"]}
     reader = PinnedReader(cache, prereg.data_source, gen_id)
     gen_digest = reader.manifest["generation_digest"]
     cutoff = SEAL_AFTER

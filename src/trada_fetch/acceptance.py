@@ -19,13 +19,15 @@ ACCEPTANCE_SCHEMA = "trada/acceptance/2"
 
 # The applicable B.2 source facts the SME reviews before a real vintage PASS (SME 11).
 # The owner's field-evidence file supplies the dated vendor passage for each; the report
-# carries the registered statement, the passage and the outstanding limits.
+# carries the registered statement, the passage and the outstanding limits. The topics
+# are the design B.2 questions (S2, review 4 / SME 4).
 SOURCE_FACT_TOPICS = {
     "V9": "no-trade representation",
     "V13": "distribution basis and same-day split",
-    "V14": "distribution classification (cash, non-cash, due-bill)",
-    "V15": "vendor adjustment convention",
-    "V17": "split declaration and announcement timing",
+    "V14": "vendor treatment of cash distributions (capital gains, returns of capital)",
+    "V15": "payment-date coverage back to 2005",
+    "V17": "volume split adjustment and the adjusted_close formula",
+    "V20": "split notice coverage back to 2005",
 }
 SOURCE_FACT_LIMITS = [
     "Actual EODHD field definitions, split notices and broker behavior remain unverified.",
@@ -39,8 +41,10 @@ def _source_facts(prereg, evidence: dict) -> dict[str, Any]:
         "V9": prereg.raw["data"]["fields"],
         "V13": "dividend amount as paid on the ex-date basis; a same-day split converts it once (A.8)",
         "V14": "cash distributions only; a non-cash or due-bill marker stops the data path (A.8)",
-        "V15": prereg.raw["data"]["adjustment"],
-        "V17": "a notice dated before the decision, or timed before the close, is known (A.8)",
+        "V15": "every distribution needs its payment date; a missing pay date stops the run (C.2 check 5)",
+        "V17": prereg.raw["data"]["adjustment"],
+        "V20": "a notice dated before the decision, or timed before the close, is known (A.8); "
+               "a visible split with no known notice stops the snapshot (check 11)",
     }
     supplied = evidence.get("source_facts", {}) if isinstance(evidence, dict) else {}
     facts: dict[str, Any] = {}

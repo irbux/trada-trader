@@ -36,13 +36,30 @@ def _calendar():
 
 
 def _api_token() -> str | None:
-    """The paid-plan credential comes from the environment only, never from code (C.2)."""
+    """The paid-plan credential comes from the environment only, never from code (C.2).
+    The owner's key file names it EODHD_API_TOKEN (E1)."""
     return os.environ.get("EODHD_API_TOKEN") or None
 
 
 def _with_token(url: str) -> str:
     token = _api_token()
     return f"{url}&api_token={token}" if token else url
+
+
+# The one fixed end-of-day endpoint base (C.2). EODHD_API_URL, when the owner sets it,
+# must name exactly this base; the data host itself stays fixed in code (E1).
+EODHD_EOD_BASE = "https://eodhd.com/api/eod"
+
+
+def _check_api_url() -> None:
+    """The data host stays fixed in code (one data host, C.2). EODHD_API_URL, when set,
+    is accepted only as the end-of-day endpoint base (an optional trailing slash); any
+    other value refuses the fetch. The error names the variable, never the key or the
+    configured value (E1). Dividends and splits keep their own fixed paths on the host."""
+    value = os.environ.get("EODHD_API_URL")
+    if value is None or value in (EODHD_EOD_BASE, EODHD_EOD_BASE + "/"):
+        return
+    raise SourceError("EODHD_API_URL must be the fixed end-of-day endpoint https://eodhd.com/api/eod")
 
 
 class Source(Protocol):
@@ -207,6 +224,7 @@ class EodhdSource(_Adapter):
         return close <= rt
 
     def fetch_bars(self, symbol: str, start: date, end: date) -> tuple[Bar, ...]:
+        _check_api_url()
         url = _with_token(f"https://{self.data_host}/api/eod/{symbol}"
                           f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
         rows = json.loads(self._get(url).decode("utf-8"))
@@ -240,6 +258,7 @@ class EodhdSource(_Adapter):
         return tuple(bars)
 
     def fetch_events(self, symbol: str, start: date, end: date):
+        _check_api_url()
         url = _with_token(f"https://{self.data_host}/api/div/{symbol}"
                           f"?from={start.isoformat()}&to={end.isoformat()}&fmt=json")
         rows = json.loads(self._get(url).decode("utf-8"))
@@ -292,7 +311,10 @@ class EodhdSource(_Adapter):
                 self._later_bucket(symbol)["splits"].append(row)
                 continue
             if ex is None:
-                if _training_dated(row, self.cutoff, "declarationDate", "announced_on"):
+                # The same dated-field rule as dividends (ruling L-2; review 9 / SME 8):
+                # any training-range dated field makes an undatable split an error.
+                if _training_dated(row, self.cutoff, "declarationDate", "announced_on",
+                                   "recordDate", "paymentDate"):
                     raise SourceError(f"{symbol}: a training split has no ex-date")
                 self._later_bucket(symbol)["splits"].append(row)
                 continue

@@ -12,6 +12,7 @@ owner commits the vintage (item 12). The code proposes one registered close form
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ REQUIRED_FIELDS = ("open", "close", "volume")
 _PENDING = frozenset({"undated", "pending", "date pending", "source pending", ""})
 # The registered broker fee document (A.4). Its address is not the title; the address
 # check needs the actual document URL so the fee schedule cannot pose as price evidence.
+# The confirmation check binds the same document by its host (trada.data.quality).
 FEE_DOCUMENT_ADDRESS = "https://files.alpaca.markets/disclosures/library/BrokFeeSched.pdf"
 
 
@@ -33,6 +35,9 @@ class FieldEvidenceError(ValueError):
 def _valid_date(text: Any, where: str) -> str:
     if not isinstance(text, str) or text.strip().lower() in _PENDING:
         raise FieldEvidenceError(f"{where} has no verified retrieval date")
+    # Only canonical ISO dates (YYYY-MM-DD); a basic-format date is refused (S1).
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise FieldEvidenceError(f"{where} retrieval date must be a canonical ISO date (YYYY-MM-DD)")
     try:
         date.fromisoformat(text)
     except ValueError:
@@ -40,15 +45,15 @@ def _valid_date(text: Any, where: str) -> str:
     return text
 
 
-def _valid_range_date(text: Any, where: str) -> str:
-    # The coverage bounds must be typed ISO date strings, not integers (review 11).
-    if not isinstance(text, str):
-        raise FieldEvidenceError(f"{where} must be an ISO date string (YYYY-MM-DD)")
+def _valid_range_date(text: Any, where: str) -> date:
+    # The coverage bounds must be canonical ISO date strings, not integers or a
+    # basic-format date (review 11, S1). The coverage comparison uses parsed dates.
+    if not isinstance(text, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise FieldEvidenceError(f"{where} must be a canonical ISO date string (YYYY-MM-DD)")
     try:
-        date.fromisoformat(text)
+        return date.fromisoformat(text)
     except ValueError:
         raise FieldEvidenceError(f"{where} is not a valid ISO date")
-    return text
 
 
 def verify_field_evidence(evidence: Any, field_definitions: dict[str, Any], *,
@@ -69,7 +74,7 @@ def verify_field_evidence(evidence: Any, field_definitions: dict[str, Any], *,
         raise FieldEvidenceError("unknown field-evidence schema")
     range_start = _valid_range_date(evidence.get("range_start"), "range_start")
     range_end = _valid_range_date(evidence.get("range_end"), "range_end")
-    if range_start > history_start or range_end < history_end:
+    if range_start > date.fromisoformat(history_start) or range_end < date.fromisoformat(history_end):
         raise FieldEvidenceError("the field evidence does not cover the whole registered range")
     close_form = evidence.get("close_form")
     if not close_form or close_form not in field_definitions["close_accepted_forms"]:
