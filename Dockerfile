@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git \
 RUN useradd --create-home --shell /usr/sbin/nologin trada
 WORKDIR /app
 COPY pyproject.toml ./
+COPY src ./src
 COPY tests ./tests
 COPY prereg ./prereg
 COPY config ./config
