@@ -54,7 +54,9 @@ def _generation_id(cache: Path, source: str) -> str:
 
 def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, end: date) -> int:
     from trada.canonical import hash_canonical
-    from trada.data.cache import GenerationMeta, PinnedReader, read_current, write_generation
+    from trada.data.cache import (GenerationMeta, PinnedReader, read_current, write_generation,
+                                  CacheError, bar_to_row, events_to_rows, bar_content_digest,
+                                  event_content_digest)
     from trada.data.calendar import load_calendar
     import trada.data
     calendar = load_calendar(Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json")
@@ -63,18 +65,42 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
         bars[symbol] = source_obj.fetch_bars(symbol, start, end)
         divs, spl = source_obj.fetch_events(symbol, start, end)
         dividends[symbol], splits[symbol] = divs, spl
-    # Compare the content with the generation before it; report earlier-row differences.
+    # Compare the registered content with the prior generation: additions, removals and
+    # revisions of bars and events. A restated volume or adjusted close is not a content
+    # revision. A failure to open an existing prior generation is an error, not skipped
+    # (finding 15).
     differences: list[dict] = []
     try:
-        previous = PinnedReader(cache, source_obj.name)
+        prev_id = read_current(cache, source_obj.name)
+    except CacheError:
+        prev_id = None
+    if prev_id is not None:
+        previous = PinnedReader(cache, source_obj.name, prev_id)
         for symbol in prereg.symbols:
-            old = {b.day.isoformat(): b for b in previous.bars(symbol)}
-            for b in bars[symbol]:
-                prior = old.get(b.day.isoformat())
-                if prior is not None and prior != b:
-                    differences.append({"symbol": symbol, "date": b.day.isoformat()})
-    except Exception:
-        previous = None
+            old_bars = {b.day.isoformat(): bar_content_digest([bar_to_row(b)])
+                      for b in previous.bars(symbol)}
+            new_bars = {b.day.isoformat(): bar_content_digest([bar_to_row(b)])
+                      for b in bars[symbol]}
+            for day in sorted(set(old_bars) | set(new_bars)):
+                if day not in old_bars:
+                    differences.append({"symbol": symbol, "date": day, "change": "added"})
+                elif day not in new_bars:
+                    differences.append({"symbol": symbol, "date": day, "change": "removed"})
+                elif old_bars[day] != new_bars[day]:
+                    differences.append({"symbol": symbol, "date": day, "change": "revised"})
+            od, osp, ot = previous.events(symbol)
+            old_ev = {(r["kind"], r["ex_date"]): event_content_digest([r])
+                      for r in events_to_rows(od, osp, ot)}
+            new_ev = {(r["kind"], r["ex_date"]): event_content_digest([r])
+                      for r in events_to_rows(dividends[symbol], splits[symbol], ())}
+            for key in sorted(set(old_ev) | set(new_ev)):
+                day = key[1]
+                if key not in old_ev:
+                    differences.append({"symbol": symbol, "date": day, "change": "added", "kind": key[0]})
+                elif key not in new_ev:
+                    differences.append({"symbol": symbol, "date": day, "change": "removed", "kind": key[0]})
+                elif old_ev[key] != new_ev[key]:
+                    differences.append({"symbol": symbol, "date": day, "change": "revised", "kind": key[0]})
     meta = GenerationMeta(source_obj.name, prereg.data_plan, "2026-12-08",
                           datetime.now(timezone.utc).isoformat(), end.isoformat(),
                           calendar.name, calendar.version, calendar.sha256)
@@ -86,15 +112,16 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
     ledger = _ledger(research)
     ledger.append("fetch", {"generation_id": gen_id, "generation_digest": manifest["generation_digest"],
                             "visible_differences": visible, "sealed_digest": sealed_digest})
-    if sealed:
-        sealed_dir = research / "sealed"
-        sealed_dir.mkdir(parents=True, exist_ok=True)
-        (sealed_dir / f"{gen_id}.json").write_text(__import__("json").dumps(sealed), encoding="utf-8")
-        ledger.append("sealed_detail", {"digest": sealed_digest, "generation_id": gen_id})
+    # The same sealed receipt for zero and nonzero later revisions: it does not disclose
+    # whether a later revision exists (finding 15 / SME 7).
+    sealed_dir = research / "sealed"
+    sealed_dir.mkdir(parents=True, exist_ok=True)
+    (sealed_dir / f"{gen_id}.json").write_text(__import__("json").dumps(sealed), encoding="utf-8")
+    ledger.append("sealed_detail", {"digest": sealed_digest, "generation_id": gen_id})
     print(f"fetch bars: generation {gen_id} written")
     for d in visible:
         print(f"  revised earlier row {d['symbol']} {d['date']}")
-    print("later sessions: sealed" + (f" {sealed_digest}" if sealed else ""))
+    print(f"later sessions: sealed {sealed_digest}")
     return 0
 
 
