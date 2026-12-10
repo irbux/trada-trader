@@ -445,6 +445,8 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     ledger = Ledger(research_dir, SystemClock())
     variants = list(range(1, prereg.trials + 1)) if args.variant == "all" else [int(args.variant)]
     from trada.backtest.report import render_text
+    from trada.research.selection import select_winner
+    outcomes = []
     for variant in variants:
         run_identity = {**identity, "variant": variant}
         # The dated parameter schedule is part of the run identity (A.10, finding 11).
@@ -456,9 +458,10 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         seq = started["seq"]
         reports_dir = Path(research_dir) / "reports" / str(seq)
         try:
-            report = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir,
-                                            variant=variant, resolutions=resolutions,
-                                            files=list(result.files))
+            report, outcome = runner.run_real_window(prereg, limits, sizing, calendar, result.snapshot_dir,
+                                                     variant=variant, resolutions=resolutions,
+                                                     files=list(result.files))
+            outcomes.append(outcome)
             report["identity"] = run_identity
             report["vintage"] = vintage.number
             report["snapshot_digest"] = vintage.snapshot_digest
@@ -479,6 +482,27 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             _out(canonical_dumps(display))
         else:
             _out(render_text(display))
+    if args.variant == "all":
+        # Select once from the six baseline (1, 0) training results; report the verdict
+        # separately from the individual reports (A.5, A.6, SME 1 / R10 / finding 10).
+        selection = select_winner(outcomes)
+        if args.json:
+            payload = {"selection": {
+                "baseline_pair": list(runner.BASELINE_PAIR),
+                "variants": [{"variant": n, "score": str(selection.scores[n]),
+                              "comparison_score": (str(selection.rounded[n])
+                                                   if selection.rounded[n] is not None else None),
+                              "eligible": selection.eligible[n]}
+                             for n in range(1, prereg.trials + 1)],
+                "winner": selection.winner, "cannot_certify": selection.cannot_certify}}
+            _out(canonical_dumps(payload))
+        else:
+            _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
+            for n in range(1, prereg.trials + 1):
+                mark = "eligible" if selection.eligible[n] else "cannot win"
+                _out(f"variant {n}: score {selection.scores[n]} ({mark})")
+            _out(f"winner: {selection.winner}" if selection.winner is not None
+                 else "winner: none (cannot certify)")
     return ExitCode.OK
 
 
