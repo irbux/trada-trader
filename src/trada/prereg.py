@@ -548,19 +548,22 @@ def load_vintages(path: str | Path) -> VintagesFile:
         if v["scope"] not in ("train-1", "full"):
             raise PreregError("vintage scope must be 'train-1' or 'full'")
         # A finalized owner entry, not the printed template (ruling L-5). The acceptance
-        # date must be a real ISO date; the owner and reason must be completed fields.
+        # date must be a real ISO date; the owner and reason are trimmed before the
+        # check, so whitespace or a padded template cannot stand in (review 11).
         try:
             date.fromisoformat(v["accepted_on"])
         except ValueError:
             raise PreregError("vintage accepted_on must be a real ISO date (YYYY-MM-DD)")
-        if re.fullmatch(r"<[^>]*>", v["accepted_by"]):
+        owner = v["accepted_by"].strip()
+        reason = v["reason"].strip()
+        if not owner or re.fullmatch(r"<[^>]*>", owner):
             raise PreregError("vintage accepted_by must name the owner, not the printed template")
-        if re.fullmatch(r"<[^>]*>", v["reason"]):
+        if not reason or re.fullmatch(r"<[^>]*>", reason):
             raise PreregError("vintage reason must be completed, not the printed template")
         entries.append(Vintage(v["number"], v["snapshot_digest"], v["source"], v["plan"],
                                v["schema"], v["retrieval_time"], v["calendar_hash"], v["scope"],
                                v["ledger_identity"], v["acceptance_report_digest"],
-                               v["accepted_by"], v["accepted_on"], v["reason"], v["predecessor"]))
+                               owner, v["accepted_on"], reason, v["predecessor"]))
     extra = set(data) - {"schema", "registration", "entry"}
     if extra:
         raise PreregError(f"unknown key: {', '.join(sorted(extra))}")

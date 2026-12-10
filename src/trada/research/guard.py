@@ -100,6 +100,20 @@ def settings_digest(prereg: Prereg, limits: Limits | None = None,
                            "schedule": raw["schedule"], "execution": raw["execution"]})
 
 
+def _requested_registration_errors(requested_path: str | Path | None, prereg: Prereg) -> list[str]:
+    """The caller's --prereg must resolve to the exact approved bytes (B1, review 1 /
+    SME 2). The variant list, trial count and sizing come only from the registration
+    this guard verifies, never from a sibling file."""
+    if requested_path is None:
+        return []
+    try:
+        if sha256_hex(Path(requested_path).read_bytes()) != prereg.sha256:
+            return ["the requested registration differs from the approved registration"]
+    except OSError as exc:
+        return [f"the requested registration is missing or unreadable: {exc}"]
+    return []
+
+
 def _approved_inputs_errors(pdir: Path, prereg: Prereg, approval: Approval) -> list[str]:
     """The registration, evidence and initial resolutions hashes equal the approval
     file (item 2). The resolutions file may grow by valid confirmations, so only its
@@ -236,18 +250,20 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
 def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Path,
                               package_dir: str | Path, limits: Limits | None = None,
                               sizing_config: SizingConfig | None = None,
-                              need_ledger: bool = True) -> list[str]:
+                              need_ledger: bool = True,
+                              requested_path: str | Path | None = None) -> list[str]:
     """A.11 / Q1: fetch needs the approval (commit 2), the reviewed build (commit 3) and
     a ledger whose genesis matches the registration. It does NOT need a vintage. The
     registration, evidence and initial resolutions hashes must equal the approval, and
     the running build and effective settings must equal the newest build entry (item 12,
-    review 7 / SME 11)."""
+    review 7 / SME 11). A requested registration file must equal the approved bytes (B1)."""
     errors: list[str] = []
     pdir, research = Path(prereg_dir), Path(research_dir)
     try:
         prereg = load_registration(pdir / "base-trend-001.toml")
     except (PreregError, OSError) as exc:
         return [f"the registration is missing or invalid: {exc}"]
+    errors.extend(_requested_registration_errors(requested_path, prereg))
     try:
         approval = load_approval(pdir / "base-trend-001.approval.toml")
         errors.extend(_approved_inputs_errors(pdir, prereg, approval))
@@ -279,7 +295,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                        sizing_config: SizingConfig | None,
                        allowed_symbols: tuple[str, ...], calendar: ExchangeCalendar,
                        research_dir: str | Path, package_dir: str | Path,
-                       window: str, pair: tuple[int, int]) -> GuardResult:
+                       window: str, pair: tuple[int, int],
+                       requested_path: str | Path | None = None) -> GuardResult:
     errors: list[str] = []
     pdir = Path(prereg_dir)
     research = Path(research_dir)
@@ -302,8 +319,10 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                                            "positions": {}, "receivables": [], "pending": []})
     vintages_sha256 = None
 
-    # 1. The registration, evidence and initial resolutions hashes equal the approval.
+    # 1. The registration, evidence and initial resolutions hashes equal the approval,
+    #    and the caller's selected file resolves to the same approved bytes (B1).
     errors.extend(_approved_inputs_errors(pdir, prereg, approval))
+    errors.extend(_requested_registration_errors(requested_path, prereg))
 
     # 2. PR B applies only confirm_reported_value; any other kind stops (item 7).
     for entry in resolutions.entries:
