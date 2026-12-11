@@ -1,0 +1,14 @@
+# Reviewed build authorization for base-trend-001 (design A.10, A.11 step 3, commit 3).
+schema = "trada/prereg-build/1"
+registration = "base-trend-001"
+code_commit = "ec3f9ba5f8ed259efdfda72b64d84ccc253cceea"
+source_tree_digest = "sha256:bbec632177a9ac212a271aef3cbc363ee61a098c2eb7b845b180990d000be4d7"
+settings_digest = "sha256:f553000b76a7d8d263fdda0e11c8a9586a93fa1ad0576e2f5dbb8c373978280c"
+review_references = [
+    "irbux/trada-trader#7 review APPROVE at 145ab8c",
+    "irbux/trada-trader#7 SME DOMAIN-APPROVE at 145ab8c",
+    "irbux/trada-trader#7 QA-PASS at 0060ffa8be47f6b92dc920a08c2b358880fc64a7",
+    "irbux/trada-trader#7 merged as ec3f9ba5f8ed259efdfda72b64d84ccc253cceea",
+]
+authorized_by = "irbux"
+authorized_on = "2026-12-11"
