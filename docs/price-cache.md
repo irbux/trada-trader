@@ -10,6 +10,7 @@ change needs a new version folder (`v2/`) and a task that names both repositorie
 ```text
 <cache>/v1/<source>/generations/<generation-id>/bars/<SYMBOL>.csv
 <cache>/v1/<source>/generations/<generation-id>/events/<SYMBOL>.csv
+<cache>/v1/<source>/generations/<generation-id>/later/<SYMBOL>.json
 <cache>/v1/<source>/generations/<generation-id>/manifest.json
 <cache>/v1/<source>/CURRENT
 ```
@@ -25,9 +26,88 @@ The fetcher writes all bars, all events and the manifest into a new generation
 folder. Then it replaces `CURRENT` with one atomic rename. A reader reads
 `CURRENT` one time and then reads only that folder. So a reader can never combine
 a new bar file with an old split file. The fetcher keeps old generations for 7
-days. Readers open the cache read-only; only the fetcher writes. The `trada fetch`
-command that writes a generation is a deferred PR B component, not available in
-this synthetic-only build.
+days. Readers open the cache read-only; only the fetcher writes.
+
+The `bars/` and `events/` files hold only the training rows (sessions up to and
+including 2011-02-01). The `later/<SYMBOL>.json` files hold the vendor rows for later
+sessions exactly as delivered, raw and unread. No code parses, checks, stores in a
+report or prints anything about a later session. The manifest lists each later file
+with its SHA-256 only. Changing a later row, even a malformed one, changes neither the
+training acceptance decision nor any training result.
+
+## Fetch commands
+
+`trada fetch` ships three commands. They run in this order:
+
+1. `trada fetch bars` writes one generation. It requests the nine traded funds from the
+   registered start (2005-01-03) and the risk-free proxy SHV from its own first session
+   (2007-01-05), through the registered end. It validates the training rows and keeps the
+   later rows raw and unread. It records a ledger `fetch` record naming the generation.
+2. `trada fetch check` runs the quality checks on the bounded train-1 rows (up to
+   2011-02-01) as a preview. It verifies the dated vendor field evidence and the
+   committed confirmations, and accepts nothing: it writes no report and no receipt.
+3. `trada fetch snapshot` is the owner's acceptance act. It runs the same checks on
+   exactly those rows in the same process, so acceptance never depends on an earlier
+   report file. Only when every check passes does it write the read-only
+   `snapshots/vintage-N`, the acceptance report beside it, and a ledger
+   `vintage_accepted` record, and print the `vintages.toml` entry. It checks its running
+   build and settings against the build authorization. A failed check writes nothing.
+
+Prerequisites for every fetch command: the approval (commit 2), the reviewed build
+(commit 3), and a ledger whose genesis matches the registration. The registration,
+evidence and initial resolutions hashes must equal the approval file, and the running
+source tree and effective settings must equal the newest build entry. A vintage is not
+a prerequisite for `bars` or `check`. `check` and `snapshot` also need
+`TRADA_FIELD_EVIDENCE`, the dated vendor field documentation with saved copies.
+
+Only `confirm_reported_value` resolutions are applied. A confirmation clears one
+check-3 flag (a large move, a large dividend or repeated equal closes); it changes no
+data. Any other resolution kind stops the check.
+
+A confirmation must carry a structured `source_url` field: exactly one issuer HTTPS
+URL and no other text. The host check reads only this field; it never reads the free
+text for hosts. It refuses the data vendor host (and every subdomain) and the
+fee-document host. Put the retrieval date and the saved-copy SHA-256 in the free-text
+`independent_source` field; the saved copy must exist under the research `acceptance/`
+folder with that digest. Example with placeholder values:
+
+```toml
+[[entry]]
+kind = "confirm_reported_value"
+record_digest = "sha256:<64 hex digits of the flagged record>"
+source_url = "https://issuer.example/notice"
+independent_source = "issuer notice, retrieved 2026-12-08, saved copy sha256:<64 hex digits>"
+reviewer = "<reviewer name>"
+replacement_digest = "sha256:<64 hex digits of the unchanged record>"
+author = "<author name>"
+```
+
+### The vendor credential and the data host
+
+The paid-plan credential is read from the environment variable `EODHD_API_TOKEN`. The
+code holds no key. The owner keeps the key in a private env file and passes it to the
+fetch container with `--env-file` only; the file is never committed, printed or logged.
+
+The data host is fixed in code (`eodhd.com`, one data host). The optional variable
+`EODHD_API_URL` names the end-of-day endpoint base. When it is set, the fetch accepts it
+only as exactly `https://eodhd.com/api/eod` (an optional trailing slash is allowed); any
+other value refuses the fetch with an error that does not print the key. When it is
+absent, the fixed host is used. Dividends and splits keep their own fixed paths
+(`/api/div/`, `/api/splits/`) on the same host. A request URL carries the credential as
+`api_token`; no log, error, report, ledger record or exception text prints the key or the
+full request URL.
+
+### The SME PASS step and the owner commit
+
+The acceptance report names the checked snapshot digest, the approved build and
+registration, the field evidence with its per-field references, and one proposed
+registered close form. Whether the cited vendor definitions cover all three fields for
+the whole registered range (2005-01-03 through 2026-12-04), and which close form applies,
+is a human judgement. The SME reviews the report and records PASS in a review note. The
+owner commits only the vintage and report digests named in that PASS, as
+`prereg/base-trend-001.vintages.toml` (commit 4). Only then can the guarded real-data run
+use the accepted vintage. The guard requires the matching committed entry, snapshot,
+report and `vintage_accepted` record before a run.
 
 ## Bar rows
 
@@ -111,6 +191,8 @@ fields default to empty.
 - `files`: one entry for each bar and event file with `symbol`, `kind`,
   `first_date`, `last_date`, `row_count`, `sha256` (of the file bytes) and
   `content_digest`.
+- `later_files`: one entry for each raw later-session file with `symbol` and `sha256`
+  (of the file bytes) only. The later content is never parsed.
 - `generation_digest`: the canonical-JSON SHA-256 over all of the above.
 
 ## Content digest
@@ -127,6 +209,9 @@ it; a changed bar class, close or event does.
 
 - A reader pins one generation and reads no row after its as-of cutoff.
 - An unknown schema version is refused.
+- The guard reads each snapshot file one time, hashes those bytes and builds the
+  History from the same bytes. The runner never opens a snapshot; every run and report
+  uses that one verified History.
 - A later reader may fall back to its own vendor call when the cache is missing,
   stale or unknown, and must log the source of each fallback value. A fallback
   value can never supply a certified base signal and can never enter a research

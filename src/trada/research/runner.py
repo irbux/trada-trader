@@ -1,9 +1,9 @@
-"""The synthetic backtest runner (C.8).
+"""The backtest runner: synthetic runs and the guarded real-data run (C.8, A.11).
 
-A synthetic run reads no cache and no snapshot and writes no ledger record. It
-builds a seeded history, runs the engine and the SPY benchmark, and reports. The
-selection over all six variants uses the baseline pair (1, 0) training returns
-(A.5, A.6); a stress pair is evaluated with that same winner.
+A synthetic run reads no cache and no snapshot and writes no ledger record. A
+real-data run needs the guard, the accepted vintage and the ledger; it is
+restricted to the first training window and the pair (1, 0). The engine gets a
+physically bounded, verified training input: later rows are never materialized.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ from trada.research.selection import VariantOutcome, select_winner
 
 CALENDAR_PATH = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
 BASELINE_PAIR = (1, 0)
+TRAIN_CUTOFF = date(2011, 2, 1)
+TRAIN_START = date(2006, 2, 1)
 
 
 def load_default_calendar() -> ExchangeCalendar:
@@ -152,3 +154,31 @@ def run_synthetic_all(prereg: Prereg, limits: Limits, sizing, calendar: Exchange
                                               start=start, end=end, variant=selection.winner,
                                               pair=pair)
     return {"selection": selection, "stress_report": stress_report}
+
+
+def run_real_window(prereg: Prereg, limits: Limits, sizing, calendar: ExchangeCalendar,
+                    *, history: History, variant: int = 1) -> dict[str, Any]:
+    """The first training window only, the pair (1, 0), rows up to 2011-02-01.
+
+    ``history`` is the guard's verified, bounded input, built once from the hashed
+    snapshot bytes (item 5, R-8). The runner never opens a snapshot; the guard is the
+    one quality gate and it ran before any run_started record. The engine keeps its own
+    event stops as the final defense.
+    """
+    params = prereg.variant_params(variant)
+    spec = RunSpec(TRAIN_START, TRAIN_CUTOFF, _param_schedule(calendar, TRAIN_START, params), (1, 0))
+    result = run_backtest(history, prereg, limits, sizing, spec)
+    bench = run_benchmark(history, prereg, sizing, start=TRAIN_START, end=TRAIN_CUTOFF, pair=(1, 0))
+    # Fold 1 starts before SHV exists: the report shows the rate-0 value only (A.9).
+    # L-6: this internal calculation returns an UNLABELED result. Only the guarded,
+    # ledger-backed CLI entry point labels a report as real data (source, synthetic=False).
+    report = build_report(result, bench, registration=prereg.id, registration_sha256=prereg.sha256,
+                          variant=variant, pair=(1, 0), source="unlabeled",
+                          start=TRAIN_START.isoformat(), end=TRAIN_CUTOFF.isoformat(),
+                          initial_equity=prereg.initial_equity_usd,
+                          costs_per_side_bps=prereg.costs.per_side * Decimal(10000),
+                          synthetic=False)
+    report["real_data"] = False
+    outcome = VariantOutcome(variant, [float(d.daily_return) for d in result.days],
+                             result.first_kill is not None, result.first_funding_failure is not None)
+    return report, outcome

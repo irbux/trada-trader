@@ -42,14 +42,15 @@ def test_t5_buy_at_next_open_with_costs():
 
 def test_t6_sell_fees_sec_and_cat():
     FIXED.weights = {"AAA": D("0.5")}
-    hist = flat_history(CAL, ["AAA"], date(2005, 1, 3), date(2005, 2, 8), price="100")
+    hist = flat_history(CAL, ["AAA"], date(2005, 1, 3), date(2005, 2, 28), price="100")
     # Buy on Feb 1, then a zero target forces a sell on the next decision.
     p = make_prereg()
     limits = make_limits()
-    spec = RunSpec(START, date(2005, 2, 3), SCHEDULE, (1, 0))
+    spec = RunSpec(START, date(2005, 2, 28), SCHEDULE, (1, 0))
     first = run_backtest(hist, p, limits, p.sizing, spec)
     assert first.trades[0].side == "buy"
-    # Now sell: target 0 from the start, with a position carried in.
+    # Now sell: target 0 from the start, with a position carried in. The carried state
+    # is dated the session before the March window (F-3 continuation rule).
     FIXED.weights = {"AAA": D(0)}
     state = first.final_state
     hist2 = flat_history(CAL, ["AAA"], date(2005, 1, 3), date(2005, 3, 3), price="100")

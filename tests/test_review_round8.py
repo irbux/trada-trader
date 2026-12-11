@@ -93,7 +93,7 @@ def test_b1_partial_sale_before_notice_pays_only_the_held_part():
     # 30 USD claim, and removes only the 2 held shares (B1, Q-B).
     target = D("0.0666666666666666666666666667")
     FIXED.weights = {"AAA": target}
-    days = CAL.sessions_between(date(2005, 2, 3), date(2005, 2, 15))
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 15))
     bars = tuple(regular_bar(d, D(10), D(10), D(10), D(10)) for d in days)
     hist = History(calendar=CAL, start=days[0], bars={"AAA": bars})
     p = make_prereg()
@@ -101,7 +101,7 @@ def test_b1_partial_sale_before_notice_pays_only_the_held_part():
     ent = Entitlement("AAA", D(30), date(2005, 2, 2), date(2005, 2, 10), notice,
                       kind="cash_in_lieu", residual_qty=D(3), frozen_residual=D("0.75"),
                       rate=D(40))
-    initial = BookState(as_of=date(2005, 2, 4), cash=D(270), positions={"AAA": D(3)},
+    initial = BookState(as_of=date(2005, 2, 3), cash=D(270), positions={"AAA": D(3)},
                         prior_close_equity=D(300), peak_equity=D(300), deferred=(ent,),
                         active_target={"AAA": target})
     result = run_backtest(hist, p, make_limits(), _whole(p),
@@ -168,15 +168,17 @@ def test_b2_warm_window_trades_on_its_first_scored_day():
 def test_s1_numeric_zero_proceeds_is_a_known_zero_rate():
     # JSON 0 is a known zero recovery: the holding retires and the loss check runs.
     # Only null or an absent value is unresolved consideration (S1, Q-C).
-    FIXED.weights = {}
+    # The target holds the carried share so the warm-up-prefix decision does not sell it
+    # before the termination (F-3 fixture).
+    FIXED.weights = {"AAA": D("0.3333333333333333333333333333")}
     fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": ["AAA"],
                "base_price": "100", "drift_bps": "0", "vol_bps": "0",
                "events": [{"symbol": "AAA", "kind": "termination", "date": "2005-02-02",
                            "proceeds": 0}]}
-    hist = build_synthetic_history(fixture, CAL, start=date(2005, 2, 1), end=date(2005, 2, 8))
+    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2005, 2, 8))
     assert hist.terminations["AAA"].proceeds == D(0)
     p = make_prereg()
-    initial = BookState(as_of=date(2005, 2, 1), cash=D(200), positions={"AAA": D(1)},
+    initial = BookState(as_of=date(2005, 1, 31), cash=D(200), positions={"AAA": D(1)},
                         prior_close_equity=D(300), peak_equity=D(300))
     result = run_backtest(hist, p, make_limits(), p.sizing,
                           RunSpec(date(2005, 2, 1), date(2005, 2, 8), SCHED, (1, 0), initial))
@@ -192,10 +194,10 @@ def test_s1_null_proceeds_is_still_unresolved():
                "base_price": "100", "drift_bps": "0", "vol_bps": "0",
                "events": [{"symbol": "AAA", "kind": "termination", "date": "2005-02-02",
                            "proceeds": None}]}
-    hist = build_synthetic_history(fixture, CAL, start=date(2005, 2, 1), end=date(2005, 2, 8))
+    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2005, 2, 8))
     assert hist.terminations["AAA"].proceeds is None
     p = make_prereg()
-    initial = BookState(as_of=date(2005, 2, 1), cash=D(200), positions={"AAA": D(1)},
+    initial = BookState(as_of=date(2005, 1, 31), cash=D(200), positions={"AAA": D(1)},
                         prior_close_equity=D(300), peak_equity=D(300))
     with pytest.raises(BacktestError):
         run_backtest(hist, p, make_limits(), p.sizing,

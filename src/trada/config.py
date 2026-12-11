@@ -232,6 +232,20 @@ def _relative_path(name: str, value: str) -> str:
     return value
 
 
+def resolve_config_path(selected: str | None, repo_dir: str | Path) -> Path:
+    """One config lookup rule for init, preview, snapshot and run (ruling L-9, SME 5).
+
+    The explicit ``--config`` wins, then ``TRADA_CONFIG``, then the shipped
+    ``config/trada.toml`` beside the registration repo. Every real-data command
+    resolves the same default when neither selector is set.
+    """
+    import os
+    chosen = selected or os.environ.get("TRADA_CONFIG")
+    if chosen:
+        return Path(chosen)
+    return Path(repo_dir) / "config" / "trada.toml"
+
+
 def load_config(path: str | Path) -> TradaConfig:
     config_path = Path(path)
     data, config_hash = _read_toml(config_path)

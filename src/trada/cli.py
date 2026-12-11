@@ -16,7 +16,8 @@ from trada.broker import make_broker
 from trada.canonical import canonical_dumps
 from trada.certificate import basic_certificate_check
 from trada.clock import FixedClock, SystemClock, WeekdayCalendar
-from trada.config import ConfigError, TradaConfig, load_config, load_limits
+from trada.config import ConfigError, TradaConfig, load_config, load_limits, resolve_config_path
+from trada.data.synthetic import SyntheticError
 from trada.journal import Journal, verify
 from trada.killswitch import KillSwitchError, engage, is_engaged, release
 from trada.models import ExitCode, Mode
@@ -77,14 +78,29 @@ def build_parser() -> argparse.ArgumentParser:
     jverify = jsub.add_parser("verify", help="verify the hash chain (read-only)")
     jverify.add_argument("--json", action="store_true")
 
-    backtest = sub.add_parser("backtest", help="run a cost-aware synthetic backtest")
+    backtest = sub.add_parser("backtest", help="run a cost-aware backtest (synthetic or guarded real)",
+                              allow_abbrev=False)
     backtest.add_argument("--prereg", metavar="FILE", required=True, help="registration TOML")
-    backtest.add_argument("--synthetic", metavar="FILE", required=True, help="seeded synthetic fixture")
+    bsource = backtest.add_mutually_exclusive_group(required=True)
+    bsource.add_argument("--synthetic", metavar="FILE", help="seeded synthetic fixture")
+    bsource.add_argument("--window", help="real-data window (guarded); only train-1")
     backtest.add_argument("--start", metavar="YYYY-MM-DD", help="synthetic start")
     backtest.add_argument("--end", metavar="YYYY-MM-DD", help="synthetic end")
     backtest.add_argument("--variant", default="all", help="grid order number or 'all'")
     backtest.add_argument("--pair", default="1,0", help="cost,delay pair: 1,0 | 2,0 | 1,1")
     backtest.add_argument("--json", action="store_true")
+
+    research = sub.add_parser("research", help="research ledger commands")
+    research.add_argument("--prereg", metavar="FILE", help="registration TOML (for init)")
+    rsub = research.add_subparsers(dest="research_command", metavar="<research command>",
+                                   parser_class=_Parser)
+    rsub.required = True
+    rsub.add_parser("init", help="start the run ledger (one time, by the owner)")
+    rsub.add_parser("verify", help="check the ledger chain and compare it with the reports")
+
+    fetch = sub.add_parser("fetch", help="download real data (refused before the build authorization)")
+    fetch.add_argument("fetch_command", nargs="?", default="bars", choices=["bars", "check", "snapshot"])
+    fetch.add_argument("--source", default="eodhd")
     return parser
 
 
@@ -282,73 +298,403 @@ def _parse_pair(text: str) -> tuple[int, int]:
         raise UsageError("--pair must be two integers") from exc
 
 
+def _record_refused_real_run(research_dir: str | None, reason: str, *,
+                             variant=None, window=None, pair=None) -> None:
+    """When the ledger is available, record a refused real-run request as failed without
+    a score (item 14, ruling L-6). The record names the requested variant, window and pair
+    and is a terminal record of its own, with no start."""
+    if not research_dir:
+        return
+    from trada.clock import SystemClock
+    from trada.research.ledger import Ledger
+    try:
+        ledger = Ledger(research_dir, SystemClock())
+        ok, _ = ledger.verify()
+        if ok:
+            ledger.append("run_failed", {"refused": True, "sequence": None, "error": reason,
+                                         "variant": variant, "window": window, "pair": pair})
+    except Exception:
+        pass
+
+
+def _record_parse_refusal(argv: Sequence[str]) -> None:
+    """An identifiable real-backtest request that fails argument parsing records one
+    run_failed when the ledger exists (S3, review 5 / SME 3): a missing value after
+    --pair, an unknown option. The window itself is validated inside the handler.
+    With allow_abbrev=False an abbreviated window is an unknown option, but the request
+    is still an identifiable real backtest, so it is recorded too (X2, review 2)."""
+    def is_window(a: str) -> bool:
+        if not a.startswith("--"):
+            return False
+        base = a.split("=", 1)[0]
+        return base == "--window" or (len(base) > 2 and "--window".startswith(base))
+
+    has_window = any(is_window(a) for a in argv)
+    if "backtest" not in argv or not has_window or "--synthetic" in argv:
+        return
+
+    def value(name: str, default=None):
+        for i, a in enumerate(argv):
+            if a == name:
+                nxt = argv[i + 1] if i + 1 < len(argv) else None
+                return nxt if nxt is not None and not nxt.startswith("--") else None
+            if a.startswith(name + "="):
+                return a.split("=", 1)[1]
+        return default
+
+    window = None
+    for i, a in enumerate(argv):
+        if is_window(a):
+            if "=" in a:
+                window = a.split("=", 1)[1]
+            else:
+                nxt = argv[i + 1] if i + 1 < len(argv) else None
+                window = nxt if nxt is not None and not nxt.startswith("--") else None
+            break
+
+    _record_refused_real_run(os.environ.get("TRADA_RESEARCH_DIR"),
+                             "the backtest arguments could not be parsed",
+                             variant=value("--variant", "all"), window=window,
+                             pair=value("--pair", "1,0"))
+
+
+def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_config,
+                  package_dir, window, pair, snapshot_digest, guard=None) -> dict:
+    from trada.research.guard import settings_digest, source_tree_digest
+    from trada.canonical import hash_canonical
+    from trada.data.quality import SHV_INCEPTION
+    series = list(prereg.symbols)
+    if prereg.risk_free_proxy and prereg.risk_free_proxy not in series:
+        series = series + [prereg.risk_free_proxy]
+    body = {
+        "registration": prereg.id,
+        "registration_sha256": prereg.sha256,
+        "approval_sha256": approval.sha256,
+        "build_sha256": build.sha256,
+        "registration_commit": approval.proposal_commit,
+        "code_commit": build.code_commit,
+        # The run identity records TRADA_CODE_COMMIT of the image (item 3), trimmed.
+        "image_code_commit": (os.environ.get("TRADA_CODE_COMMIT") or "").strip() or "unknown",
+        "strategy": dict(prereg.raw["strategy"]),
+        "grid_order": [list(g) for g in prereg.grid_order],
+        "window": window,
+        "pair": list(pair),
+        "settings_digest": settings_digest(prereg, limits, sizing_config),
+        "share_mode": prereg.sizing.share_mode,
+        "quantity_step": str(prereg.sizing.quantity_step),
+        "field_definitions_digest": hash_canonical(prereg.field_definitions),
+        "universe": list(prereg.symbols),
+        "benchmark": prereg.benchmark,
+        "risk_free_proxy": prereg.risk_free_proxy,
+        # Bind the actual source of each series and the rate-0 train-1 convention (SME 14).
+        "series_sources": {s: prereg.data_source for s in series},
+        "risk_free_proxy_first_session": SHV_INCEPTION.isoformat(),
+        "risk_free_train1_convention": "rate_zero_before_proxy_inception",
+        "calendar": {"name": calendar.name, "version": calendar.version, "sha256": calendar.sha256},
+        "vintage": vintage.number,
+        "snapshot_digest": snapshot_digest,
+        "source": prereg.data_source,
+        "source_tree_digest": source_tree_digest(package_dir),
+        # The current resolutions, evidence and vintages-file hashes and the initial-state
+        # digest, from the exact inputs the guard verified (A.10, finding 11 / SME 11).
+        "resolutions_sha256": guard.resolutions_sha256 if guard is not None else None,
+        "evidence_sha256": guard.evidence_sha256 if guard is not None else None,
+        "vintages_sha256": guard.vintages_sha256 if guard is not None else None,
+        "initial_state_digest": guard.initial_state_digest if guard is not None else None,
+    }
+    body["hash"] = hash_canonical(body)
+    return body
+
+
 def cmd_backtest(args: argparse.Namespace) -> int:
     from datetime import date as _date
-    from trada.prereg import load_registration, check_calendar
+    from trada.prereg import load_registration, load_resolutions, check_calendar
     from trada.research import runner
+    from trada.backtest.engine import BacktestError
 
-    config = _config(args)
-    limits, _ = load_limits(config.limits_path)
-    prereg = load_registration(args.prereg)
-    calendar = runner.load_default_calendar()
-    check_calendar(prereg, calendar)
-    sizing = runner._sizing_from_config(config, prereg)
-    pair = _parse_pair(args.pair)
-    if not args.start or not args.end:
-        raise UsageError("--synthetic needs --start and --end")
-    fixture = runner.load_fixture(args.synthetic)
+    # L-6: as soon as the command identifies a real-run request, every refusal writes one
+    # run_failed with the requested variant, window and pair and no score, when the ledger
+    # exists. The synthetic path keeps its own error behavior.
+    is_real = not args.synthetic
+    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
+    requested = {"variant": args.variant, "window": args.window, "pair": args.pair}
+
+    def _refuse(reason: str) -> int:
+        _err(f"refused: {reason}")
+        _record_refused_real_run(research_dir, reason, **requested)
+        return ExitCode.USAGE
+
     try:
-        start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
-    except ValueError as exc:
-        raise UsageError(f"--start and --end must be ISO dates (YYYY-MM-DD): {exc}") from exc
+        # One config lookup rule for init, preview, snapshot and run (L-9, SME 5):
+        # the selected --config, else TRADA_CONFIG, else the config beside the prereg.
+        config = load_config(resolve_config_path(getattr(args, "config", None),
+                                                 Path(args.prereg).resolve().parent.parent))
+        limits, _ = load_limits(config.limits_path)
+        prereg = load_registration(args.prereg)
+        calendar = runner.load_default_calendar()
+        check_calendar(prereg, calendar)
+        sizing = runner._sizing_from_config(config, prereg)
+        pair = _parse_pair(args.pair)
+    except Exception as exc:
+        if is_real:
+            return _refuse(str(exc))
+        raise
 
-    if args.variant == "all":
-        outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,
-                                           start=start, end=end, pair=pair)
-        selection = outcome["selection"]
-        stress = outcome["stress_report"]
-        if args.json:
-            # One machine-readable object: the baseline selection over all six
-            # variants and any requested stress result (finding 8, SME should-fix 9).
-            payload = {
-                "source": "synthetic",
-                "selection": {
-                    "baseline_pair": list(runner.BASELINE_PAIR),
-                    "variants": [{"variant": number, "score": str(selection.scores[number]),
-                                  "comparison_score": (str(selection.rounded[number])
-                                                       if selection.rounded[number] is not None
-                                                       else None),
-                                  "eligible": selection.eligible[number]}
-                                 for number in range(1, prereg.trials + 1)],
-                    "winner": selection.winner,
-                },
-                "requested_pair": list(pair),
-                "stress": stress,
-            }
-            _out(canonical_dumps(payload))
+    if args.synthetic:
+        if not args.start or not args.end:
+            raise UsageError("--synthetic needs --start and --end")
+        fixture = runner.load_fixture(args.synthetic)
+        try:
+            start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
+        except ValueError as exc:
+            raise UsageError(f"--start and --end must be ISO dates (YYYY-MM-DD): {exc}") from exc
+
+        if args.variant == "all":
+            outcome = runner.run_synthetic_all(prereg, limits, sizing, calendar, fixture,
+                                               start=start, end=end, pair=pair)
+            selection = outcome["selection"]
+            stress = outcome["stress_report"]
+            if args.json:
+                # One machine-readable object: the baseline selection over all six
+                # variants and any requested stress result (finding 8, SME should-fix 9).
+                payload = {
+                    "source": "synthetic",
+                    "selection": {
+                        "baseline_pair": list(runner.BASELINE_PAIR),
+                        "variants": [{"variant": number, "score": str(selection.scores[number]),
+                                      "comparison_score": (str(selection.rounded[number])
+                                                           if selection.rounded[number] is not None
+                                                           else None),
+                                      "eligible": selection.eligible[number]}
+                                     for number in range(1, prereg.trials + 1)],
+                        "winner": selection.winner,
+                    },
+                    "requested_pair": list(pair),
+                    "stress": stress,
+                }
+                _out(canonical_dumps(payload))
+                return ExitCode.OK
+            _out("SYNTHETIC DATA")
+            _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
+            for number in range(1, prereg.trials + 1):
+                score = selection.scores[number]
+                mark = "eligible" if selection.eligible[number] else "cannot win"
+                _out(f"variant {number}: score {score} ({mark})")
+            _out(f"winner: {selection.winner}" if selection.winner is not None
+                 else "winner: none (cannot certify)")
+            if stress is not None:
+                _out(f"stress pair {pair[0]},{pair[1]}: baseline winner {selection.winner}")
+                from trada.backtest.report import render_text
+                _out(render_text(stress))
             return ExitCode.OK
-        _out("SYNTHETIC DATA")
-        _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
-        for number in range(1, prereg.trials + 1):
-            score = selection.scores[number]
-            mark = "eligible" if selection.eligible[number] else "cannot win"
-            _out(f"variant {number}: score {score} ({mark})")
-        _out(f"winner: {selection.winner}" if selection.winner is not None
-             else "winner: none (cannot certify)")
-        if stress is not None:
-            _out(f"stress pair {pair[0]},{pair[1]}: baseline winner {selection.winner}")
+
+        report = runner.run_synthetic_variant(prereg, limits, sizing, calendar, fixture,
+                                              start=start, end=end, variant=int(args.variant), pair=pair)
+        if args.json:
+            _out(canonical_dumps(report))
+        else:
             from trada.backtest.report import render_text
-            _out(render_text(stress))
+            _out(render_text(report))
         return ExitCode.OK
 
-    report = runner.run_synthetic_variant(prereg, limits, sizing, calendar, fixture,
-                                          start=start, end=end, variant=int(args.variant), pair=pair)
-    if args.json:
-        _out(canonical_dumps(report))
-    else:
+    # Real data: only train-1 and the pair (1, 0), through the guard. No date overrides.
+    try:
+        if pair != (1, 0):
+            return _refuse("real data allows only the pair (1, 0)")
+        if args.start or args.end:
+            return _refuse("real data takes no date options; the window is registered")
+        # The window is validated here, not by argparse choices, so a mistyped window
+        # records one refusal like every other real-request error (S3, SME 3).
+        if args.window != "train-1":
+            return _refuse(f"window {args.window!r} is not the registered real-data window train-1")
+        if not research_dir:
+            _err("refused: TRADA_RESEARCH_DIR is required for a real-data run")
+            return ExitCode.USAGE
+        # A real run must be traceable to the deployed build (review 12 / SME 12). The
+        # placeholder "unknown" and whitespace are not a populated image commit (S5).
+        image_commit = (os.environ.get("TRADA_CODE_COMMIT") or "").strip()
+        if not image_commit or image_commit == "unknown":
+            return _refuse("a real-data run requires a populated image commit identifier TRADA_CODE_COMMIT")
+        import trada.research.guard as guard
+        import trada as _trada
+        # The shared source_url validator lives in trada_fetch (the core package holds no
+        # urllib import); the guard receives it injected so both gates use one function (X1).
+        from trada_fetch.source_url import validate_source_url
+        package_dir = Path(_trada.__file__).resolve().parent
+        # The registration and authorizations come from the --prereg folder. The addendum
+        # removes the fixed checkout path and the git proofs; the guard binds the hashes.
+        prereg_dir = Path(args.prereg).resolve().parent
+        result = guard.authorize_real_run(prereg_dir=prereg_dir,
+                                          limits=limits, sizing_config=config.sizing,
+                                          allowed_symbols=limits.allowed_symbols, calendar=calendar,
+                                          research_dir=research_dir, package_dir=package_dir,
+                                          window=args.window, pair=pair,
+                                          requested_path=args.prereg,
+                                          source_url_validator=validate_source_url)
+        if not result.ok:
+            for error in result.errors:
+                _err(f"guard: {error}")
+            return _refuse("; ".join(result.errors))
+        # The guard authorized the run: use the inputs it verified, parsed once (R3, R-8).
+        # The variant list, trial count and sizing come only from this registration;
+        # a --prereg that differs from the approved bytes was refused above (B1).
+        prereg = result.registration
+        sizing = runner._sizing_from_config(config, prereg)
+        # The requested variant must be in the registered grid before any start record.
+        if args.variant != "all":
+            try:
+                requested_variant = int(args.variant)
+            except ValueError:
+                return _refuse(f"variant {args.variant!r} is not an integer")
+            if not 1 <= requested_variant <= prereg.trials:
+                return _refuse(f"variant {requested_variant} is outside the registered grid 1..{prereg.trials}")
+            variants = [requested_variant]
+        else:
+            variants = list(range(1, prereg.trials + 1))
+        vintage = result.vintage
+        approval = result.approval
+        build = result.build
+        identity = _run_identity(prereg, approval, build, vintage, calendar, limits, config.sizing,
+                                 package_dir, args.window, pair, vintage.snapshot_digest, guard=result)
+        from trada.clock import SystemClock
+        from trada.research.ledger import Ledger
+        from trada.canonical import hash_canonical
+        ledger = Ledger(research_dir, SystemClock())
         from trada.backtest.report import render_text
-        _out(render_text(report))
+        from trada.research.selection import select_winner
+        outcomes = []
+        displays = []
+        for variant in variants:
+            run_identity = {**identity, "variant": variant}
+            # The dated parameter schedule is part of the run identity (A.10, finding 11).
+            schedule = runner._param_schedule(calendar, runner.TRAIN_START, prereg.variant_params(variant))
+            run_identity["param_schedule"] = [[d.isoformat(), dict(p)] for d, p in schedule]
+            run_identity["hash"] = hash_canonical({k: v for k, v in run_identity.items() if k != "hash"})
+            started = ledger.append("run_started", {"identity": run_identity, "variant": variant,
+                                                    "window": args.window, "pair": list(pair)})
+            seq = started["seq"]
+            reports_dir = Path(research_dir) / "reports" / str(seq)
+            try:
+                report, outcome = runner.run_real_window(prereg, limits, sizing, calendar,
+                                                         history=result.history, variant=variant)
+                outcomes.append(outcome)
+                # L-6: only this guarded, ledger-backed entry point labels the result as
+                # real data. The internal calculation returns an unlabeled report.
+                report["source"] = prereg.data_source
+                report["synthetic"] = False
+                report["real_data"] = True
+                report["identity"] = run_identity
+                report["vintage"] = vintage.number
+                report["snapshot_digest"] = vintage.snapshot_digest
+                report["retrieval_time"] = vintage.retrieval_time
+                # Digest the exact immutable report; the completion receipt is separate (R9/S11).
+                report_digest = hash_canonical(report)
+                if reports_dir.exists():
+                    raise RuntimeError(f"report directory {reports_dir} already exists; no overwrite")
+                reports_dir.mkdir(parents=True)
+                (reports_dir / "report.json").write_text(canonical_dumps(report), encoding="utf-8")
+                completed = ledger.append("run_completed", {"sequence": seq, "report_digest": report_digest})
+            except Exception as exc:
+                ledger.append("run_failed", {"sequence": seq, "error": str(exc)})
+                _err(f"run failed: {exc}")
+                return ExitCode.DATA if isinstance(exc, BacktestError) else ExitCode.INTERNAL
+            displays.append({**report, "ledger": {"sequence": seq, "head": completed["hash"]}})
+            if not args.json:
+                _out(render_text(displays[-1]))
+        if args.variant == "all":
+            # Select once from the six baseline (1, 0) training results; report the verdict
+            # separately from the individual reports (A.5, A.6, SME 1 / R10 / finding 10).
+            selection = select_winner(outcomes)
+            selection_payload = {
+                "baseline_pair": list(runner.BASELINE_PAIR),
+                "variants": [{"variant": n, "score": str(selection.scores[n]),
+                              "comparison_score": (str(selection.rounded[n])
+                                                   if selection.rounded[n] is not None else None),
+                              "eligible": selection.eligible[n]}
+                             for n in range(1, prereg.trials + 1)],
+                "winner": selection.winner, "cannot_certify": selection.cannot_certify}
+            if args.json:
+                # One JSON document for the whole real --variant all output (review 15).
+                _out(canonical_dumps({"selection": selection_payload, "results": displays}))
+            else:
+                _out("selection: baseline pair (1, 0) training returns (A.5, A.6)")
+                for n in range(1, prereg.trials + 1):
+                    mark = "eligible" if selection.eligible[n] else "cannot win"
+                    _out(f"variant {n}: score {selection.scores[n]} ({mark})")
+                _out(f"winner: {selection.winner}" if selection.winner is not None
+                     else "winner: none (cannot certify)")
+        elif args.json:
+            _out(canonical_dumps(displays[0]))
+        return ExitCode.OK
+    except Exception as exc:
+        return _refuse(str(exc))
+
+
+def cmd_research(args: argparse.Namespace) -> int:
+    from trada.clock import SystemClock
+    from trada.research.ledger import Ledger, init_ledger
+    research_dir = os.environ.get("TRADA_RESEARCH_DIR")
+    if not research_dir:
+        raise UsageError("TRADA_RESEARCH_DIR is required")
+    if args.research_command == "init":
+        from trada.prereg import load_registration
+        prereg_path = Path(args.prereg) if getattr(args, "prereg", None) else None
+        if prereg_path is None:
+            raise UsageError("research init needs --prereg")
+        prereg = load_registration(prereg_path)
+        # A.11 / Q1: the ledger is initialized only after the reviewed build (commit 3)
+        # is committed. A registration alone is not enough (finding 1 / SME 6).
+        from trada.research.guard import check_fetch_authorization
+        from trada.config import load_config, load_limits
+        import trada as _trada
+        prereg_dir = prereg_path.resolve().parent
+        # The effective settings come from the operative config (the selected --config),
+        # not the registration (review 7 / SME 11, ruling L-9). The same lookup rule as
+        # preview, snapshot and run (SME 5). A missing [sizing] table is refused.
+        try:
+            config = load_config(resolve_config_path(getattr(args, "config", None), prereg_dir.parent))
+            limits, _ = load_limits(config.limits_path)
+            sizing = config.sizing
+        except Exception as exc:
+            _err(f"research init: the operative config is missing or invalid: {exc}")
+            return ExitCode.USAGE
+        if sizing is None:
+            _err("research init: the operative config has no [sizing] table; the registered sizing is required")
+            return ExitCode.USAGE
+        # The selected --prereg must resolve to the approved bytes; the ledger genesis
+        # names only that registration (B1, review 1 / SME 2).
+        errors, _approved = check_fetch_authorization(prereg_dir=prereg_dir,
+                                           research_dir=research_dir,
+                                           package_dir=Path(_trada.__file__).resolve().parent,
+                                           limits=limits, sizing_config=sizing,
+                                           need_ledger=False, requested_path=prereg_path)
+        if errors:
+            for error in errors:
+                _err(f"research init: {error}")
+            return ExitCode.USAGE
+        record = init_ledger(research_dir, SystemClock(), prereg.id, prereg.sha256)
+        _out(f"ledger started: identity {record['hash']}")
+        return ExitCode.OK
+    ledger = Ledger(research_dir, SystemClock())
+    ok, detail = ledger.verify()
+    if not ok:
+        _err(f"ledger FAILED: {detail}")
+        return ExitCode.JOURNAL_INVALID
+    reports_ok, reports_detail = ledger.verify_reports(Path(research_dir) / "reports")
+    if not reports_ok:
+        _err(f"ledger reports FAILED: {reports_detail}")
+        return ExitCode.JOURNAL_INVALID
+    head = ledger.head()
+    _out(f"ok: {len(ledger.records())} records, head {head['hash'] if head else None}")
     return ExitCode.OK
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    # Only this handler imports trada_fetch, and only when the command runs (C.2, T47).
+    import trada_fetch
+    # L-9: fetch honors the selected --config (or TRADA_CONFIG) the same way the run does.
+    config_path = getattr(args, "config", None) or os.environ.get("TRADA_CONFIG")
+    return int(trada_fetch.main(args.fetch_command, source=args.source, config_path=config_path))
 
 
 COMMANDS: dict[str, Any] = {
@@ -357,15 +703,21 @@ COMMANDS: dict[str, Any] = {
     "kill": cmd_kill,
     "release": cmd_release,
     "backtest": lambda args: cmd_backtest(args),
+    "research": lambda args: cmd_research(args),
+    "fetch": lambda args: cmd_fetch(args),
 }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else int(ExitCode.USAGE)
+        code = int(exc.code) if isinstance(exc.code, int) else int(ExitCode.USAGE)
+        if code == int(ExitCode.USAGE):
+            _record_parse_refusal(argv)
+        return code
     try:
         if args.command == "journal":
             return int(cmd_journal_verify(args))
@@ -377,6 +729,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _err(f"registration error: {exc}")
         return int(ExitCode.USAGE)
     except BacktestError as exc:
+        _err(f"data error: {exc}")
+        return int(ExitCode.DATA)
+    except SyntheticError as exc:
         _err(f"data error: {exc}")
         return int(ExitCode.DATA)
     except StateDirMissing as exc:

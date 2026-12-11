@@ -58,6 +58,26 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TRADA_CONFIG", raising=False)
     monkeypatch.delenv("TRADA_STATE_DIR", raising=False)
     monkeypatch.delenv("TRADA_CODE_COMMIT", raising=False)
+    # The vendor credential and endpoint are injected per test; no ambient key or URL
+    # leaks into a test (E1). Tests never use a real key.
+    monkeypatch.delenv("EODHD_API_TOKEN", raising=False)
+    monkeypatch.delenv("EODHD_API_URL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def restore_tmp_write(tmp_path: Path):
+    """The provenance tests make a checkout read-only (R-1). Restore write permission
+    after the test so pytest can clean the temporary tree."""
+    yield
+    for path in tmp_path.rglob("*"):
+        try:
+            os.chmod(path, 0o777)
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp_path, 0o777)
+    except OSError:
+        pass
 
 
 @pytest.fixture

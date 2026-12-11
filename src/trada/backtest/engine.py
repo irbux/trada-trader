@@ -86,6 +86,9 @@ class BookState:
     funding_failure: FundingRecord | None = None
     deferred: tuple[Entitlement, ...] = ()
     active_target: Mapping[str, Decimal] | None = None
+    # Released liquidation proceeds stay in cash but are not spendable until the next
+    # scheduled allocation (A.2, F-2).
+    locked_cash: Decimal = ZERO
 
 
 @dataclass(frozen=True)
@@ -337,22 +340,30 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
     fees = prereg.fees
     symbols = prereg.symbols
     max_lookback = _run_spec_lookback(prereg)
-    if spec.initial_state is None:
-        # T14 applies before scoring: the common warm-up ends at a month-end close,
-        # counting closes up to and including it. The first scored session must be
-        # the next session or later, so no warm-up session is scored (A.6, T14, W1).
-        warmup_end = _warmup_end(calendar, history.start, max_lookback)
-        first_eligible = calendar.session_after(warmup_end) if warmup_end is not None else None
-        if first_eligible is None or spec.start < first_eligible:
-            raise BacktestError(
-                f"the scored window starts before the common warm-up ends: start {spec.start}, "
-                f"first eligible session {first_eligible} (T14)")
+    # T14 applies to every run, with or without a supplied state: the common warm-up
+    # ends at a month-end close, counting closes up to and including it. The first
+    # scored session must be the next session or later, so no warm-up session is scored
+    # (A.6, T14, W1, F-3).
+    warmup_end = _warmup_end(calendar, history.start, max_lookback)
+    first_eligible = calendar.session_after(warmup_end) if warmup_end is not None else None
+    if first_eligible is None or spec.start < first_eligible:
+        raise BacktestError(
+            f"the scored window starts before the common warm-up ends: start {spec.start}, "
+            f"first eligible session {first_eligible} (T14)")
     targets = _decision_targets(history, prereg, spec, max_lookback)
     # After the eligibility check passes, an empty target schedule is a valid window
     # that ends before its first monthly rebalance: the book stays in cash (T15, X1).
 
     if spec.initial_state is not None:
         state = spec.initial_state
+        # A supplied or restored state is a continuation: its as-of session must be the
+        # last session before the window start. A state dated earlier or later is not a
+        # valid continuation (F-3).
+        prior_session = calendar.session_before(spec.start)
+        if state.as_of != prior_session:
+            raise BacktestError(
+                f"the supplied book state is dated {state.as_of}, not the session before the "
+                f"window start {spec.start} ({prior_session}); it is not a valid continuation (F-3)")
     else:
         state = BookState(as_of=calendar.session_before(spec.start) or spec.start,
                           cash=prereg.initial_equity_usd, positions={},
@@ -378,6 +389,10 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         close_d = calendar.close_time(d) if d is not None else None
         positions = dict(state.positions)
         cash = state.cash
+        locked_cash = state.locked_cash
+        if calendar.is_month_start(e):
+            # The scheduled monthly allocation releases the locked liquidation cash (A.2).
+            locked_cash = ZERO
         receivables = list(state.receivables)
         deferred = list(state.deferred)
         positions_before = dict(positions)
@@ -466,10 +481,11 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         plan_orders: tuple = ()
         plan_notional = ZERO
         equity_pre = _equity(cash, positions, marks, tuple(receivables))
-        spendable = cash - sum((p.reserved_cost for p in queue if p.side == "buy"), ZERO)
+        spendable = cash - locked_cash - sum((p.reserved_cost for p in queue if p.side == "buy"), ZERO)
         # The due queue transfers its own reservations once, so the submission's
-        # spendable cash is the confirmed cash in the delay run (A.3, R12/S6).
-        submission_spendable = cash if delay == 1 else spendable
+        # spendable cash is the confirmed cash in the delay run (A.3, R12/S6). Locked
+        # liquidation cash is not spendable before the next allocation (A.2, F-2).
+        submission_spendable = (cash - locked_cash) if delay == 1 else spendable
 
         # 3. Pre-submission account check on the carried book (A.7, S15).
         if not latched:
@@ -494,11 +510,15 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 active_target = target
             account = AccountSnapshot(equity_pre, cash, state.prior_close_equity,
                                       "active", False, _noon(e))
+            # R-9: sizing, delayed cutting and funding share one spendable budget
+            # (confirmed cash minus locked liquidation cash). Equity uses total cash.
+            sizing_account = AccountSnapshot(equity_pre, cash - locked_cash, state.prior_close_equity,
+                                             "active", False, _noon(e))
             pos_models = {s: Position(s, q, marks.get(s, ZERO)) for s, q in positions.items()}
             if delay == 1:
                 # The due queue takes over its own reservations once: spendable is cash.
                 cut = cut_to_book(queued=queue, marks=marks, stale=frozenset(stale),
-                                  account=account, positions=positions, limits=limits,
+                                  account=sizing_account, positions=positions, limits=limits,
                                   sizing=sizing, fee_model=fees, cost_per_side=cost_per_side,
                                   order_type="market", time_in_force="day",
                                   cost_multiplier=cost_multiplier)
@@ -506,7 +526,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                 queue = ()
                 if plan_orders:
                     reserved = {s: m * (ONE + limits.buy_reserve) for s, m in marks.items()}
-                    funding = FundingInputs(cash, reserved, cost_per_side, fees, cost_multiplier)
+                    funding = FundingInputs(cash - locked_cash, reserved, cost_per_side, fees, cost_multiplier)
                     report = check_plan(plan_orders, account, pos_models, marks, limits, funding,
                                         registered=True)
                     if not report.passed:
@@ -518,7 +538,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                     due_pending = _pending_with_fees(plan_orders, marks, limits, cost_per_side,
                                                      fees, cost_multiplier)
                     nxt = size_plan(session_date=e, target_weights=active_target, marks=marks,
-                                    stale=frozenset(stale), blocked={}, account=account,
+                                    stale=frozenset(stale), blocked={}, account=sizing_account,
                                     positions=positions, pending=due_pending, limits=limits,
                                     sizing=sizing, share_mode=sizing.share_mode,
                                     cost_per_side=cost_per_side, fee_model=fees,
@@ -533,7 +553,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
                                                    fees, cost_multiplier)
             elif active_target is not None:
                 result = size_plan(session_date=e, target_weights=active_target, marks=marks,
-                                   stale=frozenset(stale), blocked={}, account=account,
+                                   stale=frozenset(stale), blocked={}, account=sizing_account,
                                    positions=positions, pending=(), limits=limits, sizing=sizing,
                                    share_mode=sizing.share_mode, cost_per_side=cost_per_side,
                                    fee_model=fees, order_type="market", time_in_force="day",
@@ -585,6 +605,10 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         for receivable in receivables:
             if receivable.release_session is not None and receivable.release_session <= e:
                 cash += receivable.amount
+                if receivable.kind == "termination":
+                    # Liquidation proceeds stay in cash, locked until the next scheduled
+                    # allocation (A.2, F-2).
+                    locked_cash += receivable.amount
             else:
                 still.append(receivable)
         receivables = still
@@ -680,7 +704,7 @@ def run_backtest(history: History, prereg: Prereg, limits: Limits, sizing: Sizin
         state = BookState(as_of=e, cash=cash, positions=positions, receivables=tuple(receivables),
                           pending=queue, prior_close_equity=equity, peak_equity=peak,
                           kill=kill, funding_failure=funding_failure, deferred=tuple(deferred),
-                          active_target=active_target)
+                          active_target=active_target, locked_cash=locked_cash)
 
     counters = {
         "rejected_plans": len(rejected),

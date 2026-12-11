@@ -123,7 +123,8 @@ def test_t41_clean_data_passes(calendar):
     # Coverage expects every calendar session in the range; our bars use 5 consecutive
     # calendar days which include a weekend, so restrict to actual sessions.
     sessions = calendar.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:5]
-    bars = tuple(regular_bar(d, D(100 + i), D(101 + i), D(99 + i), D(100 + i))
+    # Clean data carries the vendor adjusted close at every valid close (ruling L-3).
+    bars = tuple(regular_bar(d, D(100 + i), D(101 + i), D(99 + i), D(100 + i), D(1000), D(100 + i))
                  for i, d in enumerate(sessions))
     hist = History(calendar=calendar, start=sessions[0], bars={"AAA": bars})
     report = run_quality_checks(hist, TH, required_start=sessions[0], required_end=sessions[-1])
