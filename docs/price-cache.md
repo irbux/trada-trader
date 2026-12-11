@@ -64,6 +64,24 @@ Only `confirm_reported_value` resolutions are applied. A confirmation clears one
 check-3 flag (a large move, a large dividend or repeated equal closes); it changes no
 data. Any other resolution kind stops the check.
 
+A confirmation must carry a structured `source_url` field: exactly one issuer HTTPS
+URL and no other text. The host check reads only this field; it never reads the free
+text for hosts. It refuses the data vendor host (and every subdomain) and the
+fee-document host. Put the retrieval date and the saved-copy SHA-256 in the free-text
+`independent_source` field; the saved copy must exist under the research `acceptance/`
+folder with that digest. Example with placeholder values:
+
+```toml
+[[entry]]
+kind = "confirm_reported_value"
+record_digest = "sha256:<64 hex digits of the flagged record>"
+source_url = "https://issuer.example/notice"
+independent_source = "issuer notice, retrieved 2026-12-08, saved copy sha256:<64 hex digits>"
+reviewer = "<reviewer name>"
+replacement_digest = "sha256:<64 hex digits of the unchanged record>"
+author = "<author name>"
+```
+
 ### The vendor credential and the data host
 
 The paid-plan credential is read from the environment variable `EODHD_API_TOKEN`. The

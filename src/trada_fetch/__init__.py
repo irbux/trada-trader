@@ -38,11 +38,9 @@ def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = N
     Return (errors, approved registration); fetch uses that object, never reopens (X4)."""
     from trada.research.guard import check_fetch_authorization
     from trada.config import load_config, load_limits, resolve_config_path
-    from trada.prereg import load_registration
     import trada
     package_dir = Path(trada.__file__).resolve().parent
     try:
-        prereg = load_registration(prereg_dir / "base-trend-001.toml")
         # One config lookup rule for init, preview, snapshot and run (L-9, SME 5).
         config = load_config(resolve_config_path(config_path, prereg_dir.parent))
         limits, _ = load_limits(config.limits_path)

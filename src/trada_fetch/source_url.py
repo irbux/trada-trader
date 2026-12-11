@@ -2,10 +2,12 @@
 
 A confirmation's ``source_url`` holds exactly one URL and nothing else. ``urllib.parse``
 parses it: the scheme must be https, a hostname must be present and made only of letters,
-digits, dots and hyphens, with no whitespace and no user info. The vendor data hosts and
-the fee-document host are refused on the parsed lowercase hostname. Both gates (snapshot
-and guard) share this one function. The core package holds no urllib import, so the
-validator lives here and is injected into the guard by the real-backtest handler.
+digits, dots and hyphens, with no whitespace and no user info, and an explicit port must
+be a number in 0-65535. A numeric address form (a last hostname label of all digits or
+starting with 0x) is refused. The vendor data hosts and the fee-document host are refused
+on the parsed lowercase hostname. Both gates (snapshot and guard) share this one
+function. The core package holds no urllib import, so the validator lives here and is
+injected into the guard by the real-backtest handler.
 """
 
 from __future__ import annotations
@@ -40,6 +42,10 @@ def validate_source_url(source_url, *, vendor_hosts: tuple[str, ...] = (), fee_h
         raise SourceUrlError("source_url must use the https scheme")
     if parts.username is not None or parts.password is not None:
         raise SourceUrlError("source_url must carry no user info")
+    try:
+        parts.port
+    except ValueError as exc:
+        raise SourceUrlError("source_url port must be a number in 0-65535") from exc
     host = (parts.hostname or "").lower()
     if not host or not _HOST_RE.fullmatch(host):
         raise SourceUrlError("source_url has no hostname made only of letters, digits, dots and hyphens")
@@ -52,6 +58,12 @@ def validate_source_url(source_url, *, vendor_hosts: tuple[str, ...] = (), fee_h
         raise SourceUrlError("source_url hostname has an empty label (a leading or trailing dot, or '..')")
     if any(label.startswith("-") or label.endswith("-") for label in labels):
         raise SourceUrlError("source_url hostname label starts or ends with a hyphen")
+    # A legacy numeric IPv4 spelling (2130706433, 0x7f.1, 127.1) passes ip_address as a
+    # named host, but the local IPv4 parser reads it as an address. A domain's last label
+    # is never all digits and never starts with 0x.
+    last = labels[-1]
+    if last.isdigit() or last.startswith("0x"):
+        raise SourceUrlError("source_url hostname must not be a numeric address form")
     try:
         ipaddress.ip_address(host)
     except ValueError:

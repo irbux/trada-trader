@@ -44,8 +44,9 @@ def _source_facts(prereg, evidence: dict) -> dict[str, Any]:
         "V15": "every distribution needs its payment date; a missing pay date stops the run (C.2 check 5)",
         "V17": prereg.raw["data"]["adjustment"],
         "V20": "declaration dates for dividends and splits back to 2005; a notice dated before "
-               "the decision, or timed before the close, is known (A.8); a visible event with "
-               "no known notice stops the snapshot (check 11)",
+               "the decision, or timed before the close, is known (A.8); a split with no known "
+               "notice stops the snapshot (check 11); an undated cash distribution is posted at "
+               "the ex-date close (A.8) and recorded as an unknown distribution",
     }
     supplied = evidence.get("source_facts", {}) if isinstance(evidence, dict) else {}
     facts: dict[str, Any] = {}
