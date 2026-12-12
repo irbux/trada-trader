@@ -42,8 +42,11 @@ def _delivery(p, *, mutate_later=None):
     symbols = list(p.symbols) + [p.risk_free_proxy]
     responses = {}
     for offset, symbol in enumerate(symbols):
-        sym_start = date(2007, 1, 5) if symbol == p.risk_free_proxy else START
-        days = CAL.sessions_between(sym_start, END)
+        request_start = date(2007, 1, 5) if symbol == p.risk_free_proxy else START
+        # SHV's first trading session is 2007-01-11 (item 16); the vendor delivers no bar
+        # before it, though the fetch requests from the inception 2007-01-05.
+        delivery_start = date(2007, 1, 11) if symbol == p.risk_free_proxy else START
+        days = CAL.sessions_between(delivery_start, END)
         rows = []
         for t, day in enumerate(days):
             price = D(100) + D("0.01") * t + D(offset) * D("0.001")
@@ -59,10 +62,10 @@ def _delivery(p, *, mutate_later=None):
                     continue
             rows.append(row)
         base = "https://eodhd.com/api"
-        responses[f"{base}/eod/{symbol}?from={sym_start.isoformat()}&to={END.isoformat()}&fmt=json"] = \
+        responses[f"{base}/eod/{symbol}?from={request_start.isoformat()}&to={END.isoformat()}&fmt=json"] = \
             json.dumps(rows).encode()
-        responses[f"{base}/div/{symbol}?from={sym_start.isoformat()}&to={END.isoformat()}&fmt=json"] = b"[]"
-        responses[f"{base}/splits/{symbol}?from={sym_start.isoformat()}&to={END.isoformat()}&fmt=json"] = b"[]"
+        responses[f"{base}/div/{symbol}?from={request_start.isoformat()}&to={END.isoformat()}&fmt=json"] = b"[]"
+        responses[f"{base}/splits/{symbol}?from={request_start.isoformat()}&to={END.isoformat()}&fmt=json"] = b"[]"
     return EodhdSource(FakeOpener(responses))
 
 
