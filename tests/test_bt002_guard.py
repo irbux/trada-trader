@@ -329,3 +329,73 @@ def test_40_a_schema_8_supply_with_no_private_file_is_refused(tmp_path, monkeypa
                           announcement_evidence_kind="date_only", quotation_sha256="d" * 64))
     rc, out, _ = env.check()
     assert rc == 64 and "the private quotation file is missing" in out
+
+
+# --- test 31 and guard check 5: a priceless bar with no Kibot row ----------------------------
+
+def _priceless_report(missing_findings: int):
+    from tests.support.bt002 import PREREG, required_symbols
+    from trada.data.bars import Bar
+    from trada.prereg import load_registration
+    p = load_registration(PREREG / "base-trend-002.toml")
+    symbols = required_symbols(p)
+    bars = {s: (regular_bar(DAY, D(10), D(11), D(9), D(10), D(1), D(10)),) for s in symbols}
+    bars[SYM] = (Bar(DAY, "no_trade", volume=D(0)),)
+    bars[FIXED_SYMBOL] = bars[FIXED_SYMBOL] + (regular_bar(FIXED_DAY, D("23"), D("24"), D("23"),
+                                                           D("23.34"), D(1), D("23.34")),)
+    hist = History(calendar=CAL, start=DAY, bars=bars)
+    acc = p.acceptance
+    counts = {}
+    for s in symbols:
+        years = {"2006": {"regular": 1, "no_trade": 0, "no_eligible_price": 0, "in_band": 2,
+                          "price_gap": 0, "missing_kibot_bar": 0, "vendor_bar_without_price": 0}}
+        if s == FIXED_SYMBOL:
+            years["2008"] = dict(years["2006"])
+        counts[s] = years
+    counts[SYM]["2006"] = {"regular": 0, "no_trade": 1, "no_eligible_price": 0, "in_band": 0,
+                           "price_gap": 0, "missing_kibot_bar": missing_findings,
+                           "vendor_bar_without_price": 0}
+    findings = [{"digest": f"sha256:{k}" + "0" * 63, "symbol": SYM, "session": DAY.isoformat(),
+                 "field": field, "reason": "missing_kibot_bar", "record_digest": "r", "dispositions": []}
+                for k, field in enumerate(("open", "close")[:missing_findings])]
+    vintage = type("V", (), {"snapshot_digest": "s", "scope": "train-1", "source": "eodhd",
+                             "plan": "EOD Historical Data: All World"})()
+    doc = {"schema": "trada/acceptance/3", "passing": True, "snapshot_digest": "s", "scope": "train-1",
+           "source": "eodhd", "plan": vintage.plan, "vendor_hosts": ["eodhd.com"],
+           "fixed_close": {"symbol": "EEM", "session": "2008-10-28", "value": "23.34", "outcome": "as_delivered"},
+           "second_source_check": {
+               "rule": {"second_source": acc["second_source"], "fields": list(acc["second_source_fields"]),
+                        "gross_error_limit_bps": str(acc["gross_error_limit_bps"]),
+                        "scope": acc["second_source_scope"],
+                        "missing_second_source_bar": acc["missing_second_source_bar"]},
+               "inputs": {s: {} for s in symbols}, "counts": counts, "findings": findings, "applied": []}}
+    from trada.research.guard import _schema8_report_errors
+    return _schema8_report_errors(doc, p, vintage, {"source": "eodhd", "plan": vintage.plan}, hist, ())
+
+
+def test_31_guard_check_5_refuses_a_priceless_bar_with_fewer_than_2_missing_field_findings():
+    errors = _priceless_report(1)
+    assert "the field counts of SPY 2006 do not reconcile with the snapshot" in errors
+
+
+def test_31_guard_check_5_reconciles_a_priceless_bar_with_2_missing_field_findings():
+    errors = _priceless_report(2)
+    assert not any("reconcile" in e for e in errors), errors
+    # The findings still have no disposition, so the guard refuses them (check 6).
+    assert any("it needs exactly 1 disposition" in e for e in errors)
+
+
+# --- criterion 14 on the item 20 route ----------------------------------------------------------
+
+def test_14_item_20_route_refuses_another_replacement_than_the_2_sources_state(tmp_path, monkeypatch):
+    from tests.support.bt002 import bar_digest
+    env, bar = _move_env(tmp_path, monkeypatch, close_gap=False)
+    digest3 = _check3_digest(env)
+    true_close = (bar.close / D("1.30")).quantize(D("0.01"))
+    other = true_close + D("0.01")
+    assert bar.low <= other <= bar.high
+    correct(env, digest3, SYM, DAY, "close", str(true_close), quoted_values=(str(true_close), str(true_close)),
+            doc_over={"replacement": str(other)}, replacement=bar_digest(replace(bar, close=other)))
+    rc, out, _ = env.check()
+    assert rc == 64
+    assert "the quotation does not state the replacement to the cent" in out
