@@ -217,12 +217,42 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     return result
 
 
+def _unchanged_record_digest(issue, history) -> str:
+    """The content digest of the unchanged record behind a blocking issue (item 18), so
+    the owner can prepare a resolution. A missing bar or a missing history has no record;
+    it prints ``-``. No price or return is printed."""
+    from trada.data.cache import bar_to_row, bar_content_digest, event_content_digest, events_to_rows
+    inputs = issue.inputs or {}
+    if "event" in inputs:
+        return event_content_digest([inputs["event"]])
+    if history is None or issue.day is None:
+        return "-"
+    if issue.check in (4, 5, 11):
+        for sp in history.splits.get(issue.symbol, ()):
+            if sp.ex_date == issue.day:
+                return event_content_digest(events_to_rows((), (sp,), ()))
+        for div in history.dividends.get(issue.symbol, ()):
+            if div.ex_date == issue.day:
+                return event_content_digest(events_to_rows((div,), (), ()))
+        term = history.terminations.get(issue.symbol)
+        if term is not None and term.day == issue.day:
+            return event_content_digest(events_to_rows((), (), (term,)))
+        return "-"
+    bar = history.bar_on(issue.symbol, issue.day)
+    if bar is not None:
+        return bar_content_digest([bar_to_row(bar)])
+    return "-"
+
+
 def _print_refusal(res: dict) -> None:
     for m in res["messages"]:
         print(f"refused: {m}")
-    # The printed detail holds no price or return (C.2): symbol, session and check only.
-    for i in res["blocking"][:10]:
-        print(f"  {i.symbol} {i.day} check {i.check}")
+    # The printed detail holds no price or return (C.2): symbol, session, check, the
+    # affected-record digest and the digest of the unchanged record (item 18).
+    history = res.get("history")
+    for i in res["blocking"]:
+        unchanged = _unchanged_record_digest(i, history)
+        print(f"  {i.symbol} {i.day} check {i.check} record {i.record_digest} unchanged {unchanged}")
 
 
 def _fetch_check(prereg, prereg_dir: Path, cache: Path, research: Path) -> int:
@@ -378,6 +408,12 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
     if source_obj is None:
         if source != "eodhd":
             print(f"refused: unknown source {source!r}")
+            return 64
+        # The real fetch needs the paid-plan credential before any request (E1). The
+        # message names the variable, never a key or a URL. An injected test source does
+        # not use the network, so it does not need the credential.
+        if command == "bars" and not os.environ.get("EODHD_API_TOKEN"):
+            print("refused: EODHD_API_TOKEN is required for fetch bars")
             return 64
         source_obj = EodhdSource(opener)
     try:
