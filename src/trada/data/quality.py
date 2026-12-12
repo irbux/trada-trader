@@ -112,6 +112,14 @@ def entry_digest(res: "Resolution") -> str:
 
 QUOTATION_SCHEMA = "trada/quotation/1"
 _CENT = Decimal("0.01")
+
+
+def to_cent(value: Decimal) -> Decimal:
+    """The 1 rounding rule for prices compared to the cent: half-up, the same for a
+    confirmation and a correction (PR #11 SME round 1, finding 11). It never depends on
+    the active decimal context."""
+    from decimal import ROUND_HALF_UP
+    return value.quantize(_CENT, rounding=ROUND_HALF_UP)
 _PRICE_FIELDS = ("open", "high", "low", "close", "volume")
 _FIELD_TERMS = {"open": ("open", "opening"), "high": ("high",), "low": ("low",),
                 "close": ("close", "closing"), "volume": ("volume",)}
@@ -122,6 +130,9 @@ _NOTICE_TERMS = ("split", "supplement", "notice", "announce", "announces", "anno
                  "announcement", "release")
 _OTHER_DOCUMENT_TERMS = ("prospectus", "report", "statement", "sai", "factsheet", "fact",
                          "filing", "registration", "proxy", "annual", "semi")
+# Dates of other events that a notice states next to its own date (PR #11 review round 1):
+# the record date and the payable date are not the notice date.
+_OTHER_EVENT_TERMS = ("record", "payable", "payment", "effective", "ex")
 
 
 def _words(text: str) -> list[str]:
@@ -721,8 +732,8 @@ def verify_second_source_confirmations(resolutions, report, history, acceptance_
                 raise CorrectionError("a confirmation binds exactly 1 quotation and no replacement")
             _check_attestation(doc, res, field, multiplier)
             number = _quoted_price(quotations[0], field, acceptance_dir, info["sha256"])
-            stated = (number * multiplier).quantize(_CENT, rounding=ROUND_HALF_UP)
-            if stated != delivered.quantize(_CENT, rounding=ROUND_HALF_UP):
+            stated = to_cent(number * multiplier)
+            if stated != to_cent(delivered):
                 raise CorrectionError("the quoted number times the share multiplier is not the delivered value to the cent")
         except CorrectionError as exc:
             errors.append(f"resolution {rd}: {exc}")
@@ -763,12 +774,17 @@ def clear_second_source_findings(unresolved, cleared, history):
 
 
 def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
-    """The split-notice quotation of a schema-8 entry (draft 1.4, rule 10; item 28). The
+    """The split-notice passage of a schema-8 entry (draft 1.4, rule 10; item 28). The
     public entry holds no quotation: ``quotation_sha256`` binds a private file with the
     record digest of the entry and the notice quotation with the SHA-256 of its saved copy.
-    The file records the heading that the copy puts directly before the quoted date; it
-    must name the notice and no other document. So a quoted prospectus date ("Prospectus
-    dated January 1, 2008") cannot prove a split notice date (design item 30)."""
+    The file records the heading that the copy puts directly before the quoted text.
+
+    The heading and the quotation are checked together as 1 passage (PR #11 review round
+    1, blocker 1; moved item a). A split of 1 sentence between the heading and the
+    quotation cannot hide a second document or a second date: the caller requires that
+    the whole passage states exactly 1 date, the notice date. The passage must name the
+    notice, and it must name no other document (a prospectus) and no other event date (a
+    record date) on either side of the boundary. Return the passage."""
     from pathlib import Path
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
     if doc.get("field") != "split_notice_date":
@@ -783,15 +799,18 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
         raise CorrectionError("the notice quotation is empty")
     if not isinstance(heading, str) or not heading.strip():
         raise CorrectionError("the notice quotation has no recorded heading")
+    passage = heading + quoted
     text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
-    if heading + quoted not in text:
+    if passage not in text:
         raise CorrectionError("the recorded heading is not directly before the quotation in the saved copy")
-    words = _words(heading)
-    if not any(w in _NOTICE_TERMS for w in words):
+    words = _words(passage)
+    if not any(w in _NOTICE_TERMS for w in _words(heading)):
         raise CorrectionError("the recorded heading does not name a split notice")
     if any(w in _OTHER_DOCUMENT_TERMS for w in words):
-        raise CorrectionError("the recorded heading names another document than the split notice")
-    return quoted
+        raise CorrectionError("the heading and the quotation name another document than the split notice")
+    if any(w in _OTHER_EVENT_TERMS for w in words):
+        raise CorrectionError("the heading and the quotation name another event date than the split notice")
+    return passage
 
 
 def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cutoff,
@@ -1040,9 +1059,9 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
                     raise CorrectionError("a correction takes no share multiplier")
                 _check_attestation(doc, res, field, Decimal(1))
                 new_value = Decimal(doc["replacement"])
-                if not new_value.is_finite() or new_value != new_value.quantize(_CENT):
+                if not new_value.is_finite() or new_value != to_cent(new_value):
                     raise CorrectionError("the replacement must be the cent that the 2 sources establish")
-                new_value = new_value.quantize(_CENT)
+                new_value = to_cent(new_value)
             else:
                 new_value = Decimal(res.corrected_close)
         except CorrectionError as exc:
@@ -1069,7 +1088,7 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
                 host = source_url_validator(url, vendor_hosts=excluded, fee_host=FEE_DOCUMENT_HOST)
                 if schema8:
                     number = _quoted_price(quotations[k], field, acceptance_dir, info["sha256"])
-                    if number.quantize(_CENT) != new_value:
+                    if to_cent(number) != new_value:
                         raise CorrectionError("the quotation does not state the replacement to the cent")
                 else:
                     copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
