@@ -101,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     fetch = sub.add_parser("fetch", help="download real data (refused before the build authorization)")
     fetch.add_argument("fetch_command", nargs="?", default="bars", choices=["bars", "check", "snapshot"])
     fetch.add_argument("--source", default="eodhd")
+    fetch.add_argument("--registration", metavar="ID",
+                       help="registration id (or TRADA_REGISTRATION); no default")
     return parser
 
 
@@ -524,7 +526,14 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         # The registration and authorizations come from the --prereg folder. The addendum
         # removes the fixed checkout path and the git proofs; the guard binds the hashes.
         prereg_dir = Path(args.prereg).resolve().parent
-        result = guard.authorize_real_run(prereg_dir=prereg_dir,
+        # The id is the file stem of --prereg, and it must equal the id in the file
+        # (draft 3.2); the guard then selects the 6 files of that id.
+        from trada.prereg import check_registration_file_name
+        try:
+            check_registration_file_name(args.prereg, prereg)
+        except PreregError as exc:
+            return _refuse(str(exc))
+        result = guard.authorize_real_run(prereg_dir=prereg_dir, registration_id=prereg.id,
                                           limits=limits, sizing_config=config.sizing,
                                           allowed_symbols=limits.allowed_symbols, calendar=calendar,
                                           research_dir=research_dir, package_dir=package_dir,
@@ -642,6 +651,12 @@ def cmd_research(args: argparse.Namespace) -> int:
         if prereg_path is None:
             raise UsageError("research init needs --prereg")
         prereg = load_registration(prereg_path)
+        from trada.prereg import check_registration_file_name
+        try:
+            check_registration_file_name(prereg_path, prereg)
+        except PreregError as exc:
+            _err(f"research init: {exc}")
+            return ExitCode.USAGE
         # A.11 / Q1: the ledger is initialized only after the reviewed build (commit 3)
         # is committed. A registration alone is not enough (finding 1 / SME 6).
         from trada.research.guard import check_fetch_authorization
@@ -666,6 +681,7 @@ def cmd_research(args: argparse.Namespace) -> int:
         errors, _approved = check_fetch_authorization(prereg_dir=prereg_dir,
                                            research_dir=research_dir,
                                            package_dir=Path(_trada.__file__).resolve().parent,
+                                           registration_id=prereg.id,
                                            limits=limits, sizing_config=sizing,
                                            need_ledger=False, requested_path=prereg_path)
         if errors:
@@ -694,7 +710,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     import trada_fetch
     # L-9: fetch honors the selected --config (or TRADA_CONFIG) the same way the run does.
     config_path = getattr(args, "config", None) or os.environ.get("TRADA_CONFIG")
-    return int(trada_fetch.main(args.fetch_command, source=args.source, config_path=config_path))
+    return int(trada_fetch.main(args.fetch_command, source=args.source, config_path=config_path,
+                                registration=getattr(args, "registration", None)))
 
 
 COMMANDS: dict[str, Any] = {

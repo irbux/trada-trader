@@ -29,9 +29,10 @@ from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_content_digest,
                               event_content_digest, generation_digest, _parse_csv_bytes,
                               row_to_bar, rows_to_events)
 from trada.data.calendar import ExchangeCalendar
-from trada.prereg import (Approval, Prereg, PreregError, check_fold_dates,
-                          check_limits_and_sizing, load_approval, load_build, load_registration,
-                          load_resolutions, load_vintages)
+from trada.prereg import (Approval, Prereg, PreregError, RegistrationPaths, check_fold_dates,
+                          check_limits_and_sizing, check_lineage, check_registration_names,
+                          load_approval, load_build, load_registration, load_resolutions,
+                          load_vintages, registration_paths)
 
 
 class GuardError(ValueError):
@@ -114,26 +115,32 @@ def _requested_registration_errors(requested_path: str | Path | None, prereg: Pr
     return []
 
 
-def _approved_inputs_errors(pdir: Path, prereg: Prereg, approval: Approval) -> list[str]:
+def _approved_inputs_errors(paths: RegistrationPaths, prereg: Prereg, approval: Approval) -> list[str]:
     """The registration, evidence and initial resolutions hashes equal the approval
     file (item 2). The resolutions file may grow by valid confirmations, so only its
-    initial content is fixed."""
+    initial content is fixed. The approval and the resolutions file must name this
+    registration (draft 3.1), and the lineage must hold in the folder (A.5)."""
     errors: list[str] = []
     try:
         if prereg.sha256 != approval.registration_sha256:
             errors.append("the registration differs from the approved hash")
-        evidence_sha = sha256_hex((pdir / "base-trend-001.evidence.md").read_bytes())
+        evidence_sha = sha256_hex(paths.evidence.read_bytes())
         if evidence_sha != approval.evidence_sha256:
             errors.append("the evidence file differs from the approved hash")
-        resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
+        resolutions = load_resolutions(paths.resolutions, registration_schema=prereg.schema)
         if sha256_hex(resolutions.initial_bytes) != approval.resolutions_initial_sha256:
             errors.append("the initial resolutions differ from the approved hash")
+        check_registration_names(prereg, approval=approval, resolutions=resolutions)
     except (OSError, PreregError) as exc:
         errors.append(f"an approved input is missing or invalid: {exc}")
+    try:
+        check_lineage(prereg, paths.registration.parent)
+    except (OSError, PreregError) as exc:
+        errors.append(f"the lineage check failed: {exc}")
     return errors
 
 
-def _build_errors(prereg: Prereg, pdir: Path, package_dir: Path,
+def _build_errors(prereg: Prereg, paths: RegistrationPaths, package_dir: Path,
                   limits: Limits | None, sizing_config: SizingConfig | None) -> tuple[list[str], Any]:
     """The running source tree and effective settings equal the newest build entry
     (item 3, condition 3). A later reviewed build does not invalidate an unchanged
@@ -141,7 +148,8 @@ def _build_errors(prereg: Prereg, pdir: Path, package_dir: Path,
     errors: list[str] = []
     build = None
     try:
-        build = load_build(pdir / "base-trend-001.build.toml")
+        build = load_build(paths.build)
+        check_registration_names(prereg, build=build)
         if source_tree_digest(package_dir) != build.source_tree_digest:
             errors.append("the running source tree differs from the reviewed build")
         if limits is not None and sizing_config is not None:
@@ -266,7 +274,8 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
 
 
 def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Path,
-                              package_dir: str | Path, limits: Limits | None = None,
+                              package_dir: str | Path, registration_id: str,
+                              limits: Limits | None = None,
                               sizing_config: SizingConfig | None = None,
                               need_ledger: bool = True,
                               requested_path: str | Path | None = None) -> tuple[list[str], Any]:
@@ -278,18 +287,21 @@ def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Pat
     Return (errors, approved registration); fetch uses that object and never reopens the
     file (X4, review 5). The registration is None when it cannot be loaded."""
     errors: list[str] = []
-    pdir, research = Path(prereg_dir), Path(research_dir)
+    research = Path(research_dir)
     try:
-        prereg = load_registration(pdir / "base-trend-001.toml")
+        paths = registration_paths(prereg_dir, registration_id)
+        prereg = load_registration(paths.registration)
+        if prereg.id != registration_id:
+            raise PreregError(f"the registration file {paths.registration.name} holds the id {prereg.id!r}")
     except (PreregError, OSError) as exc:
         return [f"the registration is missing or invalid: {exc}"], None
     errors.extend(_requested_registration_errors(requested_path, prereg))
     try:
-        approval = load_approval(pdir / "base-trend-001.approval.toml")
-        errors.extend(_approved_inputs_errors(pdir, prereg, approval))
+        approval = load_approval(paths.approval)
+        errors.extend(_approved_inputs_errors(paths, prereg, approval))
     except (PreregError, OSError) as exc:
         errors.append(f"the approval is missing or invalid: {exc}")
-    build_errors, _ = _build_errors(prereg, pdir, Path(package_dir), limits, sizing_config)
+    build_errors, _ = _build_errors(prereg, paths, Path(package_dir), limits, sizing_config)
     errors.extend(build_errors)
     if need_ledger:
         try:
@@ -315,12 +327,13 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                        sizing_config: SizingConfig | None,
                        allowed_symbols: tuple[str, ...], calendar: ExchangeCalendar,
                        research_dir: str | Path, package_dir: str | Path,
-                       window: str, pair: tuple[int, int],
+                       window: str, pair: tuple[int, int], registration_id: str,
                        requested_path: str | Path | None = None,
                        source_url_validator=None) -> GuardResult:
     errors: list[str] = []
-    pdir = Path(prereg_dir)
     research = Path(research_dir)
+    # The id selects the 6 files; the code has no default id (draft 3.2).
+    paths = registration_paths(prereg_dir, registration_id)
 
     # The guard itself enforces the PR B window and pair (item 2, R-11).
     if window != "train-1":
@@ -328,12 +341,14 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     if tuple(pair) != (1, 0):
         errors.append("the real-data path authorizes only the pair (1, 0) (R-11)")
 
-    prereg = load_registration(pdir / "base-trend-001.toml")
-    approval = load_approval(pdir / "base-trend-001.approval.toml")
-    resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
+    prereg = load_registration(paths.registration)
+    if prereg.id != registration_id:
+        errors.append(f"the registration file {paths.registration.name} holds the id {prereg.id!r}")
+    approval = load_approval(paths.approval)
+    resolutions = load_resolutions(paths.resolutions, registration_schema=prereg.schema)
     resolutions_sha256 = resolutions.sha256
     try:
-        evidence_sha256 = sha256_hex((pdir / "base-trend-001.evidence.md").read_bytes())
+        evidence_sha256 = sha256_hex(paths.evidence.read_bytes())
     except OSError:
         evidence_sha256 = None
     initial_state_digest = hash_canonical({"initial_equity_usd": str(prereg.initial_equity_usd),
@@ -342,7 +357,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
 
     # 1. The registration, evidence and initial resolutions hashes equal the approval,
     #    and the caller's selected file resolves to the same approved bytes (B1).
-    errors.extend(_approved_inputs_errors(pdir, prereg, approval))
+    errors.extend(_approved_inputs_errors(paths, prereg, approval))
     errors.extend(_requested_registration_errors(requested_path, prereg))
 
     # 2. PR B applies confirm_reported_value, the split-notice supply_missing_fact and
@@ -353,7 +368,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
             errors.append(f"resolution {entry.record_digest}: kind {entry.kind!r} is not applied in PR B")
 
     # 3. The running source tree and effective settings equal the newest build entry.
-    build_errors, build = _build_errors(prereg, pdir, Path(package_dir), limits, sizing_config)
+    build_errors, build = _build_errors(prereg, paths, Path(package_dir), limits, sizing_config)
     errors.extend(build_errors)
 
     # 4. The registered limits and sizing equal the loaded config.
@@ -382,7 +397,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     applied_supplies: dict = {}
     applied_corrections: dict = {}
     try:
-        vintages = load_vintages(pdir / "base-trend-001.vintages.toml")
+        vintages = load_vintages(paths.vintages)
+        check_registration_names(prereg, vintages=vintages)
         vintages_sha256 = vintages.sha256
         vintage = vintages.newest
         if vintage is None:

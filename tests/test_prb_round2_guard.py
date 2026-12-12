@@ -37,7 +37,7 @@ def _auth(repo, research, p, limits=None, sizing=None, window="train-1", pair=(1
         limits, _ = load_limits(REPO / "config" / "limits.toml")
     if sizing is None:
         sizing = _sizing(p)
-    return authorize_real_run(prereg_dir=repo / "prereg", limits=limits, sizing_config=sizing,
+    return authorize_real_run(prereg_dir=repo / "prereg", registration_id="base-trend-001", limits=limits, sizing_config=sizing,
                               allowed_symbols=limits.allowed_symbols, calendar=CAL,
                               research_dir=research, package_dir=PKG, window=window, pair=pair,
                               source_url_validator=validate_source_url)

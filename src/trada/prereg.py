@@ -31,6 +31,57 @@ class PreregError(ValueError):
     """A registration file is not valid or does not match the calendar/config."""
 
 
+# A registration id is lower-case letters and digits in groups joined by 1 hyphen. It
+# names the 6 files of the registration, so it must hold no path separator (draft 3.2).
+_ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+@dataclass(frozen=True)
+class RegistrationPaths:
+    """The 6 files of one registration in its folder (design A.10, draft 3.2)."""
+    registration: Path
+    evidence: Path
+    resolutions: Path
+    approval: Path
+    build: Path
+    vintages: Path
+
+
+def registration_paths(prereg_dir: str | Path, registration_id: str) -> RegistrationPaths:
+    """Return the 6 paths ``<id>.toml``, ``.evidence.md``, ``.resolutions.toml``,
+    ``.approval.toml``, ``.build.toml`` and ``.vintages.toml``. The code has no default
+    id: an id that is missing, or that is not lower-case letters, digits and hyphens, is
+    refused (draft 3.2)."""
+    if not isinstance(registration_id, str) or not _ID_RE.fullmatch(registration_id):
+        raise PreregError(f"the registration id {registration_id!r} must be lower-case letters, "
+                          "digits and hyphens")
+    d = Path(prereg_dir)
+    return RegistrationPaths(d / f"{registration_id}.toml", d / f"{registration_id}.evidence.md",
+                             d / f"{registration_id}.resolutions.toml",
+                             d / f"{registration_id}.approval.toml",
+                             d / f"{registration_id}.build.toml",
+                             d / f"{registration_id}.vintages.toml")
+
+
+def check_registration_file_name(path: str | Path, prereg: "Prereg") -> None:
+    """The file stem of a selected registration must equal its ``id`` (draft 3.2, test 10)."""
+    if Path(path).name != f"{prereg.id}.toml":
+        raise PreregError(f"the registration file {Path(path).name} does not carry its id "
+                          f"{prereg.id!r} as its name")
+
+
+def check_registration_names(prereg: "Prereg", **files: Any) -> None:
+    """The key ``registration`` of each other file equals ``prereg.id`` (draft 3.1). With
+    2 registrations in one folder, a file of another registration under this name is
+    refused. Pass each loaded file by its kind; None is skipped."""
+    for kind, loaded in files.items():
+        if loaded is None:
+            continue
+        if loaded.registration != prereg.id:
+            raise PreregError(f"the {kind} file names the registration {loaded.registration!r}, "
+                              f"not {prereg.id!r}")
+
+
 # Type codes: str, int, dec (decimal string), bool, str_list, int_list, pair_list.
 _REG_SCHEMA: dict[str, Any] = {
     "schema": "str", "id": "str", "created": "str",
@@ -346,6 +397,11 @@ def _load_registered_calendar(name: str, version: int, sha256: str) -> ExchangeC
         raise PreregError(f"the registered calendar {name} v{version} cannot be loaded: {exc}") from exc
     if calendar.sha256 != sha256:
         raise PreregError("the calendar hash differs from the registration")
+    # The file name is found in lower case, so the name and the version inside the file
+    # must equal the registration exactly, as check_calendar requires (review of PR #10
+    # at 942e982, follow-up: a registered "xnys" must not load the "XNYS" calendar).
+    if calendar.name != name or calendar.version != version:
+        raise PreregError("the calendar name/version differs from the registration")
     return calendar
 
 
@@ -383,6 +439,8 @@ def load_registration(path: str | Path) -> Prereg:
     else:
         raise PreregError(f"registration schema must be {REGISTRATION_SCHEMA!r} or {REGISTRATION_SCHEMA_8!r}")
     v = _validate(data, schema, "")
+    if not _ID_RE.fullmatch(v["id"]):
+        raise PreregError("id must be lower-case letters, digits and hyphens")
     if v["sizing"]["share_mode"] not in ("fractional", "whole"):
         raise PreregError("sizing.share_mode must be 'fractional' or 'whole' (one value, no list)")
     grid = v["grid"]
@@ -438,9 +496,13 @@ def check_lineage(prereg: Prereg, prereg_dir: str | Path) -> None:
     The loader checks only the sum cumulative_trials = prior_trials + trials.
     A first registration names no predecessor and inherits 0 trials. A linked
     registration names exactly 1 predecessor. Exactly 1 file in the folder must
-    have that SHA-256: a registration with another id. prior_trials must equal the
-    cumulative_trials of that file, so a copied predecessor [lineage] table, a
-    wrong count or a duplicate file is refused (review of PR #10 at 942e982)."""
+    have that SHA-256: a registration with another id, stored under its own id as
+    ``<id>.toml``. prior_trials must equal the cumulative_trials of that file, so a
+    copied predecessor [lineage] table, a wrong count or a duplicate file is refused
+    (review of PR #10 at 942e982). A renamed copy of the predecessor bytes, such as
+    ``old-draft.toml``, is not the named predecessor: it is refused, also when the file
+    ``<id>.toml`` of the predecessor was changed (follow-up of the reviews at 942e982
+    and 9c833d2)."""
     directory = Path(prereg_dir)
     if not prereg.predecessors:
         if prereg.schema == REGISTRATION_SCHEMA_8:
@@ -467,6 +529,9 @@ def check_lineage(prereg: Prereg, prereg_dir: str | Path) -> None:
     predecessor = load_registration(matches[0])
     if predecessor.id == prereg.id:
         raise PreregError(f"the predecessor file {matches[0].name} has the same id {prereg.id!r}")
+    if matches[0].name != f"{predecessor.id}.toml":
+        raise PreregError(f"the file {matches[0].name} with the predecessor SHA-256 is not the "
+                          f"named predecessor file {predecessor.id}.toml (a renamed copy)")
     if prereg.prior_trials != predecessor.cumulative_trials:
         raise PreregError(f"lineage.prior_trials {prereg.prior_trials} differs from the "
                           f"cumulative_trials {predecessor.cumulative_trials} of the predecessor "
@@ -504,7 +569,7 @@ class ResolutionsFile:
     initial_bytes: bytes
 
 
-def load_resolutions(path: str | Path) -> ResolutionsFile:
+def load_resolutions(path: str | Path, *, registration_schema: str = REGISTRATION_SCHEMA) -> ResolutionsFile:
     raw = Path(path).read_bytes()
     data, digest = _read_toml(Path(path))
     if data.get("schema") != RESOLUTIONS_SCHEMA:
@@ -730,6 +795,11 @@ def load_vintages(path: str | Path) -> VintagesFile:
     extra = set(data) - {"schema", "registration", "entry"}
     if extra:
         raise PreregError(f"unknown key: {', '.join(sorted(extra))}")
+    # The registered source_switch rule: all entries name the source of entry 1. A
+    # registration that names no vendor relies on this check (draft section 4, item 5).
+    if entries and any(e.source != entries[0].source for e in entries):
+        raise PreregError("all vintage entries must name the source of entry 1 "
+                          "(a source switch needs a new linked registration)")
     # Unique, sequential numbers; each entry names its predecessor (A.10, R19).
     for i, entry in enumerate(entries, start=1):
         if entry.number != i:

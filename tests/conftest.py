@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import os
 import socket
+# Import ssl before the socket guard replaces socket.socket: ssl subclasses it at import.
+# Without this, a module that imports trada_fetch inside a test fails when it runs alone
+# (an order dependence). The guard still blocks every socket a test opens.
+import ssl  # noqa: F401
 from pathlib import Path
 
 import pytest
@@ -62,6 +66,10 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # leaks into a test (E1). Tests never use a real key.
     monkeypatch.delenv("EODHD_API_TOKEN", raising=False)
     monkeypatch.delenv("EODHD_API_URL", raising=False)
+    # The registration id selects the registration files; the code has no default id
+    # (draft 3.2). The existing fetch tests use base-trend-001; a test of another id, or
+    # of a missing id, sets or removes it.
+    monkeypatch.setenv("TRADA_REGISTRATION", "base-trend-001")
 
 
 @pytest.fixture(autouse=True)

@@ -28,7 +28,8 @@ from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hos
 SEAL_AFTER = date(2011, 2, 1)
 
 
-def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = None) -> tuple[list[str], object]:
+def _prerequisites(research: Path, prereg_dir: Path, registration_id: str,
+                   config_path: str | None = None) -> tuple[list[str], object]:
     """A.11 step 5: the approval (commit 2), the reviewed build (commit 3) and a ledger
     whose genesis matches the registration. Not a vintage. The registration, evidence
     and initial resolutions hashes must equal the approval, and the running build and
@@ -50,7 +51,8 @@ def _prerequisites(research: Path, prereg_dir: Path, config_path: str | None = N
     if sizing is None:
         return ["the operative config has no [sizing] table; the registered sizing is required"], None
     return check_fetch_authorization(prereg_dir=prereg_dir, research_dir=research,
-                                     package_dir=package_dir, limits=limits, sizing_config=sizing)
+                                     package_dir=package_dir, registration_id=registration_id,
+                                     limits=limits, sizing_config=sizing)
 
 
 def _dirs() -> tuple[Path, Path, Path]:
@@ -120,7 +122,7 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
                                     verify_supplied_notices, apply_supplies,
                                     verify_correct_facts, apply_corrections,
                                     confirmed_correction_issues, SHV_FIRST_SESSION)
-    from trada.prereg import load_resolutions
+    from trada.prereg import load_resolutions, registration_paths
     from trada_fetch.field_evidence import verify_field_evidence, FieldEvidenceError
     from trada_fetch.source_url import validate_source_url
     import json
@@ -163,7 +165,8 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     except (FieldEvidenceError, OSError, ValueError) as exc:
         result["messages"].append(f"field evidence: {exc}")
         return result
-    resolutions = load_resolutions(prereg_dir / "base-trend-001.resolutions.toml").entries
+    resolutions = load_resolutions(registration_paths(prereg_dir, prereg.id).resolutions,
+                                   registration_schema=prereg.schema).entries
     # The bounded train-1 rows the snapshot will hold (<= cutoff). Later rows stay in
     # the cache unread; they never enter this History (items 4, 11).
     bars = {s: tuple(b for b in reader.bars(s) if b.day <= cutoff) for s in reader.symbols()}
@@ -295,7 +298,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
     from trada.canonical import canonical_dumps, hash_canonical
     from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_to_row, events_to_rows,
                                   _csv_bytes, _file_entry, generation_digest, CACHE_SCHEMA)
-    from trada.prereg import load_build
+    from trada.prereg import load_build, registration_paths
     from trada_fetch.acceptance import build_acceptance_report
     import json
     import fcntl
@@ -309,7 +312,8 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
     supplies = res["supplies"]
     corrections = res["corrections"]
     evidence, close_form, gen_id = res["evidence"], res["close_form"], res["gen_id"]
-    build = load_build(prereg_dir / "base-trend-001.build.toml")
+    paths = registration_paths(prereg_dir, prereg.id)
+    build = load_build(paths.build)
     ledger = _ledger(research)
     scope = "train-1"
     cutoff_text = cutoff.isoformat()
@@ -384,7 +388,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
     print(f"fetch snapshot: vintage-{number} accepted (scope {scope}, read-only, rows <= {cutoff_text})")
-    print("the owner commits this entry as prereg/base-trend-001.vintages.toml (commit 4):")
+    print(f"the owner commits this entry as prereg/{paths.vintages.name} (commit 4):")
     print("[[entry]]")
     print(f"number = {number}")
     print(f'snapshot_digest = "{snap_digest}"')
@@ -404,7 +408,14 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
 
 
 def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
-         start: date | None = None, end: date | None = None, config_path: str | None = None) -> int:
+         start: date | None = None, end: date | None = None, config_path: str | None = None,
+         registration: str | None = None) -> int:
+    # The registration id selects the 6 registration files. It comes from --registration
+    # or TRADA_REGISTRATION; the code has no default id (draft 3.2).
+    registration = registration or os.environ.get("TRADA_REGISTRATION")
+    if not registration:
+        print("refused: the registration id is required (--registration or TRADA_REGISTRATION)")
+        return 64
     if not os.environ.get("TRADA_RESEARCH_DIR"):
         print("refused: TRADA_RESEARCH_DIR is required")
         return 64
@@ -412,7 +423,7 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
         print("refused: TRADA_CACHE_DIR is required")
         return 64
     research, prereg_dir, cache = _dirs()
-    missing, prereg = _prerequisites(research, prereg_dir, config_path)
+    missing, prereg = _prerequisites(research, prereg_dir, registration, config_path)
     if missing:
         for item in missing:
             print(f"refused: {item}")

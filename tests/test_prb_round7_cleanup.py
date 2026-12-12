@@ -97,7 +97,7 @@ def test_fetch_prerequisites_loads_the_registration_only_in_the_guard(tmp_path, 
     # fetch would pick up this patched raiser (the unused read at 145ab8c).
     monkeypatch.setattr(prereg_mod, "load_registration", boom)
     prereg_dir = Path(os.environ["TRADA_PREREG_DIR"])
-    missing, approved = trada_fetch._prerequisites(research, prereg_dir)
+    missing, approved = trada_fetch._prerequisites(research, prereg_dir, "base-trend-001")
     assert missing == []
     assert approved is not None and approved.sha256 == p.sha256
 

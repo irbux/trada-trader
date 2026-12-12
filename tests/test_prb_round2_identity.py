@@ -30,7 +30,7 @@ def _guard(tmp_path, monkeypatch):
     limits, _ = load_limits(REPO / "config" / "limits.toml")
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
-    result = authorize_real_run(prereg_dir=repo / "prereg", limits=limits, sizing_config=sizing,
+    result = authorize_real_run(prereg_dir=repo / "prereg", registration_id="base-trend-001", limits=limits, sizing_config=sizing,
                                 allowed_symbols=limits.allowed_symbols, calendar=CAL,
                                 research_dir=research, package_dir=PKG, window="train-1", pair=(1, 0))
     assert result.ok, result.errors
