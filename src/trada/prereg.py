@@ -232,6 +232,15 @@ def _build_schema8() -> dict[str, Any]:
 
 _REG_SCHEMA_8: dict[str, Any] = _build_schema8()
 
+# The optional fields of a resolution entry. Schema 7: the split notice of item 17 and the
+# close correction of item 20. Schema 8: the binding keys of draft 1.4 and item 27.
+_OPTIONAL_KEYS_7 = ("announced_on", "announcement_evidence_kind", "announcement_time", "quoted",
+                    "corrected_close", "source_url_2", "independent_source_2", "quoted_2")
+_OPTIONAL_KEYS_8 = ("announced_on", "announcement_evidence_kind", "announcement_time",
+                    "source_url_2", "independent_source_2", "symbol", "session", "field",
+                    "share_multiplier", "quotation_sha256")
+_PRICE_KEYS = frozenset({"quoted", "quoted_2", "corrected_close", "corrected_open"})
+
 _ENTRY_SCHEMA: dict[str, Any] = {
     "kind": "str", "record_digest": "str", "independent_source": "str",
     "reviewer": "str", "replacement_digest": "str", "author": "str",
@@ -593,9 +602,21 @@ def load_resolutions(path: str | Path, *, registration_schema: str = REGISTRATIO
         # A supply_missing_fact split notice (item 17) or a correct_fact close correction
         # (item 20) supplies only these fields. They are optional in the file and empty
         # for every other kind.
+        if registration_schema == REGISTRATION_SCHEMA_8:
+            # Item 27: the public file holds no quotation and no price. Each check-12
+            # entry, each correction and each split-notice supply binds a private quotation
+            # file by quotation_sha256 (draft 1.4, rules 7 and 10). A key that would hold a
+            # quotation or a price is refused, also when it is empty.
+            public = sorted(_PRICE_KEYS & set(item))
+            if public:
+                raise PreregError(f"entry.{public[0]}: a schema-8 resolutions file holds no "
+                                  "quotation and no price; bind a private quotation file by "
+                                  "quotation_sha256")
+            optional = _OPTIONAL_KEYS_8
+        else:
+            optional = _OPTIONAL_KEYS_7
         notice_fields = {}
-        for name in ("announced_on", "announcement_evidence_kind", "announcement_time", "quoted",
-                     "corrected_close", "source_url_2", "independent_source_2", "quoted_2"):
+        for name in optional:
             value = item.pop(name, "")
             if not isinstance(value, str):
                 raise PreregError(f"entry.{name} must be a string")

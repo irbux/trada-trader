@@ -177,7 +177,7 @@ def test_10_research_init_refuses_a_prereg_whose_stem_is_not_its_id(tmp_path, mo
                  "--prereg", str(folder / "renamed.toml"), "init"])
     assert code == 64
     assert "does not carry its id" in capsys.readouterr().err
-    assert not (research / "ledger.jsonl").exists()
+    assert not (research / "run-ledger.jsonl").exists()
 
 
 def test_research_init_starts_a_base_trend_002_ledger(tmp_path, monkeypatch, capsys):

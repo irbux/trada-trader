@@ -99,7 +99,15 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
         dividends[symbol] = tuple(d for d in divs if d.ex_date <= SEAL_AFTER)
         splits[symbol] = tuple(s for s in spl if s.ex_date <= SEAL_AFTER)
     later = getattr(source_obj, "later", {})
-    meta = GenerationMeta(source_obj.name, prereg.data_plan, "2026-12-08",
+    if prereg.schema == "trada/prereg/8":
+        # A schema-8 registration names no vendor: the plan and the terms version come
+        # from the adapter (draft section 4).
+        plan, terms_version = getattr(source_obj, "plan", ""), getattr(source_obj, "terms_version", "")
+        if not plan or not terms_version:
+            raise SourceError("the selected adapter names no plan or no terms version")
+    else:
+        plan, terms_version = prereg.data_plan, "2026-12-08"
+    meta = GenerationMeta(source_obj.name, plan, terms_version,
                           datetime.now(timezone.utc).isoformat(), SEAL_AFTER.isoformat(),
                           calendar.name, calendar.version, calendar.sha256)
     gen_id = _generation_id(cache, source_obj.name)
@@ -111,57 +119,101 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
     return 0
 
 
-def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> dict:
+def _vendor_identity(prereg, source_obj) -> tuple[str, str, tuple[str, ...]]:
+    """The vendor name, plan and excluded hosts (draft section 4). A schema-7 registration
+    names its vendor. A schema-8 registration names no vendor: the identity comes from the
+    selected adapter, and an empty vendor host list stops the command."""
+    if prereg.schema != "trada/prereg/8":
+        return prereg.data_source, prereg.data_plan, adapter_hosts(prereg.data_source)
+    adapter = source_obj if source_obj is not None else EodhdSource()
+    name = getattr(adapter, "name", "")
+    plan = getattr(adapter, "plan", "")
+    if not name or not plan:
+        raise SourceError("the selected adapter names no source or no plan")
+    hosts = adapter_hosts(name)
+    if not hosts:
+        raise SourceError(f"the adapter {name!r} has no vendor host list")
+    return name, plan, hosts
+
+
+def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
+                      source_obj=None) -> dict:
     """Run every quality check on exactly the bounded train-1 rows (item 4). Shared by
     the preview check and the snapshot so both judge the same rows the same way. Returns
-    a result dict; ``ok`` is true only when every check passes."""
+    a result dict; ``ok`` is true only when every check passes.
+
+    For a schema-8 registration it also verifies the generation against the adapter, the
+    field evidence schema 2 and the second-source input, runs check 12 on every vendor
+    bar and the fixed-close (EEM) control on the final rows (draft 1.5, the flow)."""
     from trada.data.cache import PinnedReader, read_current
     from trada.data.bars import History
     from trada.data.calendar import load_calendar
     from trada.data.quality import (run_quality_checks, verify_confirmations,
                                     verify_supplied_notices, apply_supplies,
                                     verify_correct_facts, apply_corrections,
-                                    confirmed_correction_issues, SHV_FIRST_SESSION)
+                                    confirmed_correction_issues, check_fixed_close,
+                                    duplicate_entry_errors, verify_second_source_confirmations,
+                                    clear_second_source_findings, SHV_FIRST_SESSION)
     from trada.prereg import load_resolutions, registration_paths
-    from trada_fetch.field_evidence import verify_field_evidence, FieldEvidenceError
+    from trada_fetch.field_evidence import (verify_field_evidence, verify_field_evidence_2,
+                                            FieldEvidenceError)
+    from trada_fetch.second_source import (SecondSourceError, load_second_source,
+                                           second_source_hosts)
     from trada_fetch.source_url import validate_source_url
     import json
+    schema8 = prereg.schema == "trada/prereg/8"
+    try:
+        source_name, source_plan, vendor_hosts = _vendor_identity(prereg, source_obj)
+    except SourceError as exc:
+        return {"ok": False, "blocking": (), "messages": [f"vendor identity: {exc}"]}
     calendar = load_calendar(_calendar_path())
-    gen_id = read_current(cache, prereg.data_source)
+    gen_id = read_current(cache, source_name)
     # A legacy mixed generation carries the requested delivery end as its cutoff and
     # mixes later rows into the market files. The real path cannot isolate its training
     # prefix, so it is refused before any market row is read (review 7 / SME 6). The
     # current writer bounds the files at 2011-02-01 and keeps later rows separate.
-    manifest_path = cache / "v1" / prereg.data_source / "generations" / gen_id / "manifest.json"
+    manifest_path = cache / "v1" / source_name / "generations" / gen_id / "manifest.json"
     try:
-        cutoff_text = json.loads(manifest_path.read_text("utf-8")).get("cutoff_session")
+        manifest_doc = json.loads(manifest_path.read_text("utf-8"))
+        cutoff_text = manifest_doc.get("cutoff_session")
         legacy = cutoff_text is None or date.fromisoformat(cutoff_text) > SEAL_AFTER
     except (OSError, ValueError):
-        legacy = True
+        manifest_doc, legacy = {}, True
     if legacy:
         return {"ok": False, "blocking": (),
                 "messages": [f"generation {gen_id} is a legacy mixed generation; fetch a new generation"]}
-    reader = PinnedReader(cache, prereg.data_source, gen_id)
+    if schema8 and (manifest_doc.get("source") != source_name or manifest_doc.get("plan") != source_plan):
+        # The generation must come from the selected adapter (draft section 4). This stops
+        # the command before it reads a row.
+        return {"ok": False, "blocking": (),
+                "messages": [f"generation {gen_id}: its source or plan differs from the adapter {source_name!r}"]}
+    reader = PinnedReader(cache, source_name, gen_id)
     gen_digest = reader.manifest["generation_digest"]
     cutoff = SEAL_AFTER
     acceptance_dir = research / "acceptance"
     result: dict = {"ok": False, "messages": [], "blocking": (), "gen_id": gen_id,
                     "gen_digest": gen_digest, "reader": reader, "calendar": calendar,
-                    "cutoff": cutoff}
+                    "cutoff": cutoff, "source": source_name, "plan": source_plan,
+                    "vendor_hosts": vendor_hosts}
     # Dated vendor field-definition evidence, never the fee schedule (item 8). A
     # malformed evidence file fails cleanly here (review 3).
     evidence_path = os.environ.get("TRADA_FIELD_EVIDENCE")
     if not evidence_path:
         result["messages"].append("TRADA_FIELD_EVIDENCE is required (dated vendor field documentation)")
         return result
+    reference_counts = None
     try:
         evidence = json.loads(Path(evidence_path).read_text("utf-8"))
-        close_form = verify_field_evidence(evidence, prereg.field_definitions,
-                                           fee_sha256=prereg.fees.document_sha256,
-                                           fee_address=prereg.raw["fees"]["schedule"],
-                                           history_start=prereg.history_start.isoformat(),
-                                           history_end=prereg.history_end.isoformat(),
-                                           acceptance_dir=acceptance_dir)
+        common = dict(fee_sha256=prereg.fees.document_sha256,
+                      fee_address=prereg.raw["fees"]["schedule"],
+                      history_start=prereg.history_start.isoformat(),
+                      history_end=prereg.history_end.isoformat(),
+                      acceptance_dir=acceptance_dir)
+        if schema8:
+            close_form = None
+            reference_counts = verify_field_evidence_2(evidence, source=source_name, **common)
+        else:
+            close_form = verify_field_evidence(evidence, prereg.field_definitions, **common)
     except (FieldEvidenceError, OSError, ValueError) as exc:
         result["messages"].append(f"field evidence: {exc}")
         return result
@@ -191,41 +243,121 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
         # Required SHV coverage starts at its first trading session, not the inception
         # (item 16). The fetch still requests from the inception.
         symbol_starts[shv] = SHV_FIRST_SESSION
-    report = run_quality_checks(history, prereg.quality, required_start=prereg.history_start,
-                                required_end=cutoff, required_symbols=required_symbols,
-                                symbol_starts=symbol_starts, notice_check=True)
-    verified, conf_errors = verify_confirmations(resolutions, report, history,
-                                                 acceptance_dir, cutoff=cutoff,
-                                                 vendor_hosts=adapter_hosts(prereg.data_source),
-                                                 fee_sha256=prereg.fees.document_sha256,
-                                                 source_url_validator=validate_source_url)
-    supplies, supply_errors = verify_supplied_notices(resolutions, report, history,
-                                                      acceptance_dir, cutoff=cutoff,
-                                                      vendor_hosts=adapter_hosts(prereg.data_source),
-                                                      fee_sha256=prereg.fees.document_sha256,
-                                                      source_url_validator=validate_source_url)
-    corrections, corr_errors = verify_correct_facts(resolutions, report, history,
-                                                    acceptance_dir, cutoff=cutoff,
-                                                    vendor_hosts=adapter_hosts(prereg.data_source),
-                                                    fee_sha256=prereg.fees.document_sha256,
-                                                    source_url_validator=validate_source_url)
-    # Apply the verified notices and corrections in this same process and re-run every
-    # check on the corrected rows (items 17, 20). Check 11 judges the completed split row
-    # (A.8); the corrected bar counts as confirmed for check 3.
+    acceptance = prereg.acceptance if schema8 else None
+    second = None
+    second_hosts: tuple[str, ...] = ()
+    if schema8:
+        # The verified second-source input (draft 1.5). With no verified input the command
+        # stops before it compares a value; check 12 is never skipped.
+        second_hosts = second_source_hosts(acceptance["second_source"])
+        try:
+            second = load_second_source(
+                evidence.get("second_source"), acceptance_dir,
+                registered_name=acceptance["second_source"], symbols=required_symbols,
+                scope_starts={**{s: prereg.history_start for s in required_symbols}, **symbol_starts},
+                scope_end=cutoff, cutoff=cutoff)
+        except SecondSourceError as exc:
+            result["messages"].append(f"second source: {exc}")
+            return result
+    checks = dict(required_start=prereg.history_start, required_end=cutoff,
+                  required_symbols=required_symbols, symbol_starts=symbol_starts, notice_check=True)
+    if schema8:
+        checks.update(second_source=second.rows,
+                      gross_error_limit_bps=acceptance["gross_error_limit_bps"])
+    report = run_quality_checks(history, prereg.quality, **checks)
+    raw_report = report
+    verify = dict(cutoff=cutoff, vendor_hosts=vendor_hosts,
+                  fee_sha256=prereg.fees.document_sha256, source_url_validator=validate_source_url)
+    entries = tuple(resolutions)
+    dup_errors: list[str] = []
+    if schema8:
+        # One finding, one entry: 2 entries that name the same raw finding are both
+        # refused, and the finding stays blocking (draft 1.4, rule 4).
+        refused, dup_errors = duplicate_entry_errors(entries)
+        entries = tuple(r for r in entries if r.record_digest not in refused)
+    # Order of work (draft 1.4), step 1: verify every entry against the raw findings and
+    # the delivered rows. A correction of one field cannot invalidate a valid confirmation
+    # of the other field of the same bar.
+    verified, conf_errors = verify_confirmations(entries, report, history, acceptance_dir, **verify)
+    supplies, supply_errors = verify_supplied_notices(entries, report, history, acceptance_dir,
+                                                      schema8=schema8, **verify)
+    corrections, corr_errors = verify_correct_facts(entries, report, history, acceptance_dir,
+                                                    second_source_hosts=second_hosts,
+                                                    schema8=schema8, **verify)
+    ss_verified: tuple = ()
+    ss_errors: list[str] = []
+    if schema8:
+        ss_verified, ss_errors = verify_second_source_confirmations(
+            entries, report, history, acceptance_dir, second_source_hosts=second_hosts, **verify)
+    # Step 2: apply the verified notices and corrections together in this same process.
+    # Step 3: run every check again on the final rows (items 17, 20, 25). Check 11 judges
+    # the completed split row (A.8); a corrected close counts as confirmed for check 3.
     completed = apply_supplies(history, supplies)
     completed = apply_corrections(completed, corrections)
     if supplies or corrections:
-        report = run_quality_checks(completed, prereg.quality, required_start=prereg.history_start,
-                                    required_end=cutoff, required_symbols=required_symbols,
-                                    symbol_starts=symbol_starts, notice_check=True)
+        report = run_quality_checks(completed, prereg.quality, **checks)
+        # A confirmation is verified on the rows that produce the final flags too: a
+        # correction can change the digest of a later flag, and the entry for that new flag
+        # is checked against the final rows (PR #9 round 3, follow-up 5; draft 1.4, step 6).
+        final_verified, final_errors = verify_confirmations(entries, report, completed,
+                                                            acceptance_dir, **verify)
+        known = {r.record_digest for r in verified}
+        verified = tuple(verified) + tuple(r for r in final_verified if r.record_digest not in known)
+        conf_errors = list(conf_errors) + [e for e in final_errors if e not in conf_errors]
+        if schema8:
+            final_ss, final_ss_errors = verify_second_source_confirmations(
+                entries, report, completed, acceptance_dir, second_source_hosts=second_hosts, **verify)
+            known = {res.record_digest for res, _ in ss_verified}
+            ss_verified = tuple(ss_verified) + tuple(v for v in final_ss if v[0].record_digest not in known)
+            ss_errors = list(ss_errors) + [e for e in final_ss_errors if e not in ss_errors]
     unresolved = confirmed_correction_issues(report.unresolved(verified),
-                                             [(sym, day) for _res, sym, day, *_ in corrections])
-    result.update({"history": completed, "report": report, "verified": verified,
+                                             [(v[1], v[2], v[7]) for v in corrections])
+    if schema8:
+        # Step 4: a check-12 finding of the final rows is cleared by symbol, session and
+        # field from the verified entries, when the value is the supported one.
+        cleared: dict = {}
+        for res, issue in ss_verified:
+            field = issue.inputs["field"]
+            bar = history.bar_on(issue.symbol, issue.day)
+            cleared.setdefault((issue.symbol, issue.day, field), []).append(
+                ("confirm_reported_value", getattr(bar, field)))
+        for v in corrections:
+            cleared.setdefault((v[1], v[2], v[7]), []).append(("correct_fact", v[5]))
+        unresolved = clear_second_source_findings(unresolved, cleared, completed)
+    result.update({"history": completed, "delivered": history, "report": report,
+                   "raw_report": raw_report, "verified": verified,
                    "supplies": supplies, "corrections": corrections,
-                   "evidence": evidence, "close_form": close_form})
+                   "evidence": evidence, "close_form": close_form,
+                   "second_source": second, "second_source_hosts": second_hosts,
+                   "reference_counts": reference_counts})
+    result["second_source_confirmations"] = ss_verified
+    result["messages"].extend(dup_errors)
     result["messages"].extend(conf_errors)
     result["messages"].extend(supply_errors)
     result["messages"].extend(corr_errors)
+    result["messages"].extend(ss_errors)
+    if schema8:
+        # The fixed-close control reads the final rows (draft 1.4, the EEM control).
+        session = date.fromisoformat(acceptance["fixed_close_session"])
+        failure = check_fixed_close(completed, acceptance["fixed_close_symbol"], session,
+                                    acceptance["fixed_close_usd"])
+        if failure:
+            result["messages"].append(failure)
+        # Each raw check-12 finding has at most 1 disposition: only 1 entry is shared, a
+        # close correction that joins the check-3 flag and the check-12 close finding
+        # (criteria 7 to 9). A finding cleared by 2 entries is refused.
+        from trada_fetch.acceptance import second_source_block
+        block = second_source_block(prereg, raw_report=raw_report, second_source=second,
+                                    confirmations=ss_verified, corrections=corrections,
+                                    final_history=completed)
+        for finding in block["findings"]:
+            if len(finding["dispositions"]) > 1:
+                result["messages"].append(f"finding {finding['digest']}: {len(finding['dispositions'])} "
+                                          "entries clear it; exactly 1 is permitted")
+        delivered_bar = history.bar_on(acceptance["fixed_close_symbol"], session)
+        result["fixed_close_outcome"] = (
+            "as_delivered" if delivered_bar is not None and delivered_bar.close == acceptance["fixed_close_usd"]
+            else "after_correct_fact")
     if not report.field_definitions_ok or unresolved:
         result["messages"].append(f"acceptance: {len(unresolved)} unresolved visible issue(s)")
         result["blocking"] = unresolved
@@ -239,6 +371,8 @@ def _unchanged_record_digest(issue, history) -> str:
     it prints ``-``. No price or return is printed."""
     from trada.data.cache import bar_to_row, bar_content_digest, event_content_digest, events_to_rows
     inputs = issue.inputs or {}
+    if "bar_digest" in inputs:
+        return inputs["bar_digest"]  # a check-12 finding binds the delivered bar
     if "event" in inputs:
         return event_content_digest([inputs["event"]])
     if history is None or issue.day is None:
@@ -268,12 +402,17 @@ def _print_refusal(res: dict) -> None:
     history = res.get("history")
     for i in res["blocking"]:
         unchanged = _unchanged_record_digest(i, history)
-        print(f"  {i.symbol} {i.day} check {i.check} record {i.record_digest} unchanged {unchanged}")
+        extra = ""
+        if i.check == 12:
+            # A check-12 finding names its field and reason; the second-source value is
+            # part of the digest and is never printed (draft 1.5, the flow, step 5).
+            extra = f" field {i.inputs['field']} reason {i.inputs['reason']}"
+        print(f"  {i.symbol} {i.day} check {i.check}{extra} record {i.record_digest} unchanged {unchanged}")
 
 
-def _fetch_check(prereg, prereg_dir: Path, cache: Path, research: Path) -> int:
+def _fetch_check(prereg, prereg_dir: Path, cache: Path, research: Path, source_obj=None) -> int:
     """A preview: run the same checks as the snapshot and accept nothing (item 4)."""
-    res = _check_generation(prereg, prereg_dir, cache, research)
+    res = _check_generation(prereg, prereg_dir, cache, research, source_obj=source_obj)
     if not res["ok"]:
         _print_refusal(res)
         return 64
@@ -289,7 +428,7 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> int:
+def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, source_obj=None) -> int:
     """The owner's acceptance act (A.11 step 7, item 4). It runs every check on exactly
     the bounded train-1 rows in this same process and writes the snapshot, the report
     beside it and the ledger ``vintage_accepted`` record only when every check passes.
@@ -303,7 +442,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
     import json
     import fcntl
     import uuid
-    res = _check_generation(prereg, prereg_dir, cache, research)
+    res = _check_generation(prereg, prereg_dir, cache, research, source_obj=source_obj)
     if not res["ok"]:
         _print_refusal(res)
         return 64
@@ -356,7 +495,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
                 raw = _csv_bytes(EVENT_COLUMNS, ev_rows)
                 (staging / "events" / f"{symbol}.csv").write_bytes(raw)
                 files.append(_file_entry(symbol, "events", ev_rows, raw, EVENT_COLUMNS))
-            manifest = {"schema": CACHE_SCHEMA, "source": prereg.data_source, "plan": prereg.data_plan,
+            manifest = {"schema": CACHE_SCHEMA, "source": res["source"], "plan": res["plan"],
                         "terms_version": reader.manifest["terms_version"],
                         "retrieval_time": reader.manifest["retrieval_time"],
                         "cutoff_session": cutoff_text, "scope": scope,
@@ -368,11 +507,16 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
             shutil.copy(_calendar_path(), staging / "calendar.json")
             snap_digest = hash_canonical({"generation_digest": manifest["generation_digest"],
                                           "calendar_sha256": calendar.sha256})
-            acc_report = build_acceptance_report(report, snapshot_digest=snap_digest,
-                                                 generation_id=gen_id, prereg=prereg, build=build,
-                                                 evidence=evidence, close_form=close_form,
-                                                 confirmations=verified, supplies=supplies,
-                                                 corrections=corrections, scope=scope, vintage=number)
+            acc_report = build_acceptance_report(
+                report, snapshot_digest=snap_digest, generation_id=gen_id, prereg=prereg,
+                build=build, evidence=evidence, close_form=close_form, confirmations=verified,
+                supplies=supplies, corrections=corrections, scope=scope, vintage=number,
+                source=res["source"], plan=res["plan"], vendor_hosts=res["vendor_hosts"],
+                second_source_hosts=res["second_source_hosts"], raw_report=res["raw_report"],
+                second_source=res["second_source"],
+                second_source_confirmations=res["second_source_confirmations"],
+                final_history=res["history"], fixed_close_outcome=res.get("fixed_close_outcome"),
+                reference_counts=res["reference_counts"])
             (staging / "report.json").write_text(canonical_dumps(acc_report), encoding="utf-8")
             acc_digest = hash_canonical(acc_report)
             for path in staging.rglob("*"):
@@ -392,8 +536,8 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
     print("[[entry]]")
     print(f"number = {number}")
     print(f'snapshot_digest = "{snap_digest}"')
-    print(f'source = "{prereg.data_source}"')
-    print(f'plan = "{prereg.data_plan}"')
+    print(f'source = "{res["source"]}"')
+    print(f'plan = "{res["plan"]}"')
     print(f'schema = "{CACHE_SCHEMA}"')
     print(f'retrieval_time = "{reader.manifest["retrieval_time"]}"')
     print(f'calendar_hash = "{calendar.sha256}"')
@@ -441,14 +585,20 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
             print("refused: EODHD_API_TOKEN is required for fetch bars")
             return 64
         source_obj = EodhdSource(opener)
+    if prereg.schema != "trada/prereg/8" and getattr(source_obj, "name", None) != prereg.data_source:
+        # A schema-7 registration names its vendor: the selected source must be it
+        # (draft section 4, item 1).
+        print(f"refused: the source {getattr(source_obj, 'name', None)!r} is not the registered "
+              f"source {prereg.data_source!r}")
+        return 64
     try:
         if command == "bars":
             return _fetch_bars(source_obj, prereg, cache, research,
                                start or prereg.history_start, end or prereg.history_end)
         if command == "check":
-            return _fetch_check(prereg, prereg_dir, cache, research)
+            return _fetch_check(prereg, prereg_dir, cache, research, source_obj)
         if command == "snapshot":
-            return _fetch_snapshot(prereg, prereg_dir, cache, research)
+            return _fetch_snapshot(prereg, prereg_dir, cache, research, source_obj)
     except SourceError as exc:
         print(f"refused: {exc}")
         return 64
