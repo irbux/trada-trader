@@ -363,10 +363,16 @@ def test_21_an_open_correction_with_no_check_12_flag_is_refused(tmp_path, monkey
 
 
 def test_15_a_correction_stores_the_cent_and_a_confirmation_keeps_the_delivered_value(tmp_path, monkeypatch):
-    env = _gap_env(tmp_path, monkeypatch, open_factor=D("0.98"))
+    # The delivered close and open have fractional cents (PR #11 review round 1, nit 6).
+    def fractional(b):
+        o = b.open.quantize(D("0.01")) + D("0.0037")
+        c = b.close.quantize(D("0.01")) + D("0.0063")
+        return replace(b, open=o, close=c, high=max(b.high, o, c) + D("0.5"),
+                       low=min(b.low, o, c) - D("0.5"), vendor_adj_close=c)
+    env = _gap_env(tmp_path, monkeypatch, open_factor=D("0.98"), source_changes={(SYM, DAY): fractional})
     found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
     bar = env.bar(SYM, DAY)
-    assert bar.close != bar.close.quantize(D("0.01")) or bar.open != bar.open.quantize(D("0.01")) or True
+    assert bar.close.as_tuple().exponent == -4 and bar.open.as_tuple().exponent == -4
     new = max(min((bar.open * D("0.98")).quantize(D("0.01")), bar.high), bar.low)
     correct(env, found["open"].record_digest, SYM, DAY, "open", str(new))
     confirm(env, found["close"])
@@ -451,12 +457,11 @@ def test_33_2_corrections_on_1_bar_give_the_same_result_in_both_file_orders(tmp_
         if order == "close_first":
             steps.reverse()
         for field, value in steps:
-            correct(env, found[field].record_digest, SYM, DAY, field, str(value),
-                    replacement=bar_digest(replace(bar, open=new_open, close=new_close))
-                    if False else None)
+            correct(env, found[field].record_digest, SYM, DAY, field, str(value))
         res = env.result()
         final = res["history"].bar_on(SYM, DAY)
-        results.append((final.open, final.close))
+        results.append((final.open, final.close, bar_digest(final)))
+    # The full reports of both orders are compared in tests/test_bt002_review1.py, test 3.
     assert results[0] == results[1]
 
 
