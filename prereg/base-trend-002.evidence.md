@@ -155,7 +155,7 @@ The owner chose 1% (100 bps), inclusive, relative to Kibot, shared by the open a
 the close. The rule flags a field when `10,000 x abs(source - Kibot) > 100 x Kibot`.
 Equality is not a flag. A flag clears only with an entry in the resolutions file:
 `confirm_reported_value` from an independent public source, or `correct_fact` under
-the item 20 evidence rules. An unresolved flag blocks acceptance.
+the item 20 evidence rules. Resolve every flag before accepting the vintage.
 
 ## 9. Limits of this evidence
 
