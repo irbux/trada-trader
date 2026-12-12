@@ -87,8 +87,9 @@ def _fetch_bars(source_obj, prereg, cache: Path, research: Path, start: date, en
     if prereg.risk_free_proxy and prereg.risk_free_proxy not in symbols:
         symbols = symbols + (prereg.risk_free_proxy,)
     for symbol in symbols:
-        # Request SHV from its own first session, the traded funds from the registered
-        # start (item 6, SME 12). The adapter keeps later rows raw and unread.
+        # Request SHV from its fund inception 2007-01-05; the required coverage starts at
+        # its first trading session 2007-01-11 (item 16). The traded funds start at the
+        # registered start. The adapter keeps later rows raw and unread.
         sym_start = SHV_INCEPTION if symbol == prereg.risk_free_proxy else start
         fetched = source_obj.fetch_bars(symbol, sym_start, end)
         bars[symbol] = tuple(b for b in fetched if b.day <= SEAL_AFTER)

@@ -101,11 +101,11 @@ def _good_supply(repo, research, issue, split, *, announced_on=NOTICE, kind="dat
                  quoted=None, record_digest=None, replacement_digest=None,
                  entry_kind="supply_missing_fact"):
     from datetime import time
-    # The saved copy and the quotation state the supplied notice date, and the time
-    # when the kind is date_time (item 17: the evidence must support both).
+    # The quotation states exactly one date (the notice date) and, for date_time, exactly
+    # one US Eastern time (item 17: one fact per quotation, the evidence supports both).
     statement = f"issuer announces the split on {announced_on.isoformat()}"
     if kind == "date_time" and notice_time:
-        statement += f" at {notice_time}"
+        statement += f" at {notice_time} ET"
     sha = _issuer_copy(research, statement.encode())
     if quoted is None:
         quoted = statement
@@ -644,3 +644,163 @@ def test_three_fund_equal_split_supplies_apply_to_their_own_fund(tmp_path, monke
         with (snap / "events" / f"{symbol}.csv").open(newline="") as h:
             srow = next(r for r in csv.DictReader(h) if r["kind"] == "split")
         assert srow["announced_on"] == notice.isoformat()
+
+
+# --- PR #9 fix round 2: one fact per quotation (items 17, 20) -------------------------
+
+@pytest.mark.parametrize("entered", ["20.10", "23.34"])
+def test_correct_fact_full_ohlc_row_is_refused(tmp_path, monkeypatch, capsys, entered):
+    # A full open-high-low-close row states four numbers. The close must be the only
+    # number in the quotation; the daily low must not pass as the close (item 20).
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch, source_cls=_CentCorrectSource)
+    row = "open 20.64 high 24.24 low 20.10 close 23.34"
+    sha1 = _issuer_copy(research, f"issuer one row: {row}".encode())
+    sha2 = _issuer_copy(research, f"issuer two row: {row}".encode())
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D(entered)),
+                                corrected_close=entered, sha1=sha1, sha2=sha2,
+                                quoted1=row, quoted2=row))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
+
+
+@pytest.mark.parametrize("quoted,copy_close", [("23", "23.34"), ("23.34", "23.34000015258789")])
+def test_correct_fact_quotation_cut_inside_a_price_is_refused(tmp_path, monkeypatch, capsys, quoted, copy_close):
+    # The quotation ends inside a longer price in the saved copy. Its single number must
+    # not continue in the copy just outside the quotation (item 20).
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch, source_cls=_CentCorrectSource)
+    sha1 = _issuer_copy(research, f"issuer one close {copy_close} end".encode())
+    sha2 = _issuer_copy(research, f"issuer two close {copy_close} end".encode())
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D(quoted)),
+                                corrected_close=quoted, sha1=sha1, sha2=sha2,
+                                quoted1=quoted, quoted2=quoted))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
+
+
+def test_correct_fact_sentence_ending_in_a_price_is_accepted(tmp_path, monkeypatch, capsys):
+    # A final sentence period after the close is punctuation, not a longer number. Both
+    # sources state exactly one number, the close (item 20).
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch, source_cls=_CentCorrectSource)
+    q1, q2 = "The shares closed at $23.34.", "The closing price was $23.34."
+    sha1 = _issuer_copy(research, q1.encode())
+    sha2 = _issuer_copy(research, q2.encode())
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D("23.34")),
+                                corrected_close="23.34", sha1=sha1, sha2=sha2,
+                                quoted1=q1, quoted2=q2))
+    assert trada_fetch.main("check", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    capsys.readouterr()
+    snap = research / "snapshots" / "vintage-1"
+    with (snap / "bars" / "SPY.csv").open(newline="") as h:
+        row = next(r for r in csv.DictReader(h) if r["date"] == CORRECT_DAY.isoformat())
+    assert D(row["close"]) == D("23.34")
+
+
+EEM_EX = date(2008, 7, 24)
+EEM_HEADING = ("Supplement dated July 11, 2008 to the Prospectus dated January 1, 2008 "
+               "for the iShares MSCI Emerging Markets Index Fund")
+
+
+def _eem_split_supply(tmp_path, *, quoted, announced_on):
+    from trada.data.bars import History
+    from trada.data.events import Split
+    from trada.data.quality import Resolution, run_quality_checks, verify_supplied_notices
+    from trada_fetch.source_url import validate_source_url
+    from tests.support.backtest import base_prereg, calendar
+    split = Split("EEM", EEM_EX, D(3), D(1))
+    history = History(calendar=calendar(), start=EEM_EX, bars={"EEM": ()}, splits={"EEM": (split,)})
+    p = base_prereg()
+    before = run_quality_checks(history, p.quality, required_start=EEM_EX, required_end=EEM_EX,
+                                notice_check=True)
+    flag = next(i for i in before.issues if i.check == 11)
+    sha = _issuer_copy(tmp_path, EEM_HEADING.encode())
+    completed = replace(split, announced_on=date.fromisoformat(announced_on), evidence_kind="date_only")
+    res = Resolution("supply_missing_fact", flag.record_digest,
+                     f"https://announcements.asx.example/pdf 2026-12-11 sha256:{sha}", "qa",
+                     event_content_digest(events_to_rows((), (completed,), ())), "irbux",
+                     source_url="https://announcements.asx.example/pdf", quoted=quoted,
+                     announced_on=announced_on, announcement_evidence_kind="date_only")
+    return verify_supplied_notices([res], before, history, tmp_path / "acceptance",
+                                   cutoff=date(2011, 2, 1), vendor_hosts=("eodhd.com",),
+                                   fee_sha256=p.fees.document_sha256,
+                                   source_url_validator=validate_source_url)
+
+
+@pytest.mark.parametrize("announced_on", ["2008-07-11", "2008-01-01"])
+def test_supply_two_date_heading_is_refused(tmp_path, announced_on):
+    # The archived EEM heading names the supplement (2008-07-11) and the prospectus
+    # (2008-01-01). Neither date may pass from a two-date quotation (item 17).
+    verified, errors = _eem_split_supply(tmp_path, quoted=EEM_HEADING, announced_on=announced_on)
+    assert not verified and errors
+
+
+def test_supply_single_date_quotation_is_accepted(tmp_path):
+    # A quotation stating only the supplement date supplies that notice date (item 17).
+    verified, errors = _eem_split_supply(tmp_path, quoted="Supplement dated July 11, 2008",
+                                         announced_on="2008-07-11")
+    assert len(verified) == 1 and not errors
+
+
+def test_supply_pm_time_is_1630_and_blocks_the_decision_session(tmp_path):
+    # "4:30 PM ET" is 16:30 Eastern, at the exchange close. A notice on the decision
+    # session at 16:30 is not known before the next open (item 17). The quotation's time
+    # is read with its AM/PM marker and its Eastern zone, not as 04:30.
+    from datetime import time
+    from trada.data.bars import History
+    from trada.data.events import Split
+    from trada.data.quality import (Resolution, apply_supplies, run_quality_checks,
+                                    verify_supplied_notices)
+    from trada_fetch.source_url import validate_source_url
+    from tests.support.backtest import base_prereg, calendar
+    cal = calendar()
+    d = cal.session_before(EEM_EX)
+    split = Split("EEM", EEM_EX, D(3), D(1))
+    history = History(calendar=cal, start=EEM_EX, bars={"EEM": ()}, splits={"EEM": (split,)})
+    p = base_prereg()
+    before = run_quality_checks(history, p.quality, required_start=EEM_EX, required_end=EEM_EX,
+                                notice_check=True)
+    flag = next(i for i in before.issues if i.check == 11)
+    statement = f"Issuer announces the split on {d.isoformat()} at 4:30 PM ET."
+    sha = _issuer_copy(tmp_path, statement.encode())
+    completed = replace(split, announced_on=d, evidence_kind="date_time", announced_at=time(16, 30))
+    res = Resolution("supply_missing_fact", flag.record_digest,
+                     f"https://issuer.example/notice 2026-12-11 sha256:{sha}", "qa",
+                     event_content_digest(events_to_rows((), (completed,), ())), "irbux",
+                     source_url="https://issuer.example/notice", quoted=statement,
+                     announced_on=d.isoformat(), announcement_evidence_kind="date_time",
+                     announcement_time="16:30:00")
+    verified, errors = verify_supplied_notices([res], before, history, tmp_path / "acceptance",
+                                               cutoff=date(2011, 2, 1), vendor_hosts=("eodhd.com",),
+                                               fee_sha256=p.fees.document_sha256,
+                                               source_url_validator=validate_source_url)
+    assert not errors and len(verified) == 1
+    assert verified[0][2].announced_at == time(16, 30)  # 4:30 PM is 16:30
+    after = apply_supplies(history, verified)
+    rerun = run_quality_checks(after, p.quality, required_start=EEM_EX, required_end=EEM_EX,
+                               notice_check=True)
+    assert any(i.check == 11 for i in rerun.issues)  # 16:30 is not before the 16:00 close
+
+
+def test_supply_time_outside_the_quotation_is_not_used(tmp_path, monkeypatch, capsys):
+    # A date-only quotation with contact hours elsewhere in the copy gives no notice time.
+    # The verifier reads a time only from the quotation itself (item 17).
+    from datetime import time
+    from tests.support.backtest import calendar
+    d = calendar().session_before(EX)
+    repo, research, src, p, issue, split = _setup_split(tmp_path, monkeypatch)
+    quote = f"Issuer announces the split on {d.isoformat()}"
+    document = quote + ".\nInvestor information line hours: 09:00 to 15:00 ET."
+    sha = _issuer_copy(research, document.encode())
+    repd = _completed_digest(split, announced_on=d, kind="date_time", notice_time=time(15, 0))
+    _append(repo, _supply_toml(issue.record_digest, repd, announced_on=d.isoformat(),
+                               kind="date_time", notice_time="15:00:00",
+                               independent_source=f"https://issuer.example/notice 2026-12-08 sha256:{sha}",
+                               quoted=quote))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()

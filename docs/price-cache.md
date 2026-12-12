@@ -94,13 +94,16 @@ and `announcement_evidence_kind` (`date_only`, or `date_time` with an `announcem
 and nothing else: the ex-date, ratio and settlement fields stay as delivered. The notice
 date must be before the ex-date. It needs the same registered fields and the same
 structured `source_url`, saved copy and reviewer rules as a confirmation, plus a `quoted`
-passage that occurs in the saved copy. The `record_digest` is the symbol-aware digest of
-the flagged split row; the `replacement_digest` is the content digest of the completed
-event row (the notice filled in). The snapshot applies it in the same process, stores the
-completed row and lists it in the acceptance report; the guarded run reads only the
-snapshot. Check 11 then judges the completed row with the known-terms rule: a date-only
-notice on the decision session is still not known before the next open. Any other use of
-`supply_missing_fact` stops the check. Example with placeholder values:
+passage that occurs in the saved copy. One fact per quotation: the quotation must state
+exactly one date, and it must equal `announced_on`. A `date_time` notice needs exactly one
+US Eastern time in the quotation itself; the verifier reads no time from the rest of the
+copy. A quotation with two dates or two times is refused. The `record_digest` is the
+symbol-aware digest of the flagged split row; the `replacement_digest` is the content
+digest of the completed event row (the notice filled in). The snapshot applies it in the
+same process, stores the completed row and lists it in the acceptance report; the guarded
+run reads only the snapshot. Check 11 then judges the completed row with the known-terms
+rule: a date-only notice on the decision session is still not known before the next open.
+Any other use of `supply_missing_fact` stops the check. Example with placeholder values:
 
 ```toml
 [[entry]]
@@ -111,25 +114,29 @@ independent_source = "issuer split notice, retrieved 2026-12-08, saved copy sha2
 reviewer = "<reviewer name>"
 replacement_digest = "sha256:<64 hex digits of the completed event row>"
 author = "<author name>"
-announced_on = "<YYYY-MM-DD before the ex-date>"
+announced_on = "2005-05-25"
 announcement_evidence_kind = "date_only"
-quoted = "<the passage that occurs in the saved copy>"
+quoted = "San Francisco, May 25, 2005 — Barclays Global Investors announces a three-for-one split of the iShares MSCI Emerging Markets Index Fund (EEM)."
 ```
 
 A `correct_fact` resolution corrects the `close` of one regular bar that carries a
 check-3 large-move flag. It needs two independent sources on different hosts. Each
 source has a structured `source_url` through the shared validator, a saved copy under
-`acceptance/` with its SHA-256, a `quoted` passage that occurs in the copy and contains
-the corrected close, and a real retrieval date. Both sources must give the same corrected
-close to the cent. The corrected close must lie within the bar's low and high. It changes
-no other field. The `record_digest` is the symbol-aware digest of the flagged bar; the
-`replacement_digest` is the content digest of the corrected bar. The reviewer is not the
-author. The snapshot applies it in the same process, runs every check on the corrected
-rows, stores the corrected bar and lists the correction (old value, new value, both
-sources) in the acceptance report. Because two independent sources agree, the corrected
-bar counts as confirmed for check 3; any other issue the corrected rows raise needs its
-own resolution. The guarded run reads only the snapshot. Any other use of `correct_fact`
-stops the check. Example with placeholder values:
+`acceptance/` with its SHA-256, a `quoted` passage that occurs in the copy, and a real
+retrieval date. One fact per quotation: the quotation must state exactly one number, and
+it must equal the corrected close to the cent. The number must be complete in the saved
+copy: the text just outside the quotation must not extend it (no digit, and no decimal
+point joined to a digit). A final sentence period or comma is allowed. A quotation with
+no number or with two or more numbers, such as a full open-high-low-close row, is refused.
+Both sources must give the same corrected close to the cent. The corrected close must lie
+within the bar's low and high. It changes no other field. The `record_digest` is the
+symbol-aware digest of the flagged bar; the `replacement_digest` is the content digest of
+the corrected bar. The reviewer is not the author. The snapshot applies it in the same
+process, runs every check on the corrected rows, stores the corrected bar and lists the
+correction (old value, new value, both sources) in the acceptance report. Because two
+independent sources agree, the corrected bar counts as confirmed for check 3; any other
+issue the corrected rows raise needs its own resolution. The guarded run reads only the
+snapshot. Any other use of `correct_fact` stops the check. Example with placeholder values:
 
 ```toml
 [[entry]]
@@ -137,11 +144,11 @@ kind = "correct_fact"
 record_digest = "sha256:<64 hex digits of the flagged bar>"
 source_url = "https://issuer-one.example/close"
 independent_source = "issuer one close notice, retrieved 2026-12-08, saved copy sha256:<64 hex digits>"
-quoted = "<the passage that occurs in the copy and contains the corrected close>"
+quoted = "The shares closed at $23.34."
 source_url_2 = "https://issuer-two.example/close"
 independent_source_2 = "issuer two close notice, retrieved 2026-12-08, saved copy sha256:<64 hex digits>"
-quoted_2 = "<the passage that occurs in the copy and contains the corrected close>"
-corrected_close = "<corrected close, a decimal within the bar's low and high>"
+quoted_2 = "The closing price was $23.34."
+corrected_close = "23.34"
 replacement_digest = "sha256:<64 hex digits of the corrected bar>"
 reviewer = "<reviewer name>"
 author = "<author name>"

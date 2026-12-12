@@ -35,8 +35,10 @@ RESOLUTION_KINDS = frozenset({
     "confirm_reported_value", "supply_missing_fact", "correct_fact",
     "document_halt", "document_termination",
 })
-# A confirmation can clear only a flag of check 3, never an error (item 7). The other
-# four registered kinds change data; PR B stops on them and applies none.
+# A confirmation can clear only a flag of check 3, never an error (item 7). PR B also
+# applies two data-changing kinds: supply_missing_fact fills one split notice (item 17)
+# and correct_fact corrects one close (item 20). document_halt and document_termination
+# stop the check; PR B applies neither.
 _CONFIRM_CLEARABLE = frozenset({3})
 
 
@@ -173,22 +175,52 @@ def _stated_dates(text: str) -> set[date]:
     return out
 
 
-def _stated_times(text: str) -> set:
-    """The clock times a document states, as HH:MM or HH:MM:SS."""
+# A notice time must be US Eastern to compare with the exchange close (item 17). These
+# markers identify Eastern; a time marked with any other zone is not the exchange's time.
+_EASTERN_ZONES = ("et", "est", "edt", "eastern")
+_OTHER_ZONES = ("pt", "pst", "pdt", "ct", "cst", "cdt", "mt", "mst", "mdt", "utc", "gmt")
+
+
+def _quotation_notice_times(quoted: str) -> set:
+    """The US Eastern clock times the quotation states (item 17). AM/PM is resolved
+    ('4:30 PM' is 16:30). A time needs an Eastern zone indication, attached to it or
+    stated elsewhere in the quotation; a time in another zone, or with no zone
+    indication, is not a stated Eastern time. The caller refuses 0 or 2+ times and never
+    reads a time from the rest of the saved copy."""
     import re
     from datetime import time
+    zones = "|".join(sorted(_EASTERN_ZONES + _OTHER_ZONES, key=len, reverse=True))
+    pattern = (r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?"
+               r"(?:\s*([ap])\.?\s*m\.?)?"
+               r"(?:\s*(" + zones + r"))?\b")
+    eastern_document = any(re.search(rf"\b{z}\b", quoted, re.IGNORECASE) for z in _EASTERN_ZONES)
     out = set()
-    for h, m, s in re.findall(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", text):
+    for h, minute, second, ap, zone in re.findall(pattern, quoted, re.IGNORECASE):
+        hour = int(h)
+        if ap and ap.lower() == "p" and hour < 12:
+            hour += 12
+        elif ap and ap.lower() == "a" and hour == 12:
+            hour = 0
+        z = zone.lower() if zone else ""
+        if z in _OTHER_ZONES:
+            continue
+        if not z and not eastern_document:
+            continue
         try:
-            out.add(time(int(h), int(m), int(s) if s else 0))
+            out.add(time(hour, int(minute), int(second) if second else 0))
         except ValueError:
             continue
     return out
 
 
-def _quotation_states_close(quoted: str, close: Decimal) -> bool:
-    """True when the quotation states the close as a complete number equal to the
-    entered close to the cent. A prefix of a longer number is not the close (item 20)."""
+def _quotation_states_close(quoted: str, close: Decimal, text: str) -> bool:
+    """True when the quotation states exactly one complete number equal to the entered
+    close to the cent, and that number does not continue in the saved copy just outside
+    the quotation (item 20). A date is not a price number. A prefix of a longer number is
+    not the close: the characters before and after the number in the copy must not extend
+    it (no digit, and no '.' or ',' joined to a digit). Sentence punctuation after the
+    number (a final '.' or ',' not followed by a digit) is allowed. The caller refuses a
+    quotation with 0 or 2+ numbers."""
     import re
     from decimal import InvalidOperation, ROUND_HALF_UP
     cent = Decimal("0.01")
@@ -196,14 +228,33 @@ def _quotation_states_close(quoted: str, close: Decimal) -> bool:
         target = close.quantize(cent, rounding=ROUND_HALF_UP)
     except InvalidOperation:
         return False
-    for token in re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", quoted):
-        try:
-            value = Decimal(token).quantize(cent, rounding=ROUND_HALF_UP)
-        except InvalidOperation:
-            continue
-        if value == target:
-            return True
-    return False
+    numbers = [m for m in re.finditer(
+        r"\b\d{4}-\d{1,2}-\d{1,2}\b|(?<![\d.])\d+(?:\.\d+)?(?!\d|\.\d)", quoted)
+        if "-" not in m.group(0)]
+    if len(numbers) != 1:
+        return False
+    match = numbers[0]
+    try:
+        value = Decimal(match.group(0)).quantize(cent, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
+    if value != target:
+        return False
+    i, j = match.span()
+    start = 0
+    while True:
+        k = text.find(quoted, start)
+        if k < 0:
+            break
+        after, before = k + j, k + i - 1
+        if after < len(text) and (text[after].isdigit() or (
+                text[after] in ".," and after + 1 < len(text) and text[after + 1].isdigit())):
+            return False
+        if before >= 0 and (text[before].isdigit() or (
+                text[before] in ".," and before - 1 >= 0 and text[before - 1].isdigit())):
+            return False
+        start = k + 1
+    return True
 
 
 def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff,
@@ -358,15 +409,22 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
         if not res.quoted or res.quoted not in text:
             errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
             continue
-        # The quotation must state the supplied notice date, and a date_time notice
-        # needs the saved copy to state its time (item 17). A date-only document gives
-        # date_only and no time; check 11 then judges the completed row by A.8.
-        if announced_on not in _stated_dates(res.quoted):
+        # One fact per quotation (item 17): the quotation must state exactly one date,
+        # the supplied notice date. A date_time notice needs exactly one US Eastern time
+        # in the quotation itself; no time is read from the rest of the copy. A date-only
+        # document gives date_only and no time; check 11 then judges the row by A.8.
+        dates = _stated_dates(res.quoted)
+        if len(dates) != 1:
+            errors.append(f"resolution {res.record_digest}: the quotation must state exactly one date (it states {len(dates)})")
+            continue
+        if announced_on not in dates:
             errors.append(f"resolution {res.record_digest}: the quotation does not state the notice date {announced_on.isoformat()}")
             continue
-        if kind == "date_time" and announced_at not in _stated_times(text):
-            errors.append(f"resolution {res.record_digest}: the saved copy does not state the notice time {res.announcement_time}")
-            continue
+        if kind == "date_time":
+            times = _quotation_notice_times(res.quoted)
+            if len(times) != 1 or announced_at not in times:
+                errors.append(f"resolution {res.record_digest}: the quotation must state exactly one US Eastern notice time {res.announcement_time}")
+                continue
         completed = replace(split, announced_on=announced_on, evidence_kind=kind, announced_at=announced_at)
         completed_row = events_to_rows((), (completed,), ())[0]
         if event_content_digest([completed_row]) != res.replacement_digest:
@@ -468,7 +526,7 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
                 errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
                 ok = False
                 break
-            if not _quotation_states_close(quoted, new_close):
+            if not _quotation_states_close(quoted, new_close, text):
                 errors.append(f"resolution {res.record_digest}: the quotation does not state the corrected close to the cent")
                 ok = False
                 break
