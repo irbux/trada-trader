@@ -40,9 +40,13 @@ training acceptance decision nor any training result.
 `trada fetch` ships three commands. They run in this order:
 
 1. `trada fetch bars` writes one generation. It requests the nine traded funds from the
-   registered start (2005-01-03) and the risk-free proxy SHV from its own first session
-   (2007-01-05), through the registered end. It validates the training rows and keeps the
-   later rows raw and unread. It records a ledger `fetch` record naming the generation.
+   registered start (2005-01-03) and the risk-free proxy SHV from its fund inception
+   (2007-01-05), through the registered end. The required SHV coverage starts at its first
+   trading session (2007-01-11), not the inception: the vendor has no bar before the first
+   session. The cash-rate model uses rate 0 before the inception. It validates the training
+   rows and keeps the later rows raw and unread. It records a ledger `fetch` record naming
+   the generation. The real fetch needs `EODHD_API_TOKEN`; with no credential it refuses
+   before any request.
 2. `trada fetch check` runs the quality checks on the bounded train-1 rows (up to
    2011-02-01) as a preview. It verifies the dated vendor field evidence and the
    committed confirmations, and accepts nothing: it writes no report and no receipt.
@@ -60,9 +64,10 @@ source tree and effective settings must equal the newest build entry. A vintage 
 a prerequisite for `bars` or `check`. `check` and `snapshot` also need
 `TRADA_FIELD_EVIDENCE`, the dated vendor field documentation with saved copies.
 
-Only `confirm_reported_value` resolutions are applied. A confirmation clears one
-check-3 flag (a large move, a large dividend or repeated equal closes); it changes no
-data. Any other resolution kind stops the check.
+Two resolution kinds are applied. `confirm_reported_value` clears one check-3 flag (a
+large move, a large dividend or repeated equal closes); it changes no data.
+`supply_missing_fact` fills the empty notice date of one split row (below). Any other
+resolution kind (`correct_fact`, `document_halt`, `document_termination`) stops the check.
 
 A confirmation must carry a structured `source_url` field: exactly one issuer HTTPS
 URL and no other text. The host check reads only this field; it never reads the free
@@ -80,6 +85,34 @@ independent_source = "issuer notice, retrieved 2026-12-08, saved copy sha256:<64
 reviewer = "<reviewer name>"
 replacement_digest = "sha256:<64 hex digits of the unchanged record>"
 author = "<author name>"
+```
+
+A `supply_missing_fact` resolution fills the empty notice date of one split row that
+check 11 flags as not known before the open of its ex-date. It supplies `announced_on`
+and `announcement_evidence_kind` (`date_only`, or `date_time` with an `announcement_time`)
+and nothing else: the ex-date, ratio and settlement fields stay as delivered. The notice
+date must be before the ex-date. It needs the same registered fields and the same
+structured `source_url`, saved copy and reviewer rules as a confirmation, plus a `quoted`
+passage that occurs in the saved copy. The `record_digest` is the symbol-aware digest of
+the flagged split row; the `replacement_digest` is the content digest of the completed
+event row (the notice filled in). The snapshot applies it in the same process, stores the
+completed row and lists it in the acceptance report; the guarded run reads only the
+snapshot. Check 11 then judges the completed row with the known-terms rule: a date-only
+notice on the decision session is still not known before the next open. Any other use of
+`supply_missing_fact` stops the check. Example with placeholder values:
+
+```toml
+[[entry]]
+kind = "supply_missing_fact"
+record_digest = "sha256:<64 hex digits of the flagged split row>"
+source_url = "https://issuer.example/split-notice"
+independent_source = "issuer split notice, retrieved 2026-12-08, saved copy sha256:<64 hex digits>"
+reviewer = "<reviewer name>"
+replacement_digest = "sha256:<64 hex digits of the completed event row>"
+author = "<author name>"
+announced_on = "<YYYY-MM-DD before the ex-date>"
+announcement_evidence_kind = "date_only"
+quoted = "<the passage that occurs in the saved copy>"
 ```
 
 ### The vendor credential and the data host
