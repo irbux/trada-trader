@@ -6,18 +6,19 @@ It is public. It holds no price data except the one control value 23.34 USD, and
 The implementer wrote it on 2026-12-12 and verified each SHA-256 below on that date.
 The SME checks this evidence after commit 1.
 
-## 1. The evidence of base-trend-001 applies unchanged
+## 1. What carries over from base-trend-001
 
 The universe, the roster, the fee document and the calendar do not change.
 The file `base-trend-001.evidence.md` (SHA-256
 `172d2d9200f94c76fd46b193991664f1c99f9d11d73d08d2629772210c60857e`) holds their evidence.
-Every section of that file applies to base-trend-002 unchanged: the 9 fixed mandates,
-the fund rule, the breadth criterion, the SEC 13(f) roster lists, the issuer documents
-of the contenders, the ADRE rationale, the fee schedule, the XNYS calendar and the
-Alpaca paper asset details. The 9 funds, the risk-free proxy SHV, the benchmark SPY,
-the 300 USD paper account and the fractional share mode do not change.
-The strategy, the grid, the folds, the limits, the costs, the sizing and the gates
-do not change. 21 of the 24 tables of the registration are equal to base-trend-001.
+The mandates, fund selection, breadth test, roster, issuer records, ADRE rationale,
+fee schedule, XNYS calendar and paper asset checks still apply. The source and
+download statements in sections 12 and 14 describe base-trend-001. The accepted
+vintage names the source and plan for base-trend-002. The 9 funds, SHV proxy, SPY
+benchmark and 300 USD fractional paper account stay the same. Strategy, trial grid,
+folds, risk limits, costs, sizing and performance gates also stay the same. Of the
+predecessor's 24 tables, 21 match. The changes affect `[lineage]`, `[data]` and
+`[data.field_definitions]`. The new `[data.acceptance]` table brings the total to 25.
 
 ## 2. Lineage
 
@@ -29,10 +30,11 @@ do not change. 21 of the 24 tables of the registration are equal to base-trend-0
 | Predecessor approval commit | `3b9c8cfd51add665412aacff7711e28bcfe9a2bf` |
 | Reviewed code commit | `ec3f9ba5f8ed259efdfda72b64d84ccc253cceea` |
 
-The first proposal commit of base-trend-001 was `e667d93`. The SME corrected the
-evidence file in commit `b2c9673`; the approval file names that commit. The reviewed
-code commit is the merge of trada-trader PR #7. The registration names the predecessor
-by its SHA-256 in `[lineage] predecessors`.
+The first proposal commit of base-trend-001 was `e667d93`. The implementer corrected
+the evidence in `b2c9673` after the SME review. The SME then approved the correction.
+The approval file names `b2c9673`. The reviewed code commit is the merge of
+trada-trader PR #7. The registration names the predecessor by its SHA-256 in
+`[lineage] predecessors`.
 
 The trial count follows design A.5: `prior_trials = 6` inherits the cumulative
 registered count of base-trend-001, and `cumulative_trials = 12` adds the same 6
@@ -65,30 +67,30 @@ accept generation g1 with no new download.
 
 ## 4. Why a successor is needed
 
-Design item 24 (owner decision 2026-12-12) replaces the field rules. The close-gate
-study showed that Tiingo and EODHD agree almost equally with the GLD sponsor and
-Bloomberg values at every tolerance. The gap is the difference between the official
-listing-exchange close and the consolidated close, not vendor error. A proof of the
-exact trade convention needs licensed exchange tape data. The pipeline spec asks
-only for historical daily bars.
+On 2026-12-12 the owner changed the field rules in item 24. Across 8 tolerances,
+Tiingo and EODHD match counts differed by at most 2 for GLD and 1 for the combined
+Bloomberg sample. The owner attributed the gaps to different closing conventions on
+the listing exchange and the consolidated tape. The pipeline requires historical daily
+bars.
 
 Items 21 and 23 are history: item 24 replaces their gates. Items 25 and 26 give the
 acceptance rules: the EEM control and one gross-error check of the open and the close
-against Kibot. A changed field definition needs a new linked registration with trial
-accounting (design A.5 and A.10). The strategy, the universe, the folds, the limits,
-the costs, the sizing, the stop rule and the gates stay the same.
+against Kibot. The field definitions change, so base-trend-002 is a linked successor.
+It inherits the trial count of base-trend-001 (design A.5 and A.10). The strategy,
+the universe, the folds, the limits, the costs, the sizing, the stop rule and the gates
+stay the same.
 
 ## 5. The field definitions and their limit
 
 - Close: the raw consolidated regular-session daily close, as the source gives it.
 - Open: the raw regular-session open, as the source gives it.
-- Volume: consolidated daily volume. Extended-hours volume is permitted. The code
-  uses volume only for the bar class.
+- Volume: volume combines daily trading across venues and can include extended hours.
+  It serves only to classify bars.
 
-Limit statement: the registration claims no trade convention for the open and the
-close, and it states this limit. A proof of the exact trade convention needs licensed
-exchange tape data. An unknown trade convention rejects no source. An unknown field
-or share basis rejects a source.
+Limit statement: the registration leaves the exact choice of opening and closing
+trades unspecified. Verifying the trade selection would require licensed exchange
+records. A source can omit its trade selection method. It must identify the field and
+share basis.
 
 Session evidence (item 26): the agreement of each open and each close of every vendor
 bar with Kibot within the 1% limit shows the regular session. A flagged field needs a
@@ -137,11 +139,10 @@ registered range; that is an owner action after the seal lifts.
 
 ## 8. The origin of the 1% limit
 
-The SME sized 20 bps from the round-trip cost of the strategy. At 20 bps, EODHD
-generation g1 differs from Kibot on 1,168 train-1 fields, mostly from the different
-close convention. The owner saw the flag counts at 4 limits and chose the limit as a
-judgement of what is a gross error for this strategy (design item 25, owner decision
-2026-12-12):
+The SME used the modeled cost of a purchase and sale before fees as the initial 20 bps
+limit. This flagged 1,168 fields in EODHD g1 against Kibot. The owner attributed most
+differences to closing conventions. On 2026-12-12, after seeing all 4 counts below,
+the owner chose 1% as the gross-error limit for this strategy (item 25).
 
 | Limit | Flagged train-1 fields |
 |---|---|
@@ -152,7 +153,7 @@ judgement of what is a gross error for this strategy (design item 25, owner deci
 
 The owner chose 1% (100 bps), inclusive, relative to Kibot, shared by the open and
 the close. The rule flags a field when `10,000 x abs(source - Kibot) > 100 x Kibot`.
-Equality is not a flag. Each flagged field needs a resolution:
+Equality is not a flag. A flag clears only with an entry in the resolutions file:
 `confirm_reported_value` from an independent public source, or `correct_fact` under
 the item 20 evidence rules. An unresolved flag blocks acceptance.
 
