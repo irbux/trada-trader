@@ -398,6 +398,7 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "vintage": vintage.number,
         "snapshot_digest": snapshot_digest,
         "source": vintage.source,
+        **({"plan": vintage.plan} if prereg.schema == "trada/prereg/8" else {}),
         "source_tree_digest": source_tree_digest(package_dir),
         # The current resolutions, evidence and vintages-file hashes and the initial-state
         # digest, from the exact inputs the guard verified (A.10, finding 11 / SME 11).
@@ -592,6 +593,11 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                 # L-6: only this guarded, ledger-backed entry point labels the result as
                 # real data. The internal calculation returns an unlabeled report.
                 report["source"] = vintage.source
+                if prereg.schema == "trada/prereg/8":
+                    # Draft test 28: a schema-8 run records the source and the plan of the
+                    # accepted vintage (PR #11 review round 1, finding 5). Base-trend-001
+                    # keeps its identity unchanged.
+                    report["plan"] = vintage.plan
                 report["synthetic"] = False
                 report["real_data"] = True
                 report["identity"] = run_identity
