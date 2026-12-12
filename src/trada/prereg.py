@@ -411,6 +411,11 @@ def load_registration(path: str | Path) -> Prereg:
     history_end = _iso_date(v["history"]["end"], "history.end")
     acceptance = None
     if schema_id == REGISTRATION_SCHEMA_8:
+        # Schema 8 changes the field definitions of schema 7, and a changed field
+        # definition needs a linked registration (design item 24, A.5, A.10).
+        if len(v["lineage"]["predecessors"]) != 1:
+            raise PreregError("lineage.predecessors: a schema-8 registration must name "
+                              "exactly 1 predecessor SHA-256")
         _check_acceptance(v, history_start, history_end)
         acceptance = v["data"]["acceptance"]
     return Prereg(
@@ -428,22 +433,44 @@ def load_registration(path: str | Path) -> Prereg:
 
 
 def check_lineage(prereg: Prereg, prereg_dir: str | Path) -> None:
-    """Each predecessor SHA-256 names a registration file in the folder, and
-    prior_trials equals the cumulative registered count it inherits (A.5). The
-    loader itself checks only the sum cumulative_trials = prior_trials + trials."""
+    """Check the trial accounting of a registration against its folder (A.5, T75).
+
+    The loader checks only the sum cumulative_trials = prior_trials + trials.
+    A first registration names no predecessor and inherits 0 trials. A linked
+    registration names exactly 1 predecessor. Exactly 1 file in the folder must
+    have that SHA-256: a registration with another id. prior_trials must equal the
+    cumulative_trials of that file, so a copied predecessor [lineage] table, a
+    wrong count or a duplicate file is refused (review of PR #10 at 942e982)."""
     directory = Path(prereg_dir)
-    inherited = 0
-    for digest in prereg.predecessors:
-        match = None
-        for path in sorted(directory.glob("*.toml")):
-            if sha256_hex(path.read_bytes()) == digest:
-                match = path
-                break
-        if match is None:
-            raise PreregError(f"no registration file in {directory} has the predecessor SHA-256 {digest}")
-        inherited += load_registration(match).cumulative_trials
-    if prereg.prior_trials != inherited:
-        raise PreregError("prior_trials must equal the cumulative_trials of the predecessor files")
+    if not prereg.predecessors:
+        if prereg.schema == REGISTRATION_SCHEMA_8:
+            raise PreregError("lineage.predecessors: a schema-8 registration must name "
+                              "exactly 1 predecessor SHA-256")
+        if prereg.prior_trials != 0:
+            raise PreregError(f"lineage.prior_trials {prereg.prior_trials} must be 0 for a "
+                              "first registration with no predecessor")
+        return
+    if len(prereg.predecessors) != 1:
+        raise PreregError(f"lineage.predecessors names {len(prereg.predecessors)} SHA-256 "
+                          "values; a linked registration names exactly 1")
+    digest = prereg.predecessors[0]
+    if digest == prereg.sha256:
+        raise PreregError("lineage.predecessors names the SHA-256 of the registration itself")
+    matches = [path for path in sorted(directory.glob("*.toml"))
+               if sha256_hex(path.read_bytes()) == digest]
+    if not matches:
+        raise PreregError(f"no registration file in {directory} has the predecessor SHA-256 {digest}")
+    if len(matches) > 1:
+        names = ", ".join(path.name for path in matches)
+        raise PreregError(f"{len(matches)} files in {directory} have the predecessor SHA-256 "
+                          f"{digest} ({names}); exactly 1 is required")
+    predecessor = load_registration(matches[0])
+    if predecessor.id == prereg.id:
+        raise PreregError(f"the predecessor file {matches[0].name} has the same id {prereg.id!r}")
+    if prereg.prior_trials != predecessor.cumulative_trials:
+        raise PreregError(f"lineage.prior_trials {prereg.prior_trials} differs from the "
+                          f"cumulative_trials {predecessor.cumulative_trials} of the predecessor "
+                          f"{matches[0].name}")
 
 
 @dataclass(frozen=True)
