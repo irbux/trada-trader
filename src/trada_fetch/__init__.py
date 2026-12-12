@@ -153,7 +153,8 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
                                     verify_correct_facts, apply_corrections,
                                     confirmed_correction_issues, check_fixed_close,
                                     duplicate_entry_errors, verify_second_source_confirmations,
-                                    clear_second_source_findings, SHV_FIRST_SESSION)
+                                    clear_second_source_findings, SHV_FIRST_SESSION,
+                                    CHECK_SECOND_SOURCE)
     from trada.prereg import load_resolutions, registration_paths
     from trada_fetch.field_evidence import (verify_field_evidence, verify_field_evidence_2,
                                             FieldEvidenceError)
@@ -284,11 +285,17 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
     corrections, corr_errors = verify_correct_facts(entries, report, history, acceptance_dir,
                                                     second_source_hosts=second_hosts,
                                                     schema8=schema8, **verify)
+    # The report and the final rows must not depend on the order of the entries in the
+    # resolutions file (PR #11 review round 1, finding 4): sort by symbol, session, field.
+    corrections = tuple(sorted(corrections, key=lambda v: (v[1], v[2], v[7] if len(v) > 7 else "close")))
+    supplies = tuple(sorted(supplies, key=lambda v: (v[1], v[2].ex_date, v[0].record_digest)))
     ss_verified: tuple = ()
     ss_errors: list[str] = []
     if schema8:
         ss_verified, ss_errors = verify_second_source_confirmations(
             entries, report, history, acceptance_dir, second_source_hosts=second_hosts, **verify)
+        ss_verified = tuple(sorted(ss_verified, key=lambda v: (v[1].symbol, v[1].day,
+                                                               v[1].inputs["field"], v[0].record_digest)))
     # Step 2: apply the verified notices and corrections together in this same process.
     # Step 3: run every check again on the final rows (items 17, 20, 25). Check 11 judges
     # the completed split row (A.8); a corrected close counts as confirmed for check 3.
@@ -304,12 +311,10 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         known = {r.record_digest for r in verified}
         verified = tuple(verified) + tuple(r for r in final_verified if r.record_digest not in known)
         conf_errors = list(conf_errors) + [e for e in final_errors if e not in conf_errors]
-        if schema8:
-            final_ss, final_ss_errors = verify_second_source_confirmations(
-                entries, report, completed, acceptance_dir, second_source_hosts=second_hosts, **verify)
-            known = {res.record_digest for res, _ in ss_verified}
-            ss_verified = tuple(ss_verified) + tuple(v for v in final_ss if v[0].record_digest not in known)
-            ss_errors = list(ss_errors) + [e for e in final_ss_errors if e not in ss_errors]
+        # A check-12 entry always names the raw finding of the delivered rows (draft 1.4,
+        # rule 1); it is never verified against a digest of the final rows. The refusal
+        # below prints the raw digests of each surviving check-12 finding (PR #11 review
+        # round 1, finding 3). New check-3 flags keep their final-row confirmation above.
     unresolved = confirmed_correction_issues(report.unresolved(verified),
                                              [(v[1], v[2], v[7]) for v in corrections])
     if schema8:
@@ -324,6 +329,12 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         for v in corrections:
             cleared.setdefault((v[1], v[2], v[7]), []).append(("correct_fact", v[5]))
         unresolved = clear_second_source_findings(unresolved, cleared, completed)
+        # A check-12 finding that survives on the final rows is printed with the digests
+        # of its raw finding (same symbol, session and field): the entry must name those.
+        raw_by_key = {(i.symbol, i.day, i.inputs["field"]): i for i in raw_report.issues
+                      if i.check == CHECK_SECOND_SOURCE}
+        unresolved = tuple(raw_by_key.get((i.symbol, i.day, i.inputs["field"]), i)
+                           if i.check == CHECK_SECOND_SOURCE else i for i in unresolved)
     result.update({"history": completed, "delivered": history, "report": report,
                    "raw_report": raw_report, "verified": verified,
                    "supplies": supplies, "corrections": corrections,
@@ -350,10 +361,20 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         block = second_source_block(prereg, raw_report=raw_report, second_source=second,
                                     confirmations=ss_verified, corrections=corrections,
                                     final_history=completed)
+        # Each raw finding needs exactly 1 disposition before a snapshot is published
+        # (PR #11 review round 1, finding 3): the guard refuses any other report.
+        blocking = {i.record_digest for i in unresolved}
         for finding in block["findings"]:
-            if len(finding["dispositions"]) > 1:
-                result["messages"].append(f"finding {finding['digest']}: {len(finding['dispositions'])} "
+            n = len(finding["dispositions"])
+            if n > 1:
+                result["messages"].append(f"finding {finding['digest']}: {n} "
                                           "entries clear it; exactly 1 is permitted")
+            elif n == 0 and finding["digest"] not in blocking:
+                result["messages"].append(f"finding {finding['digest']}: no entry names this raw finding; "
+                                          "exactly 1 is required")
+        for entry in block["applied"]:
+            if not any(d in {f["digest"] for f in block["findings"]} for d in entry["finding_digests"]):
+                result["messages"].append(f"entry {entry['record_digest']}: it names no raw check-12 finding")
         delivered_bar = history.bar_on(acceptance["fixed_close_symbol"], session)
         result["fixed_close_outcome"] = (
             "as_delivered" if delivered_bar is not None and delivered_bar.close == acceptance["fixed_close_usd"]

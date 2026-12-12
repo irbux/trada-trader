@@ -82,7 +82,8 @@ def _correction_rows(corrections: tuple, schema3: bool) -> list[dict[str, Any]]:
         else:
             row.update({"old_close": decimal_str(old), "new_close": decimal_str(new)})
         rows.append(row)
-    return rows
+    # A stable order by observation (PR #11 review round 1, finding 4).
+    return sorted(rows, key=lambda r: (r["symbol"], r["day"], r["field"], r["record_digest"]))
 
 
 def second_source_block(prereg, *, raw_report, second_source, confirmations: tuple,
@@ -117,6 +118,7 @@ def second_source_block(prereg, *, raw_report, second_source, confirmations: tup
                         "record_digest": res.record_digest,
                         "replacement_digest": res.replacement_digest,
                         "final_bar_digest": final_digest(symbol, day)})
+    applied.sort(key=lambda e: (e["symbol"], e["session"], e["field"], e["kind"], e["entry_digest"]))
     by_finding: dict[str, list[dict]] = {}
     for entry in applied:
         for d in entry["finding_digests"]:
