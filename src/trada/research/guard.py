@@ -217,11 +217,14 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
 
 
 def _quality_errors(history: History, prereg: Prereg, resolutions, research: Path,
-                    vendor_hosts: tuple[str, ...] = (), source_url_validator=None) -> list[str]:
-    """The same bounded quality checks as acceptance, including the SHV start, check 11
-    with the calendar close, and verified confirmations (review 8 / SME 5, 9). The
-    shared source_url validator is injected by the real-backtest handler (X1)."""
-    from trada.data.quality import run_quality_checks, verify_confirmations, SHV_INCEPTION
+                    vendor_hosts: tuple[str, ...] = (), source_url_validator=None,
+                    applied_supplies: dict | None = None) -> list[str]:
+    """The same bounded quality checks as acceptance, including the SHV first session,
+    check 11 with the calendar close, and verified confirmations (review 8 / SME 5, 9).
+    The shared source_url validator is injected by the real-backtest handler (X1). The
+    snapshot already holds the completed split rows (item 17); each supply in the
+    resolutions file must match one the acceptance report applied."""
+    from trada.data.quality import run_quality_checks, verify_confirmations, SHV_FIRST_SESSION
     errors: list[str] = []
     required_symbols = tuple(prereg.symbols)
     symbol_starts: dict[str, date] = {}
@@ -229,8 +232,7 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
     if shv:
         if shv not in required_symbols:
             required_symbols = required_symbols + (shv,)
-        sessions = history.calendar.sessions_between(SHV_INCEPTION, TRAIN_CUTOFF)
-        symbol_starts[shv] = sessions[0] if sessions else SHV_INCEPTION
+        symbol_starts[shv] = SHV_FIRST_SESSION
     try:
         report = run_quality_checks(history, prereg.quality, required_start=prereg.history_start,
                                     required_end=TRAIN_CUTOFF, required_symbols=required_symbols,
@@ -241,6 +243,12 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
                                                      fee_sha256=prereg.fees.document_sha256,
                                                      source_url_validator=source_url_validator)
         errors.extend(conf_errors)
+        for res in resolutions:
+            if res.kind != "supply_missing_fact":
+                continue
+            listed = (applied_supplies or {}).get(res.record_digest)
+            if listed is None or listed.get("replacement_digest") != res.replacement_digest:
+                errors.append(f"resolution {res.record_digest}: supply_missing_fact was not applied at acceptance")
         unresolved = report.unresolved(verified)
         if not report.field_definitions_ok or unresolved:
             errors.append(f"data quality: {[i.detail for i in unresolved]}")
@@ -329,9 +337,10 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     errors.extend(_approved_inputs_errors(pdir, prereg, approval))
     errors.extend(_requested_registration_errors(requested_path, prereg))
 
-    # 2. PR B applies only confirm_reported_value; any other kind stops (item 7).
+    # 2. PR B applies confirm_reported_value and the split-notice supply_missing_fact
+    #    (items 7, 17); any other kind stops. The snapshot holds the completed rows.
     for entry in resolutions.entries:
-        if entry.kind != "confirm_reported_value":
+        if entry.kind not in ("confirm_reported_value", "supply_missing_fact"):
             errors.append(f"resolution {entry.record_digest}: kind {entry.kind!r} is not applied in PR B")
 
     # 3. The running source tree and effective settings equal the newest build entry.
@@ -361,6 +370,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     acceptance_digest = None
     history = None
     vendor_hosts: tuple[str, ...] = ()
+    applied_supplies: dict = {}
     try:
         vintages = load_vintages(pdir / "base-trend-001.vintages.toml")
         vintages_sha256 = vintages.sha256
@@ -383,6 +393,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                     report_doc = json.loads(report_path.read_text("utf-8"))
                     acceptance_digest = hash_canonical(report_doc)
                     vendor_hosts = tuple(report_doc.get("vendor_hosts", ()))
+                    applied_supplies = {s["record_digest"]: s for s in report_doc.get("supplies", ())}
                     if acceptance_digest != vintage.acceptance_report_digest:
                         errors.append("the acceptance report digest differs from the vintage entry")
                     # L-5: the accepted report must name the approved registration the
@@ -397,7 +408,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     if history is not None and vintage is not None:
         errors.extend(_quality_errors(history, prereg, resolutions.entries, research,
                                       vendor_hosts=vendor_hosts,
-                                      source_url_validator=source_url_validator))
+                                      source_url_validator=source_url_validator,
+                                      applied_supplies=applied_supplies))
 
     # 8. The ledger chain is intact, its identity equals the vintage entry, and the
     #    newest vintage_accepted record matches the vintage snapshot, report and scope.

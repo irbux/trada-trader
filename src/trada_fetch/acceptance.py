@@ -59,9 +59,12 @@ def _source_facts(prereg, evidence: dict) -> dict[str, Any]:
 
 def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
                             prereg, build, evidence: dict, close_form: str,
-                            confirmations: tuple, scope: str, vintage: int) -> dict[str, Any]:
+                            confirmations: tuple, scope: str, vintage: int,
+                            supplies: tuple = ()) -> dict[str, Any]:
     """The accepted report. ``report`` is the bounded quality report (every issue is a
-    visible train-1 issue). ``confirmations`` are the verified confirmations applied."""
+    visible train-1 issue). ``confirmations`` are the verified confirmations applied.
+    ``supplies`` are the verified split notices applied (item 17); the snapshot stores the
+    completed event rows and the guarded run reads only the snapshot."""
     return {
         "schema": ACCEPTANCE_SCHEMA,
         "passing": True,
@@ -89,6 +92,13 @@ def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
         "source_facts": _source_facts(prereg, evidence),
         "confirmations": [{"record_digest": r.record_digest, "kind": r.kind}
                           for r in confirmations],
+        # The applied split notices (item 17). The guard binds each resolutions-file
+        # supply to this list, so an unapplied supply cannot enter a guarded run.
+        "supplies": [{"record_digest": r.record_digest, "kind": r.kind,
+                      "replacement_digest": r.replacement_digest, "symbol": symbol,
+                      "ex_date": completed.ex_date.isoformat(),
+                      "announced_on": completed.announced_on.isoformat()}
+                     for r, symbol, completed in supplies],
         "visible_issues": [i.to_data() for i in report.issues],
         "visible_count": len(report.issues),
         "unknown_distribution_count": report.unknown_distribution_count,

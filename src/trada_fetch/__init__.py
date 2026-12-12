@@ -115,7 +115,8 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     from trada.data.cache import PinnedReader, read_current
     from trada.data.bars import History
     from trada.data.calendar import load_calendar
-    from trada.data.quality import run_quality_checks, verify_confirmations, SHV_INCEPTION
+    from trada.data.quality import (run_quality_checks, verify_confirmations,
+                                    verify_supplied_notices, apply_supplies, SHV_FIRST_SESSION)
     from trada.prereg import load_resolutions
     from trada_fetch.field_evidence import verify_field_evidence, FieldEvidenceError
     from trada_fetch.source_url import validate_source_url
@@ -181,8 +182,9 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     if shv:
         if shv not in required_symbols:
             required_symbols = required_symbols + (shv,)
-        shv_sessions = calendar.sessions_between(SHV_INCEPTION, cutoff)
-        symbol_starts[shv] = shv_sessions[0] if shv_sessions else SHV_INCEPTION
+        # Required SHV coverage starts at its first trading session, not the inception
+        # (item 16). The fetch still requests from the inception.
+        symbol_starts[shv] = SHV_FIRST_SESSION
     report = run_quality_checks(history, prereg.quality, required_start=prereg.history_start,
                                 required_end=cutoff, required_symbols=required_symbols,
                                 symbol_starts=symbol_starts, notice_check=True)
@@ -191,10 +193,23 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
                                                  vendor_hosts=adapter_hosts(prereg.data_source),
                                                  fee_sha256=prereg.fees.document_sha256,
                                                  source_url_validator=validate_source_url)
+    supplies, supply_errors = verify_supplied_notices(resolutions, report, history,
+                                                      acceptance_dir, cutoff=cutoff,
+                                                      vendor_hosts=adapter_hosts(prereg.data_source),
+                                                      fee_sha256=prereg.fees.document_sha256,
+                                                      source_url_validator=validate_source_url)
+    # Apply the verified split notices in this same process and re-run the checks on the
+    # completed rows (item 17). Check 11 then judges the completed row (A.8 known-terms).
+    completed = apply_supplies(history, supplies)
+    if supplies:
+        report = run_quality_checks(completed, prereg.quality, required_start=prereg.history_start,
+                                    required_end=cutoff, required_symbols=required_symbols,
+                                    symbol_starts=symbol_starts, notice_check=True)
     unresolved = report.unresolved(verified)
-    result.update({"history": history, "report": report, "verified": verified,
-                   "evidence": evidence, "close_form": close_form})
+    result.update({"history": completed, "report": report, "verified": verified,
+                   "supplies": supplies, "evidence": evidence, "close_form": close_form})
     result["messages"].extend(conf_errors)
+    result["messages"].extend(supply_errors)
     if not report.field_definitions_ok or unresolved:
         result["messages"].append(f"acceptance: {len(unresolved)} unresolved visible issue(s)")
         result["blocking"] = unresolved
@@ -248,6 +263,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
         return 64
     reader, calendar, cutoff = res["reader"], res["calendar"], res["cutoff"]
     report, verified = res["report"], res["verified"]
+    supplies = res["supplies"]
     evidence, close_form, gen_id = res["evidence"], res["close_form"], res["gen_id"]
     build = load_build(prereg_dir / "base-trend-001.build.toml")
     ledger = _ledger(research)
@@ -277,12 +293,16 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
         files: list[dict] = []
         try:
             for symbol in reader.symbols():
-                bars = tuple(b for b in reader.bars(symbol) if b.day <= cutoff)
+                hist = res["history"]
+                bars = tuple(b for b in hist.bars_of(symbol) if b.day <= cutoff)
                 rows = [bar_to_row(b) for b in bars]
                 raw = _csv_bytes(BAR_COLUMNS, rows)
                 (staging / "bars" / f"{symbol}.csv").write_bytes(raw)
                 files.append(_file_entry(symbol, "bars", rows, raw, BAR_COLUMNS))
-                d, sp, _t = reader.events(symbol)
+                # Store the completed event rows: a verified split notice is filled in
+                # (item 17). The guarded run reads only these snapshot rows.
+                d = hist.dividends.get(symbol, ())
+                sp = hist.splits.get(symbol, ())
                 ev_rows = events_to_rows(tuple(x for x in d if x.ex_date <= cutoff),
                                          tuple(x for x in sp if x.ex_date <= cutoff), ())
                 raw = _csv_bytes(EVENT_COLUMNS, ev_rows)
@@ -303,7 +323,8 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
             acc_report = build_acceptance_report(report, snapshot_digest=snap_digest,
                                                  generation_id=gen_id, prereg=prereg, build=build,
                                                  evidence=evidence, close_form=close_form,
-                                                 confirmations=verified, scope=scope, vintage=number)
+                                                 confirmations=verified, supplies=supplies,
+                                                 scope=scope, vintage=number)
             (staging / "report.json").write_text(canonical_dumps(acc_report), encoding="utf-8")
             acc_digest = hash_canonical(acc_report)
             for path in staging.rglob("*"):

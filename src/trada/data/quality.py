@@ -19,9 +19,13 @@ from trada.data.events import Dividend, Split, is_known_before_open
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
-# The risk-free proxy SHV inception (design B.1, A.9). Its reference coverage is
-# required from its first session, not from the 2005 traded-fund start (R-6).
+# The risk-free proxy SHV fund inception (design B.1, A.9). The fetch requests SHV from
+# this date and the cash-rate model uses rate 0 before it (R-6, A.9).
 SHV_INCEPTION = date(2007, 1, 5)
+# SHV's first trading session (addendum item 16). The required coverage starts here, not
+# at the inception: the vendor has no bar before the first session. A separate constant
+# from the inception, which the fetch request and the rate-0 convention still use.
+SHV_FIRST_SESSION = date(2007, 1, 11)
 # The registered broker fee document (A.4) lives on this host. A confirmation must not
 # use the fee document as price evidence, whatever the copy hash (B2). Only the host is
 # named here: the core package holds no URL and no network import. The full address is
@@ -60,6 +64,13 @@ class Resolution:
     # The free-text independent_source carries the date, digest and explanation; no host
     # check reads it. A confirmation with no source_url is refused.
     source_url: str = ""
+    # A supply_missing_fact split notice (item 17) supplies only these fields. They are
+    # empty for every other kind. ``quoted`` is the passage that must occur in the saved
+    # copy. The notice date must be before the ex-date; check 11 then judges the row.
+    announced_on: str = ""
+    announcement_evidence_kind: str = ""
+    announcement_time: str = ""
+    quoted: str = ""
 
     def valid(self) -> bool:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
@@ -147,6 +158,8 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
     verified: list = []
     errors: list[str] = []
     for res in resolutions:
+        if res.kind == "supply_missing_fact":
+            continue  # a split notice is handled by verify_supplied_notices (item 17)
         if res.kind != "confirm_reported_value":
             errors.append(f"resolution {res.record_digest}: kind {res.kind!r} is not applied in PR B")
             continue
@@ -191,6 +204,117 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
                 continue
         verified.append(res)
     return tuple(verified), errors
+
+
+def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cutoff,
+                            vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
+                            source_url_validator):
+    """Verify ``supply_missing_fact`` split notices (item 17). Return (verified, errors).
+
+    Each applies only to the empty notice date of one split row that check 11 flags as not
+    known before the open of its ex-date, identified by the symbol-aware affected-record
+    digest. It supplies ``announced_on`` and the evidence kind (``date_only``, or
+    ``date_time`` with a time) and nothing else: ex-date, ratio and settlement fields stay
+    as delivered. It needs the registered fields, a structured ``source_url`` through the
+    shared validator, a saved copy under acceptance/ with its SHA-256 and a quotation that
+    occurs in the copy, a real retrieval date, and a reviewer who is not the author. The
+    notice date must be before the ex-date. The replacement digest is the content digest
+    of the completed event row. Any other use stops the check. The caller applies the
+    verified notices and check 11 then judges the completed row (A.8 known-terms rule)."""
+    from dataclasses import replace
+    from datetime import time
+    from pathlib import Path
+    from trada.data.cache import event_content_digest, events_to_rows
+    from trada.data.events import EVIDENCE_KINDS
+    issues = {i.record_digest: i for i in report.issues
+              if i.check == 11 and i.detail.startswith("split not known")}
+    verified: list = []
+    errors: list[str] = []
+    for res in resolutions:
+        if res.kind != "supply_missing_fact":
+            continue
+        issue = issues.get(res.record_digest)
+        if issue is None:
+            errors.append(f"resolution {res.record_digest}: no matching split-notice issue (check 11)")
+            continue
+        if not res.valid():
+            errors.append(f"resolution {res.record_digest}: the supply is incomplete")
+            continue
+        if issue.day is None or issue.day > cutoff:
+            errors.append(f"resolution {res.record_digest}: a session after the cutoff")
+            continue
+        flagged_row = (issue.inputs or {}).get("event")
+        matches = [(s, sp) for s in history.symbols
+                   for sp in history.splits.get(s, ())
+                   if flagged_row is not None and events_to_rows((), (sp,), ())[0] == flagged_row]
+        if not matches:
+            errors.append(f"resolution {res.record_digest}: the flagged split row is not in the history")
+            continue
+        symbol, split = matches[0]
+        if split.announced_on is not None:
+            errors.append(f"resolution {res.record_digest}: the split already has a notice date")
+            continue
+        try:
+            announced_on = date.fromisoformat(res.announced_on)
+        except ValueError:
+            errors.append(f"resolution {res.record_digest}: announced_on is not a real ISO date")
+            continue
+        kind = res.announcement_evidence_kind
+        if kind not in EVIDENCE_KINDS:
+            errors.append(f"resolution {res.record_digest}: announcement_evidence_kind must be date_only or date_time")
+            continue
+        announced_at = None
+        if kind == "date_time":
+            try:
+                announced_at = time.fromisoformat(res.announcement_time)
+            except ValueError:
+                errors.append(f"resolution {res.record_digest}: announcement_time is not a real time")
+                continue
+        elif res.announcement_time:
+            errors.append(f"resolution {res.record_digest}: a date_only notice carries no time")
+            continue
+        if announced_on >= split.ex_date:
+            errors.append(f"resolution {res.record_digest}: the notice date is on or after the ex-date")
+            continue
+        try:
+            info = verify_issuer_evidence(res.source_url, res.independent_source, acceptance_dir,
+                                          vendor_hosts=vendor_hosts, fee_sha256=fee_sha256,
+                                          source_url_validator=source_url_validator)
+        except CorrectionError as exc:
+            errors.append(f"resolution {res.record_digest}: {exc}")
+            continue
+        copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
+        if not res.quoted or res.quoted not in copy.read_text("utf-8"):
+            errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
+            continue
+        completed = replace(split, announced_on=announced_on, evidence_kind=kind, announced_at=announced_at)
+        completed_row = events_to_rows((), (completed,), ())[0]
+        if event_content_digest([completed_row]) != res.replacement_digest:
+            errors.append(f"resolution {res.record_digest}: replacement digest differs from the completed event row")
+            continue
+        verified.append((res, symbol, completed))
+    return tuple(verified), errors
+
+
+def apply_supplies(history, verified_supplies):
+    """Return a new History with each verified split notice filled in (item 17). Only the
+    notice fields change; ex-date, ratio and settlement fields stay as delivered."""
+    from dataclasses import replace
+    from trada.data.cache import events_to_rows
+    if not verified_supplies:
+        return history
+    splits = {s: tuple(history.splits.get(s, ())) for s in history.symbols}
+    for _res, symbol, completed in verified_supplies:
+        delivered = replace(completed, announced_on=None, evidence_kind=None, announced_at=None)
+        delivered_row = events_to_rows((), (delivered,), ())[0]
+        rows = list(splits.get(symbol, ()))
+        for idx, sp in enumerate(rows):
+            if events_to_rows((), (sp,), ())[0] == delivered_row:
+                rows[idx] = completed
+                break
+        splits[symbol] = tuple(rows)
+    return History(calendar=history.calendar, start=history.start, bars=history.bars,
+                   dividends=history.dividends, splits=splits, terminations=history.terminations)
 
 
 @dataclass(frozen=True)
@@ -485,23 +609,30 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
         _check_events(symbol, divs, spl, thresholds, issues)
         _check_adjustment(symbol, bars, divs, spl, thresholds, issues)
         if notice_check:
+            from trada.data.cache import events_to_rows
             for split in spl:
                 if split.ex_date > required_end:
                     continue
                 d = history.calendar.session_before(split.ex_date)
                 if d is None:
                     continue
+                # The affected record is the exact split row (item 17): the inputs bind
+                # the symbol-aware record digest to one row, so two splits on one ex-date
+                # are distinct observations.
+                event_row = events_to_rows((), (split,), ())[0]
                 # Use the actual exchange close of the decision session, early closes
                 # included, exactly as the engine does (review 8 / SME 9).
                 if not is_known_before_open(split.announced_on, split.evidence_kind, d,
                                             split.announced_at, history.calendar.close_time(d)):
                     issues.append(_issue(11, symbol, split.ex_date,
-                                         "split not known before the open of its ex-date", is_flag=False))
+                                         "split not known before the open of its ex-date", is_flag=False,
+                                         inputs={"event": event_row}))
                 # A documented settlement with no notice date stops the engine (Q-A).
                 # PR B has no correction to supply it, so it stops the snapshot (item 15).
                 if split.has_documented_settlement and split.cash_in_lieu_announced_on is None:
                     issues.append(_issue(11, symbol, split.ex_date,
-                                         "cash-in-lieu settlement has no notice date", is_flag=False))
+                                         "cash-in-lieu settlement has no notice date", is_flag=False,
+                                         inputs={"event": event_row}))
             for div in divs:
                 if div.ex_date > required_end:
                     continue
