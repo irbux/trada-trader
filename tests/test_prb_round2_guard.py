@@ -147,7 +147,7 @@ def test_guard_refuses_a_non_confirmation_kind(tmp_path, monkeypatch):
     repo, research, p = _complete_scenario(tmp_path)
     res = repo / "prereg" / "base-trend-001.resolutions.toml"
     res.write_text(res.read_text() +
-                   '\n[[entry]]\nkind = "correct_fact"\nrecord_digest = "sha256:rec"\n'
+                   '\n[[entry]]\nkind = "document_halt"\nrecord_digest = "sha256:rec"\n'
                    'independent_source = "https://issuer.example 2026-12-08 sha256:' + "0" * 64 + '"\n'
                    'reviewer = "qa"\nreplacement_digest = "sha256:rep"\nauthor = "irbux"\n',
                    encoding="utf-8")

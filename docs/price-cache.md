@@ -64,10 +64,11 @@ source tree and effective settings must equal the newest build entry. A vintage 
 a prerequisite for `bars` or `check`. `check` and `snapshot` also need
 `TRADA_FIELD_EVIDENCE`, the dated vendor field documentation with saved copies.
 
-Two resolution kinds are applied. `confirm_reported_value` clears one check-3 flag (a
+Three resolution kinds are applied. `confirm_reported_value` clears one check-3 flag (a
 large move, a large dividend or repeated equal closes); it changes no data.
-`supply_missing_fact` fills the empty notice date of one split row (below). Any other
-resolution kind (`correct_fact`, `document_halt`, `document_termination`) stops the check.
+`supply_missing_fact` fills the empty notice date of one split row (below).
+`correct_fact` corrects the close of one flagged regular bar (below). Any other
+resolution kind (`document_halt`, `document_termination`) stops the check.
 
 A confirmation must carry a structured `source_url` field: exactly one issuer HTTPS
 URL and no other text. The host check reads only this field; it never reads the free
@@ -113,6 +114,37 @@ author = "<author name>"
 announced_on = "<YYYY-MM-DD before the ex-date>"
 announcement_evidence_kind = "date_only"
 quoted = "<the passage that occurs in the saved copy>"
+```
+
+A `correct_fact` resolution corrects the `close` of one regular bar that carries a
+check-3 large-move flag. It needs two independent sources on different hosts. Each
+source has a structured `source_url` through the shared validator, a saved copy under
+`acceptance/` with its SHA-256, a `quoted` passage that occurs in the copy and contains
+the corrected close, and a real retrieval date. Both sources must give the same corrected
+close to the cent. The corrected close must lie within the bar's low and high. It changes
+no other field. The `record_digest` is the symbol-aware digest of the flagged bar; the
+`replacement_digest` is the content digest of the corrected bar. The reviewer is not the
+author. The snapshot applies it in the same process, runs every check on the corrected
+rows, stores the corrected bar and lists the correction (old value, new value, both
+sources) in the acceptance report. Because two independent sources agree, the corrected
+bar counts as confirmed for check 3; any other issue the corrected rows raise needs its
+own resolution. The guarded run reads only the snapshot. Any other use of `correct_fact`
+stops the check. Example with placeholder values:
+
+```toml
+[[entry]]
+kind = "correct_fact"
+record_digest = "sha256:<64 hex digits of the flagged bar>"
+source_url = "https://issuer-one.example/close"
+independent_source = "issuer one close notice, retrieved 2026-12-08, saved copy sha256:<64 hex digits>"
+quoted = "<the passage that occurs in the copy and contains the corrected close>"
+source_url_2 = "https://issuer-two.example/close"
+independent_source_2 = "issuer two close notice, retrieved 2026-12-08, saved copy sha256:<64 hex digits>"
+quoted_2 = "<the passage that occurs in the copy and contains the corrected close>"
+corrected_close = "<corrected close, a decimal within the bar's low and high>"
+replacement_digest = "sha256:<64 hex digits of the corrected bar>"
+reviewer = "<reviewer name>"
+author = "<author name>"
 ```
 
 ### The vendor credential and the data host

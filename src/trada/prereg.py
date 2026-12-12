@@ -379,10 +379,12 @@ def load_resolutions(path: str | Path) -> ResolutionsFile:
         source_url = item.pop("source_url", "")
         if not isinstance(source_url, str):
             raise PreregError("entry.source_url must be a string")
-        # A supply_missing_fact split notice (item 17) supplies only these fields. They
-        # are optional in the file and empty for every other kind.
+        # A supply_missing_fact split notice (item 17) or a correct_fact close correction
+        # (item 20) supplies only these fields. They are optional in the file and empty
+        # for every other kind.
         notice_fields = {}
-        for name in ("announced_on", "announcement_evidence_kind", "announcement_time", "quoted"):
+        for name in ("announced_on", "announcement_evidence_kind", "announcement_time", "quoted",
+                     "corrected_close", "source_url_2", "independent_source_2", "quoted_2"):
             value = item.pop(name, "")
             if not isinstance(value, str):
                 raise PreregError(f"entry.{name} must be a string")

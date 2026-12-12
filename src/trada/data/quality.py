@@ -71,6 +71,13 @@ class Resolution:
     announcement_evidence_kind: str = ""
     announcement_time: str = ""
     quoted: str = ""
+    # A correct_fact close correction (item 20) supplies the corrected close and a
+    # second independent source on a different host. Empty for every other kind. The
+    # first source uses source_url / independent_source / quoted above.
+    corrected_close: str = ""
+    source_url_2: str = ""
+    independent_source_2: str = ""
+    quoted_2: str = ""
 
     def valid(self) -> bool:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
@@ -158,8 +165,8 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
     verified: list = []
     errors: list[str] = []
     for res in resolutions:
-        if res.kind == "supply_missing_fact":
-            continue  # a split notice is handled by verify_supplied_notices (item 17)
+        if res.kind in ("supply_missing_fact", "correct_fact"):
+            continue  # handled by verify_supplied_notices / verify_correct_facts (items 17, 20)
         if res.kind != "confirm_reported_value":
             errors.append(f"resolution {res.record_digest}: kind {res.kind!r} is not applied in PR B")
             continue
@@ -315,6 +322,125 @@ def apply_supplies(history, verified_supplies):
         splits[symbol] = tuple(rows)
     return History(calendar=history.calendar, start=history.start, bars=history.bars,
                    dividends=history.dividends, splits=splits, terminations=history.terminations)
+
+
+def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff,
+                         vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
+                         source_url_validator):
+    """Verify ``correct_fact`` close corrections (item 20). Return (verified, errors).
+
+    Each applies only to the ``close`` of one regular bar that carries a check-3
+    large-move flag, identified by the symbol-aware affected-record digest. It needs two
+    independent sources on different hosts, each with a structured ``source_url`` through
+    the shared validator, a saved copy under acceptance/ with its SHA-256, a quotation
+    that occurs in the copy and contains the corrected close, and a real retrieval date.
+    Both sources must give the same corrected close to the cent. The corrected close must
+    lie within the bar's low and high. It changes no other field. The replacement digest
+    is the content digest of the corrected bar. Reviewer is not the author. The caller
+    applies the correction, re-runs every check on the corrected rows, and the corrected
+    bar counts as confirmed for check 3. Any other use of ``correct_fact`` stops the
+    check."""
+    from dataclasses import replace
+    from decimal import Decimal, InvalidOperation
+    from pathlib import Path
+    from trada.canonical import decimal_str
+    from trada.data.cache import bar_to_row, bar_content_digest
+    flags = {i.record_digest: i for i in report.issues
+             if i.is_flag and i.check == 3 and i.detail.startswith("close-to-close change")}
+    verified: list = []
+    errors: list[str] = []
+    for res in resolutions:
+        if res.kind != "correct_fact":
+            continue
+        issue = flags.get(res.record_digest)
+        if issue is None:
+            errors.append(f"resolution {res.record_digest}: no matching check-3 large-move flag")
+            continue
+        if not res.valid():
+            errors.append(f"resolution {res.record_digest}: the correction is incomplete")
+            continue
+        if issue.day is None or issue.day > cutoff:
+            errors.append(f"resolution {res.record_digest}: a session after the cutoff")
+            continue
+        bar = history.bar_on(issue.symbol, issue.day)
+        if bar is None or bar.bar_class != "regular" or bar.close is None:
+            errors.append(f"resolution {res.record_digest}: the flagged record is not a regular bar")
+            continue
+        try:
+            new_close = Decimal(res.corrected_close)
+        except (InvalidOperation, ValueError):
+            errors.append(f"resolution {res.record_digest}: corrected_close is not a decimal")
+            continue
+        if not new_close.is_finite() or new_close <= ZERO:
+            errors.append(f"resolution {res.record_digest}: the corrected close must be positive")
+            continue
+        if bar.low is None or bar.high is None or not (bar.low <= new_close <= bar.high):
+            errors.append(f"resolution {res.record_digest}: the corrected close is outside the bar's low and high")
+            continue
+        sources: list[dict] = []
+        ok = True
+        for url, ref, quoted in ((res.source_url, res.independent_source, res.quoted),
+                                 (res.source_url_2, res.independent_source_2, res.quoted_2)):
+            try:
+                info = verify_issuer_evidence(url, ref, acceptance_dir, vendor_hosts=vendor_hosts,
+                                              fee_sha256=fee_sha256,
+                                              source_url_validator=source_url_validator)
+                host = source_url_validator(url, vendor_hosts=vendor_hosts, fee_host=FEE_DOCUMENT_HOST)
+            except CorrectionError as exc:
+                errors.append(f"resolution {res.record_digest}: {exc}")
+                ok = False
+                break
+            copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
+            text = copy.read_text("utf-8")
+            if not quoted or quoted not in text:
+                errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
+                ok = False
+                break
+            if decimal_str(new_close) not in quoted:
+                errors.append(f"resolution {res.record_digest}: the quotation does not contain the corrected close")
+                ok = False
+                break
+            sources.append({"source_url": url, "host": host, "sha256": info["sha256"]})
+        if not ok:
+            continue
+        if len(sources) != 2 or sources[0]["host"] == sources[1]["host"]:
+            errors.append(f"resolution {res.record_digest}: two independent sources on different hosts are required")
+            continue
+        corrected = replace(bar, close=new_close)
+        if bar_content_digest([bar_to_row(corrected)]) != res.replacement_digest:
+            errors.append(f"resolution {res.record_digest}: replacement digest differs from the corrected bar")
+            continue
+        verified.append((res, issue.symbol, issue.day, corrected, bar.close, new_close, tuple(sources)))
+    return tuple(verified), errors
+
+
+def apply_corrections(history, verified_corrections):
+    """Return a new History with each verified close correction applied (item 20). Only
+    the close changes; every other bar field and all events stay as delivered."""
+    if not verified_corrections:
+        return history
+    bars = {s: tuple(history.bars_of(s)) for s in history.symbols}
+    for _res, symbol, day, corrected, _old, _new, _sources in verified_corrections:
+        rows = list(bars.get(symbol, ()))
+        for idx, b in enumerate(rows):
+            if b.day == day:
+                rows[idx] = corrected
+                break
+        bars[symbol] = tuple(rows)
+    return History(calendar=history.calendar, start=history.start, bars=bars,
+                   dividends=history.dividends, splits=history.splits, terminations=history.terminations)
+
+
+def confirmed_correction_issues(unresolved, corrected_bars):
+    """The corrected bar counts as confirmed for check 3 (item 20): drop its large-move
+    flag from the unresolved issues. ``corrected_bars`` is an iterable of (symbol, day)
+    pairs. Any other issue the corrected rows raise stays."""
+    corrected_bars = set(corrected_bars)
+    if not corrected_bars:
+        return tuple(unresolved)
+    return tuple(i for i in unresolved
+                 if not (i.check == 3 and i.detail.startswith("close-to-close change")
+                         and (i.symbol, i.day) in corrected_bars))
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from trada.canonical import hash_canonical
+from trada.canonical import decimal_str, hash_canonical
 from trada_fetch.source import adapter_hosts
 
 ACCEPTANCE_SCHEMA = "trada/acceptance/2"
@@ -60,11 +60,12 @@ def _source_facts(prereg, evidence: dict) -> dict[str, Any]:
 def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
                             prereg, build, evidence: dict, close_form: str,
                             confirmations: tuple, scope: str, vintage: int,
-                            supplies: tuple = ()) -> dict[str, Any]:
+                            supplies: tuple = (), corrections: tuple = ()) -> dict[str, Any]:
     """The accepted report. ``report`` is the bounded quality report (every issue is a
     visible train-1 issue). ``confirmations`` are the verified confirmations applied.
-    ``supplies`` are the verified split notices applied (item 17); the snapshot stores the
-    completed event rows and the guarded run reads only the snapshot."""
+    ``supplies`` are the verified split notices applied (item 17); ``corrections`` are the
+    verified close corrections (item 20). The snapshot stores the completed rows and the
+    guarded run reads only the snapshot."""
     return {
         "schema": ACCEPTANCE_SCHEMA,
         "passing": True,
@@ -99,6 +100,14 @@ def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
                       "ex_date": completed.ex_date.isoformat(),
                       "announced_on": completed.announced_on.isoformat()}
                      for r, symbol, completed in supplies],
+        # The applied close corrections (item 20): old value, new value and both sources.
+        "corrections": [{"record_digest": r.record_digest, "kind": r.kind,
+                         "replacement_digest": r.replacement_digest, "symbol": symbol,
+                         "day": day.isoformat(), "old_close": decimal_str(old),
+                         "new_close": decimal_str(new),
+                         "sources": [{"source_url": s["source_url"], "host": s["host"],
+                                      "sha256": s["sha256"]} for s in sources]}
+                        for r, symbol, day, _corrected, old, new, sources in corrections],
         "visible_issues": [i.to_data() for i in report.issues],
         "visible_count": len(report.issues),
         "unknown_distribution_count": report.unknown_distribution_count,

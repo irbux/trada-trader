@@ -116,7 +116,9 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
     from trada.data.bars import History
     from trada.data.calendar import load_calendar
     from trada.data.quality import (run_quality_checks, verify_confirmations,
-                                    verify_supplied_notices, apply_supplies, SHV_FIRST_SESSION)
+                                    verify_supplied_notices, apply_supplies,
+                                    verify_correct_facts, apply_corrections,
+                                    confirmed_correction_issues, SHV_FIRST_SESSION)
     from trada.prereg import load_resolutions
     from trada_fetch.field_evidence import verify_field_evidence, FieldEvidenceError
     from trada_fetch.source_url import validate_source_url
@@ -198,18 +200,28 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path) -> 
                                                       vendor_hosts=adapter_hosts(prereg.data_source),
                                                       fee_sha256=prereg.fees.document_sha256,
                                                       source_url_validator=validate_source_url)
-    # Apply the verified split notices in this same process and re-run the checks on the
-    # completed rows (item 17). Check 11 then judges the completed row (A.8 known-terms).
+    corrections, corr_errors = verify_correct_facts(resolutions, report, history,
+                                                    acceptance_dir, cutoff=cutoff,
+                                                    vendor_hosts=adapter_hosts(prereg.data_source),
+                                                    fee_sha256=prereg.fees.document_sha256,
+                                                    source_url_validator=validate_source_url)
+    # Apply the verified notices and corrections in this same process and re-run every
+    # check on the corrected rows (items 17, 20). Check 11 judges the completed split row
+    # (A.8); the corrected bar counts as confirmed for check 3.
     completed = apply_supplies(history, supplies)
-    if supplies:
+    completed = apply_corrections(completed, corrections)
+    if supplies or corrections:
         report = run_quality_checks(completed, prereg.quality, required_start=prereg.history_start,
                                     required_end=cutoff, required_symbols=required_symbols,
                                     symbol_starts=symbol_starts, notice_check=True)
-    unresolved = report.unresolved(verified)
+    unresolved = confirmed_correction_issues(report.unresolved(verified),
+                                             [(sym, day) for _res, sym, day, *_ in corrections])
     result.update({"history": completed, "report": report, "verified": verified,
-                   "supplies": supplies, "evidence": evidence, "close_form": close_form})
+                   "supplies": supplies, "corrections": corrections,
+                   "evidence": evidence, "close_form": close_form})
     result["messages"].extend(conf_errors)
     result["messages"].extend(supply_errors)
+    result["messages"].extend(corr_errors)
     if not report.field_definitions_ok or unresolved:
         result["messages"].append(f"acceptance: {len(unresolved)} unresolved visible issue(s)")
         result["blocking"] = unresolved
@@ -294,6 +306,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
     reader, calendar, cutoff = res["reader"], res["calendar"], res["cutoff"]
     report, verified = res["report"], res["verified"]
     supplies = res["supplies"]
+    corrections = res["corrections"]
     evidence, close_form, gen_id = res["evidence"], res["close_form"], res["gen_id"]
     build = load_build(prereg_dir / "base-trend-001.build.toml")
     ledger = _ledger(research)
@@ -354,7 +367,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path) -> in
                                                  generation_id=gen_id, prereg=prereg, build=build,
                                                  evidence=evidence, close_form=close_form,
                                                  confirmations=verified, supplies=supplies,
-                                                 scope=scope, vintage=number)
+                                                 corrections=corrections, scope=scope, vintage=number)
             (staging / "report.json").write_text(canonical_dumps(acc_report), encoding="utf-8")
             acc_digest = hash_canonical(acc_report)
             for path in staging.rglob("*"):

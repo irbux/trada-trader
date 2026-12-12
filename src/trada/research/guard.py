@@ -218,13 +218,16 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
 
 def _quality_errors(history: History, prereg: Prereg, resolutions, research: Path,
                     vendor_hosts: tuple[str, ...] = (), source_url_validator=None,
-                    applied_supplies: dict | None = None) -> list[str]:
+                    applied_supplies: dict | None = None,
+                    applied_corrections: dict | None = None) -> list[str]:
     """The same bounded quality checks as acceptance, including the SHV first session,
     check 11 with the calendar close, and verified confirmations (review 8 / SME 5, 9).
     The shared source_url validator is injected by the real-backtest handler (X1). The
-    snapshot already holds the completed split rows (item 17); each supply in the
-    resolutions file must match one the acceptance report applied."""
-    from trada.data.quality import run_quality_checks, verify_confirmations, SHV_FIRST_SESSION
+    snapshot already holds the completed split rows and corrected bars (items 17, 20);
+    each supply and correction in the resolutions file must match one the acceptance
+    report applied, and a corrected bar counts as confirmed for check 3."""
+    from trada.data.quality import (run_quality_checks, verify_confirmations,
+                                    confirmed_correction_issues, SHV_FIRST_SESSION)
     errors: list[str] = []
     required_symbols = tuple(prereg.symbols)
     symbol_starts: dict[str, date] = {}
@@ -244,12 +247,17 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
                                                      source_url_validator=source_url_validator)
         errors.extend(conf_errors)
         for res in resolutions:
-            if res.kind != "supply_missing_fact":
-                continue
-            listed = (applied_supplies or {}).get(res.record_digest)
-            if listed is None or listed.get("replacement_digest") != res.replacement_digest:
-                errors.append(f"resolution {res.record_digest}: supply_missing_fact was not applied at acceptance")
-        unresolved = report.unresolved(verified)
+            if res.kind == "supply_missing_fact":
+                listed = (applied_supplies or {}).get(res.record_digest)
+                if listed is None or listed.get("replacement_digest") != res.replacement_digest:
+                    errors.append(f"resolution {res.record_digest}: supply_missing_fact was not applied at acceptance")
+            elif res.kind == "correct_fact":
+                listed = (applied_corrections or {}).get(res.record_digest)
+                if listed is None or listed.get("replacement_digest") != res.replacement_digest:
+                    errors.append(f"resolution {res.record_digest}: correct_fact was not applied at acceptance")
+        corrected_bars = [(c["symbol"], date.fromisoformat(c["day"]))
+                          for c in (applied_corrections or {}).values()]
+        unresolved = confirmed_correction_issues(report.unresolved(verified), corrected_bars)
         if not report.field_definitions_ok or unresolved:
             errors.append(f"data quality: {[i.detail for i in unresolved]}")
     except Exception as exc:
@@ -337,10 +345,11 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     errors.extend(_approved_inputs_errors(pdir, prereg, approval))
     errors.extend(_requested_registration_errors(requested_path, prereg))
 
-    # 2. PR B applies confirm_reported_value and the split-notice supply_missing_fact
-    #    (items 7, 17); any other kind stops. The snapshot holds the completed rows.
+    # 2. PR B applies confirm_reported_value, the split-notice supply_missing_fact and
+    #    the close correct_fact (items 7, 17, 20); any other kind stops. The snapshot
+    #    holds the completed rows.
     for entry in resolutions.entries:
-        if entry.kind not in ("confirm_reported_value", "supply_missing_fact"):
+        if entry.kind not in ("confirm_reported_value", "supply_missing_fact", "correct_fact"):
             errors.append(f"resolution {entry.record_digest}: kind {entry.kind!r} is not applied in PR B")
 
     # 3. The running source tree and effective settings equal the newest build entry.
@@ -371,6 +380,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     history = None
     vendor_hosts: tuple[str, ...] = ()
     applied_supplies: dict = {}
+    applied_corrections: dict = {}
     try:
         vintages = load_vintages(pdir / "base-trend-001.vintages.toml")
         vintages_sha256 = vintages.sha256
@@ -394,6 +404,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                     acceptance_digest = hash_canonical(report_doc)
                     vendor_hosts = tuple(report_doc.get("vendor_hosts", ()))
                     applied_supplies = {s["record_digest"]: s for s in report_doc.get("supplies", ())}
+                    applied_corrections = {c["record_digest"]: c for c in report_doc.get("corrections", ())}
                     if acceptance_digest != vintage.acceptance_report_digest:
                         errors.append("the acceptance report digest differs from the vintage entry")
                     # L-5: the accepted report must name the approved registration the
@@ -409,7 +420,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
         errors.extend(_quality_errors(history, prereg, resolutions.entries, research,
                                       vendor_hosts=vendor_hosts,
                                       source_url_validator=source_url_validator,
-                                      applied_supplies=applied_supplies))
+                                      applied_supplies=applied_supplies,
+                                      applied_corrections=applied_corrections))
 
     # 8. The ledger chain is intact, its identity equals the vintage entry, and the
     #    newest vintage_accepted record matches the vintage snapshot, report and scope.
