@@ -150,29 +150,62 @@ _MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July",
                 "August", "September", "October", "November", "December")
 
 
-def _stated_dates(text: str) -> set[date]:
-    """The calendar dates a passage states, in the forms the issuer documents use:
-    ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. Invalid dates are skipped."""
+def _date_matches(text: str) -> list[tuple[int, int, date]]:
+    """The calendar dates a passage states with their spans, in the forms the issuer
+    documents use: ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. Invalid dates
+    are skipped."""
     import re
     months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
     month = "(?:" + "|".join(_MONTH_NAMES) + ")"
-    out: set[date] = set()
+    out: list[tuple[int, int, date]] = []
 
-    def add(y, m, d):
+    def add(m, y, mo, d):
         try:
-            out.add(date(int(y), int(m), int(d)))
+            out.append((m.start(), m.end(), date(int(y), int(mo), int(d))))
         except ValueError:
             pass
 
-    for y, m, d in re.findall(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text):
-        add(y, m, d)
-    for mo, d, y in re.findall(rf"\b({month})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", text):
-        add(y, months[mo], d)
-    for d, mo, y in re.findall(rf"\b(\d{{1,2}})\s+({month})\s+(\d{{4}})\b", text):
-        add(y, months[mo], d)
-    for m, d, y in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
-        add(y, m, d)
+    for m in re.finditer(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text):
+        y, mo, d = m.groups()
+        add(m, y, mo, d)
+    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", text):
+        mo, d, y = m.groups()
+        add(m, y, months[mo], d)
+    for m in re.finditer(rf"\b(\d{{1,2}})\s+({month})\s+(\d{{4}})\b", text):
+        d, mo, y = m.groups()
+        add(m, y, months[mo], d)
+    for m in re.finditer(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
+        mo, d, y = m.groups()
+        add(m, y, mo, d)
     return out
+
+
+def _stated_dates(text: str) -> set[date]:
+    """The calendar dates a passage states (see ``_date_matches``)."""
+    return {d for _, _, d in _date_matches(text)}
+
+
+def _quotation_date_complete(quoted: str, text: str) -> bool:
+    """True when every date the quotation states is complete at its position in the saved
+    copy (item 17): the character just before and just after the date in the copy must not
+    extend its day, month or year. A quotation cut from a longer date, like '1 July 2008'
+    inside '11 July 2008', is not complete and does not supply that notice date."""
+    matches = _date_matches(quoted)
+    if not matches:
+        return False
+    start = 0
+    while True:
+        k = text.find(quoted, start)
+        if k < 0:
+            break
+        for i, j, _d in matches:
+            before, after = k + i - 1, k + j
+            if before >= 0 and (text[before].isalnum() or text[before] == "_"):
+                return False
+            if after < len(text) and (text[after].isalnum() or text[after] == "_"):
+                return False
+        start = k + 1
+    return True
 
 
 # A notice time must be US Eastern to compare with the exchange close (item 17). These
@@ -213,12 +246,32 @@ def _quotation_notice_times(quoted: str) -> set:
     return out
 
 
+def _comma_is_thousands(text: str, p: int) -> bool:
+    """True when the comma at p joins digit groups of one number (a thousands separator),
+    so a number ending at it is cut. False when it separates two numbers, as in a JSON
+    array: a thousands comma is followed by exactly three digits and the number before it
+    has no decimal point (item 20)."""
+    q = p + 1
+    n = 0
+    while q < len(text) and text[q].isdigit():
+        n += 1
+        q += 1
+    if n != 3:
+        return False
+    r = p - 1
+    while r >= 0 and (text[r].isdigit() or text[r] == ","):
+        r -= 1
+    return not (r >= 0 and text[r] == "." and r - 1 >= 0 and text[r - 1].isdigit())
+
+
 def _quotation_states_close(quoted: str, close: Decimal, text: str) -> bool:
     """True when the quotation states exactly one complete number equal to the entered
     close to the cent, and that number does not continue in the saved copy just outside
     the quotation (item 20). A date is not a price number. A prefix of a longer number is
     not the close: the characters before and after the number in the copy must not extend
-    it (no digit, and no '.' or ',' joined to a digit). Sentence punctuation after the
+    it (no digit, and no '.' joined to a digit). A comma joined to a digit extends the
+    number only when it is a thousands separator inside one number; a comma that separates
+    two numbers (a JSON array separator) ends the number. Sentence punctuation after the
     number (a final '.' or ',' not followed by a digit) is allowed. The caller refuses a
     quotation with 0 or 2+ numbers."""
     import re
@@ -229,13 +282,13 @@ def _quotation_states_close(quoted: str, close: Decimal, text: str) -> bool:
     except InvalidOperation:
         return False
     numbers = [m for m in re.finditer(
-        r"\b\d{4}-\d{1,2}-\d{1,2}\b|(?<![\d.])\d+(?:\.\d+)?(?!\d|\.\d)", quoted)
+        r"\b\d{4}-\d{1,2}-\d{1,2}\b|(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?!\d|\.\d)", quoted)
         if "-" not in m.group(0)]
     if len(numbers) != 1:
         return False
     match = numbers[0]
     try:
-        value = Decimal(match.group(0)).quantize(cent, rounding=ROUND_HALF_UP)
+        value = Decimal(match.group(0).replace(",", "")).quantize(cent, rounding=ROUND_HALF_UP)
     except InvalidOperation:
         return False
     if value != target:
@@ -247,12 +300,20 @@ def _quotation_states_close(quoted: str, close: Decimal, text: str) -> bool:
         if k < 0:
             break
         after, before = k + j, k + i - 1
-        if after < len(text) and (text[after].isdigit() or (
-                text[after] in ".," and after + 1 < len(text) and text[after + 1].isdigit())):
-            return False
-        if before >= 0 and (text[before].isdigit() or (
-                text[before] in ".," and before - 1 >= 0 and text[before - 1].isdigit())):
-            return False
+        if after < len(text):
+            c = text[after]
+            if c.isdigit() or (c == "." and after + 1 < len(text) and text[after + 1].isdigit()):
+                return False
+            if (c == "," and after + 1 < len(text) and text[after + 1].isdigit()
+                    and _comma_is_thousands(text, after)):
+                return False
+        if before >= 0:
+            c = text[before]
+            if c.isdigit() or (c == "." and before - 1 >= 0 and text[before - 1].isdigit()):
+                return False
+            if (c == "," and before - 1 >= 0 and text[before - 1].isdigit()
+                    and _comma_is_thousands(text, before)):
+                return False
         start = k + 1
     return True
 
@@ -419,6 +480,9 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
             continue
         if announced_on not in dates:
             errors.append(f"resolution {res.record_digest}: the quotation does not state the notice date {announced_on.isoformat()}")
+            continue
+        if not _quotation_date_complete(res.quoted, text):
+            errors.append(f"resolution {res.record_digest}: the notice date is not complete at its position in the saved copy")
             continue
         if kind == "date_time":
             times = _quotation_notice_times(res.quoted)

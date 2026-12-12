@@ -9,7 +9,7 @@ Item 18: a refused fetch check prints each blocking issue's record digest and th
 of the unchanged record, no price and no return.
 Follow-up: fetch bars with no EODHD_API_TOKEN refuses before any request.
 
-Each fix-test fails on 1ab69f0 (the merged PR #7 / PR #8 head) and passes on this branch.
+Each fix-test fails on the head before its fix and passes on this branch.
 """
 
 from __future__ import annotations
@@ -703,9 +703,13 @@ def test_correct_fact_sentence_ending_in_a_price_is_accepted(tmp_path, monkeypat
 EEM_EX = date(2008, 7, 24)
 EEM_HEADING = ("Supplement dated July 11, 2008 to the Prospectus dated January 1, 2008 "
                "for the iShares MSCI Emerging Markets Index Fund")
+# The cover letter of the archived EEM supplement: the issuer dates the supplement 11 July
+# 2008. A quotation starting at the second digit of the day cuts the date to 1 July 2008.
+EEM_SUPPLEMENT_LINE = ("Barclays Global Investors (BGI) has, by a supplement dated "
+                       "11 July 2008, updated certain information to the attached US prospectus")
 
 
-def _eem_split_supply(tmp_path, *, quoted, announced_on):
+def _eem_split_supply(tmp_path, *, quoted, announced_on, copy=EEM_HEADING):
     from trada.data.bars import History
     from trada.data.events import Split
     from trada.data.quality import Resolution, run_quality_checks, verify_supplied_notices
@@ -717,7 +721,7 @@ def _eem_split_supply(tmp_path, *, quoted, announced_on):
     before = run_quality_checks(history, p.quality, required_start=EEM_EX, required_end=EEM_EX,
                                 notice_check=True)
     flag = next(i for i in before.issues if i.check == 11)
-    sha = _issuer_copy(tmp_path, EEM_HEADING.encode())
+    sha = _issuer_copy(tmp_path, copy.encode())
     completed = replace(split, announced_on=date.fromisoformat(announced_on), evidence_kind="date_only")
     res = Resolution("supply_missing_fact", flag.record_digest,
                      f"https://announcements.asx.example/pdf 2026-12-11 sha256:{sha}", "qa",
@@ -746,9 +750,9 @@ def test_supply_single_date_quotation_is_accepted(tmp_path):
 
 
 def test_supply_pm_time_is_1630_and_blocks_the_decision_session(tmp_path):
-    # "4:30 PM ET" is 16:30 Eastern, at the exchange close. A notice on the decision
-    # session at 16:30 is not known before the next open (item 17). The quotation's time
-    # is read with its AM/PM marker and its Eastern zone, not as 04:30.
+    # "4:30 PM ET" is 16:30 Eastern, after the 16:00 exchange close. A notice on the
+    # decision session at 16:30 is not known before the next open (item 17). The quotation's
+    # time is read with its AM/PM marker and its Eastern zone, not as 04:30.
     from datetime import time
     from trada.data.bars import History
     from trada.data.events import Split
@@ -804,3 +808,69 @@ def test_supply_time_outside_the_quotation_is_not_used(tmp_path, monkeypatch, ca
     assert trada_fetch.main("check", source_obj=src) == 64
     assert trada_fetch.main("snapshot", source_obj=src) == 64
     assert not (research / "snapshots" / "vintage-1").exists()
+
+
+# --- PR #9 fix round 3: complete notice date and the JSON array separator (items 17, 20) --
+
+# The archived two-session Yahoo JSON for EEM 2008-10-28. The close array separates the two
+# sessions with a comma: "close":[19.299999237060547,23.34000015258789].
+EEM_YAHOO_JSON = '{"chart":{"result":[{"meta":{"currency":"USD","symbol":"EEM","exchangeName":"PCX","isCMEFuture":false,"fullExchangeName":"NYSEArca","instrumentType":"ETF","firstTradeDate":1050327000,"regularMarketTime":1797022800,"hasPrePostMarketData":true,"gmtoffset":-18000,"timezone":"EST","exchangeTimezoneName":"America/New_York","regularMarketPrice":57.3,"regularMarketChangePercent":0.526,"fulldayPrice":57.3,"fulldayChange":0.3,"fulldayChangePercent":0.526,"fiftyTwoWeekHigh":71.57,"fiftyTwoWeekLow":52.58,"regularMarketDayHigh":57.545,"regularMarketDayLow":56.8,"regularMarketVolume":31581735,"longName":"iShares MSCI Emerging Markets ETF","shortName":"iShares MSCI Emerging Index Fun","chartPreviousClose":19.82,"priceHint":2,"currentTradingPeriod":{"pre":{"timezone":"EST","start":1796979600,"end":1796999400,"gmtoffset":-18000},"regular":{"timezone":"EST","start":1796999400,"end":1797022800,"gmtoffset":-18000},"post":{"timezone":"EST","start":1797022800,"end":1797037200,"gmtoffset":-18000}},"dataGranularity":"1d","range":"","validRanges":["1d","5d","1mo","3mo","6mo","1y","2y","5y","10y","ytd","max"]},"timestamp":[1225114200,1225200600],"indicators":{"quote":[{"volume":[142877900,219283400],"close":[19.299999237060547,23.34000015258789],"low":[19.15999984741211,20.100000381469727],"open":[19.309999465942383,20.639999389648438],"high":[20.440000534057617,24.239999771118164]}],"adjclose":[{"adjclose":[13.235641479492188,16.00621223449707]}]}}],"error":null}}'
+
+
+@pytest.mark.parametrize("quoted,announced_on,accepted",
+                         [("1 July 2008, updated certain information", "2008-07-01", False),
+                          ("11 July 2008, updated certain information", "2008-07-11", True)])
+def test_supply_notice_date_must_be_complete_in_the_copy(tmp_path, quoted, announced_on, accepted):
+    # The supplement cover letter is dated 11 July 2008. A quotation starting at the second
+    # digit of the day cuts the date to 1 July 2008 and must refuse; the complete date
+    # supplies 2008-07-11 (item 17).
+    verified, errors = _eem_split_supply(tmp_path, quoted=quoted, announced_on=announced_on,
+                                         copy=EEM_SUPPLEMENT_LINE)
+    if accepted:
+        assert len(verified) == 1 and not errors
+    else:
+        assert not verified and errors
+
+
+def test_correct_fact_json_array_separator_is_accepted(tmp_path, monkeypatch, capsys):
+    # The comma in the archived close array separates two numbers; it is not part of the
+    # second number. Quoting the complete 23.34000015258789 with the FT cell as the second
+    # source supplies the 23.34 close (item 20).
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch, source_cls=_CentCorrectSource)
+    sha1 = _issuer_copy(research, EEM_YAHOO_JSON.encode())
+    sha2 = _issuer_copy(research, b"<td>23.34</td>")
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D("23.34")),
+                                corrected_close="23.34", sha1=sha1, sha2=sha2,
+                                quoted1="23.34000015258789", quoted2="23.34"))
+    assert trada_fetch.main("check", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    capsys.readouterr()
+    snap = research / "snapshots" / "vintage-1"
+    with (snap / "bars" / "SPY.csv").open(newline="") as h:
+        row = next(r for r in csv.DictReader(h) if r["date"] == CORRECT_DAY.isoformat())
+    assert D(row["close"]) == D("23.34")
+
+
+@pytest.mark.parametrize("quoted", ["23.34", "23.3400001525878"])
+def test_correct_fact_cut_inside_the_json_price_is_refused(tmp_path, monkeypatch, capsys, quoted):
+    # A quotation cut inside the archived price still refuses: the number continues in the
+    # copy just outside the quotation (item 20).
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch, source_cls=_CentCorrectSource)
+    sha1 = _issuer_copy(research, EEM_YAHOO_JSON.encode())
+    sha2 = _issuer_copy(research, b"<td>23.34</td>")
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D(quoted)),
+                                corrected_close=quoted, sha1=sha1, sha2=sha2,
+                                quoted1=quoted, quoted2="23.34"))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
+
+
+def test_correct_fact_thousands_separator_is_one_number():
+    # A thousands comma inside one number is part of it: 1,234.56 is the single number
+    # 1234.56. A quotation cut at that comma still refuses (item 20).
+    from trada.data.quality import _quotation_states_close
+    assert _quotation_states_close("1,234.56", D("1234.56"), "the close 1,234.56 end")
+    assert not _quotation_states_close("234.56", D("234.56"), "the close 1,234.56 end")
+    assert not _quotation_states_close("1", D("1"), "the close 1,234.56 end")
