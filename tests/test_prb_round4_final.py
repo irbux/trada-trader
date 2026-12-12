@@ -110,7 +110,10 @@ def _div_delivery(p, amount, notice, ex=date(2006, 2, 28)):
     base = "https://eodhd.com/api"
     for offset, symbol in enumerate(symbols):
         sym_start = SHV_INCEPTION if symbol == p.risk_free_proxy else START
-        days = CAL.sessions_between(sym_start, END)
+        # SHV's first trading session is 2007-01-11 (item 16); the vendor delivers no bar
+        # before it, though the fetch requests from the inception 2007-01-05.
+        delivery_start = date(2007, 1, 11) if symbol == p.risk_free_proxy else START
+        days = CAL.sessions_between(delivery_start, END)
         rows = []
         for t, day in enumerate(days):
             price = D(100) + D(t % 7) * D("0.5") + D(offset) * D("0.01")

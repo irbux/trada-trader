@@ -19,9 +19,13 @@ from trada.data.events import Dividend, Split, is_known_before_open
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
-# The risk-free proxy SHV inception (design B.1, A.9). Its reference coverage is
-# required from its first session, not from the 2005 traded-fund start (R-6).
+# The risk-free proxy SHV fund inception (design B.1, A.9). The fetch requests SHV from
+# this date and the cash-rate model uses rate 0 before it (R-6, A.9).
 SHV_INCEPTION = date(2007, 1, 5)
+# SHV's first trading session (addendum item 16). The required coverage starts here, not
+# at the inception: the vendor has no bar before the first session. A separate constant
+# from the inception, which the fetch request and the rate-0 convention still use.
+SHV_FIRST_SESSION = date(2007, 1, 11)
 # The registered broker fee document (A.4) lives on this host. A confirmation must not
 # use the fee document as price evidence, whatever the copy hash (B2). Only the host is
 # named here: the core package holds no URL and no network import. The full address is
@@ -31,8 +35,10 @@ RESOLUTION_KINDS = frozenset({
     "confirm_reported_value", "supply_missing_fact", "correct_fact",
     "document_halt", "document_termination",
 })
-# A confirmation can clear only a flag of check 3, never an error (item 7). The other
-# four registered kinds change data; PR B stops on them and applies none.
+# A confirmation can clear only a flag of check 3, never an error (item 7). PR B also
+# applies two data-changing kinds: supply_missing_fact fills one split notice (item 17)
+# and correct_fact corrects one close (item 20). document_halt and document_termination
+# stop the check; PR B applies neither.
 _CONFIRM_CLEARABLE = frozenset({3})
 
 
@@ -60,6 +66,20 @@ class Resolution:
     # The free-text independent_source carries the date, digest and explanation; no host
     # check reads it. A confirmation with no source_url is refused.
     source_url: str = ""
+    # A supply_missing_fact split notice (item 17) supplies only these fields. They are
+    # empty for every other kind. ``quoted`` is the passage that must occur in the saved
+    # copy. The notice date must be before the ex-date; check 11 then judges the row.
+    announced_on: str = ""
+    announcement_evidence_kind: str = ""
+    announcement_time: str = ""
+    quoted: str = ""
+    # A correct_fact close correction (item 20) supplies the corrected close and a
+    # second independent source on a different host. Empty for every other kind. The
+    # first source uses source_url / independent_source / quoted above.
+    corrected_close: str = ""
+    source_url_2: str = ""
+    independent_source_2: str = ""
+    quoted_2: str = ""
 
     def valid(self) -> bool:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
@@ -126,6 +146,117 @@ def _confirm_kind(issue: "QualityIssue") -> str | None:
     return None
 
 
+_MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July",
+                "August", "September", "October", "November", "December")
+
+
+def _stated_dates(text: str) -> set[date]:
+    """The calendar dates a passage states, in the forms the issuer documents use:
+    ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. Invalid dates are skipped."""
+    import re
+    months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
+    month = "(?:" + "|".join(_MONTH_NAMES) + ")"
+    out: set[date] = set()
+
+    def add(y, m, d):
+        try:
+            out.add(date(int(y), int(m), int(d)))
+        except ValueError:
+            pass
+
+    for y, m, d in re.findall(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text):
+        add(y, m, d)
+    for mo, d, y in re.findall(rf"\b({month})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", text):
+        add(y, months[mo], d)
+    for d, mo, y in re.findall(rf"\b(\d{{1,2}})\s+({month})\s+(\d{{4}})\b", text):
+        add(y, months[mo], d)
+    for m, d, y in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
+        add(y, m, d)
+    return out
+
+
+# A notice time must be US Eastern to compare with the exchange close (item 17). These
+# markers identify Eastern; a time marked with any other zone is not the exchange's time.
+_EASTERN_ZONES = ("et", "est", "edt", "eastern")
+_OTHER_ZONES = ("pt", "pst", "pdt", "ct", "cst", "cdt", "mt", "mst", "mdt", "utc", "gmt")
+
+
+def _quotation_notice_times(quoted: str) -> set:
+    """The US Eastern clock times the quotation states (item 17). AM/PM is resolved
+    ('4:30 PM' is 16:30). A time needs an Eastern zone indication, attached to it or
+    stated elsewhere in the quotation; a time in another zone, or with no zone
+    indication, is not a stated Eastern time. The caller refuses 0 or 2+ times and never
+    reads a time from the rest of the saved copy."""
+    import re
+    from datetime import time
+    zones = "|".join(sorted(_EASTERN_ZONES + _OTHER_ZONES, key=len, reverse=True))
+    pattern = (r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?"
+               r"(?:\s*([ap])\.?\s*m\.?)?"
+               r"(?:\s*(" + zones + r"))?\b")
+    eastern_document = any(re.search(rf"\b{z}\b", quoted, re.IGNORECASE) for z in _EASTERN_ZONES)
+    out = set()
+    for h, minute, second, ap, zone in re.findall(pattern, quoted, re.IGNORECASE):
+        hour = int(h)
+        if ap and ap.lower() == "p" and hour < 12:
+            hour += 12
+        elif ap and ap.lower() == "a" and hour == 12:
+            hour = 0
+        z = zone.lower() if zone else ""
+        if z in _OTHER_ZONES:
+            continue
+        if not z and not eastern_document:
+            continue
+        try:
+            out.add(time(hour, int(minute), int(second) if second else 0))
+        except ValueError:
+            continue
+    return out
+
+
+def _quotation_states_close(quoted: str, close: Decimal, text: str) -> bool:
+    """True when the quotation states exactly one complete number equal to the entered
+    close to the cent, and that number does not continue in the saved copy just outside
+    the quotation (item 20). A date is not a price number. A prefix of a longer number is
+    not the close: the characters before and after the number in the copy must not extend
+    it (no digit, and no '.' or ',' joined to a digit). Sentence punctuation after the
+    number (a final '.' or ',' not followed by a digit) is allowed. The caller refuses a
+    quotation with 0 or 2+ numbers."""
+    import re
+    from decimal import InvalidOperation, ROUND_HALF_UP
+    cent = Decimal("0.01")
+    try:
+        target = close.quantize(cent, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
+    numbers = [m for m in re.finditer(
+        r"\b\d{4}-\d{1,2}-\d{1,2}\b|(?<![\d.])\d+(?:\.\d+)?(?!\d|\.\d)", quoted)
+        if "-" not in m.group(0)]
+    if len(numbers) != 1:
+        return False
+    match = numbers[0]
+    try:
+        value = Decimal(match.group(0)).quantize(cent, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
+    if value != target:
+        return False
+    i, j = match.span()
+    start = 0
+    while True:
+        k = text.find(quoted, start)
+        if k < 0:
+            break
+        after, before = k + j, k + i - 1
+        if after < len(text) and (text[after].isdigit() or (
+                text[after] in ".," and after + 1 < len(text) and text[after + 1].isdigit())):
+            return False
+        if before >= 0 and (text[before].isdigit() or (
+                text[before] in ".," and before - 1 >= 0 and text[before - 1].isdigit())):
+            return False
+        start = k + 1
+    return True
+
+
 def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff,
                          vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
                          source_url_validator):
@@ -147,6 +278,8 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
     verified: list = []
     errors: list[str] = []
     for res in resolutions:
+        if res.kind in ("supply_missing_fact", "correct_fact"):
+            continue  # handled by verify_supplied_notices / verify_correct_facts (items 17, 20)
         if res.kind != "confirm_reported_value":
             errors.append(f"resolution {res.record_digest}: kind {res.kind!r} is not applied in PR B")
             continue
@@ -191,6 +324,253 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
                 continue
         verified.append(res)
     return tuple(verified), errors
+
+
+def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cutoff,
+                            vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
+                            source_url_validator):
+    """Verify ``supply_missing_fact`` split notices (item 17). Return (verified, errors).
+
+    Each applies only to the empty notice date of one split row that check 11 flags as not
+    known before the open of its ex-date, identified by the symbol-aware affected-record
+    digest. It supplies ``announced_on`` and the evidence kind (``date_only``, or
+    ``date_time`` with a time) and nothing else: ex-date, ratio and settlement fields stay
+    as delivered. It needs the registered fields, a structured ``source_url`` through the
+    shared validator, a saved copy under acceptance/ with its SHA-256 and a quotation that
+    occurs in the copy, a real retrieval date, and a reviewer who is not the author. The
+    notice date must be before the ex-date. The replacement digest is the content digest
+    of the completed event row. Any other use stops the check. The caller applies the
+    verified notices and check 11 then judges the completed row (A.8 known-terms rule)."""
+    from dataclasses import replace
+    from datetime import time
+    from pathlib import Path
+    from trada.data.cache import event_content_digest, events_to_rows
+    from trada.data.events import EVIDENCE_KINDS
+    issues = {i.record_digest: i for i in report.issues
+              if i.check == 11 and i.detail.startswith("split not known")}
+    verified: list = []
+    errors: list[str] = []
+    for res in resolutions:
+        if res.kind != "supply_missing_fact":
+            continue
+        issue = issues.get(res.record_digest)
+        if issue is None:
+            errors.append(f"resolution {res.record_digest}: no matching split-notice issue (check 11)")
+            continue
+        if not res.valid():
+            errors.append(f"resolution {res.record_digest}: the supply is incomplete")
+            continue
+        if issue.day is None or issue.day > cutoff:
+            errors.append(f"resolution {res.record_digest}: a session after the cutoff")
+            continue
+        flagged_row = (issue.inputs or {}).get("event")
+        # The event row omits the symbol, so equal split terms across funds must not
+        # match another fund's row: search only the flagged symbol's splits (item 17).
+        matches = [(issue.symbol, sp) for sp in history.splits.get(issue.symbol, ())
+                   if flagged_row is not None and events_to_rows((), (sp,), ())[0] == flagged_row]
+        if not matches:
+            errors.append(f"resolution {res.record_digest}: the flagged split row is not in the history")
+            continue
+        symbol, split = matches[0]
+        if split.announced_on is not None:
+            errors.append(f"resolution {res.record_digest}: the split already has a notice date")
+            continue
+        try:
+            announced_on = date.fromisoformat(res.announced_on)
+        except ValueError:
+            errors.append(f"resolution {res.record_digest}: announced_on is not a real ISO date")
+            continue
+        kind = res.announcement_evidence_kind
+        if kind not in EVIDENCE_KINDS:
+            errors.append(f"resolution {res.record_digest}: announcement_evidence_kind must be date_only or date_time")
+            continue
+        announced_at = None
+        if kind == "date_time":
+            try:
+                announced_at = time.fromisoformat(res.announcement_time)
+            except ValueError:
+                errors.append(f"resolution {res.record_digest}: announcement_time is not a real time")
+                continue
+        elif res.announcement_time:
+            errors.append(f"resolution {res.record_digest}: a date_only notice carries no time")
+            continue
+        if announced_on >= split.ex_date:
+            errors.append(f"resolution {res.record_digest}: the notice date is on or after the ex-date")
+            continue
+        try:
+            info = verify_issuer_evidence(res.source_url, res.independent_source, acceptance_dir,
+                                          vendor_hosts=vendor_hosts, fee_sha256=fee_sha256,
+                                          source_url_validator=source_url_validator)
+        except CorrectionError as exc:
+            errors.append(f"resolution {res.record_digest}: {exc}")
+            continue
+        copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
+        text = copy.read_text("utf-8")
+        if not res.quoted or res.quoted not in text:
+            errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
+            continue
+        # One fact per quotation (item 17): the quotation must state exactly one date,
+        # the supplied notice date. A date_time notice needs exactly one US Eastern time
+        # in the quotation itself; no time is read from the rest of the copy. A date-only
+        # document gives date_only and no time; check 11 then judges the row by A.8.
+        dates = _stated_dates(res.quoted)
+        if len(dates) != 1:
+            errors.append(f"resolution {res.record_digest}: the quotation must state exactly one date (it states {len(dates)})")
+            continue
+        if announced_on not in dates:
+            errors.append(f"resolution {res.record_digest}: the quotation does not state the notice date {announced_on.isoformat()}")
+            continue
+        if kind == "date_time":
+            times = _quotation_notice_times(res.quoted)
+            if len(times) != 1 or announced_at not in times:
+                errors.append(f"resolution {res.record_digest}: the quotation must state exactly one US Eastern notice time {res.announcement_time}")
+                continue
+        completed = replace(split, announced_on=announced_on, evidence_kind=kind, announced_at=announced_at)
+        completed_row = events_to_rows((), (completed,), ())[0]
+        if event_content_digest([completed_row]) != res.replacement_digest:
+            errors.append(f"resolution {res.record_digest}: replacement digest differs from the completed event row")
+            continue
+        verified.append((res, symbol, completed))
+    return tuple(verified), errors
+
+
+def apply_supplies(history, verified_supplies):
+    """Return a new History with each verified split notice filled in (item 17). Only the
+    notice fields change; ex-date, ratio and settlement fields stay as delivered."""
+    from dataclasses import replace
+    from trada.data.cache import events_to_rows
+    if not verified_supplies:
+        return history
+    splits = {s: tuple(history.splits.get(s, ())) for s in history.symbols}
+    for _res, symbol, completed in verified_supplies:
+        delivered = replace(completed, announced_on=None, evidence_kind=None, announced_at=None)
+        delivered_row = events_to_rows((), (delivered,), ())[0]
+        rows = list(splits.get(symbol, ()))
+        for idx, sp in enumerate(rows):
+            if events_to_rows((), (sp,), ())[0] == delivered_row:
+                rows[idx] = completed
+                break
+        splits[symbol] = tuple(rows)
+    return History(calendar=history.calendar, start=history.start, bars=history.bars,
+                   dividends=history.dividends, splits=splits, terminations=history.terminations)
+
+
+def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff,
+                         vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
+                         source_url_validator):
+    """Verify ``correct_fact`` close corrections (item 20). Return (verified, errors).
+
+    Each applies only to the ``close`` of one regular bar that carries a check-3
+    large-move flag, identified by the symbol-aware affected-record digest. It needs two
+    independent sources on different hosts, each with a structured ``source_url`` through
+    the shared validator, a saved copy under acceptance/ with its SHA-256, a quotation
+    that occurs in the copy and contains the corrected close, and a real retrieval date.
+    Both sources must give the same corrected close to the cent. The corrected close must
+    lie within the bar's low and high. It changes no other field. The replacement digest
+    is the content digest of the corrected bar. Reviewer is not the author. The caller
+    applies the correction, re-runs every check on the corrected rows, and the corrected
+    bar counts as confirmed for check 3. Any other use of ``correct_fact`` stops the
+    check."""
+    from dataclasses import replace
+    from decimal import Decimal, InvalidOperation
+    from pathlib import Path
+    from trada.data.cache import bar_to_row, bar_content_digest
+    flags = {i.record_digest: i for i in report.issues
+             if i.is_flag and i.check == 3 and i.detail.startswith("close-to-close change")}
+    verified: list = []
+    errors: list[str] = []
+    for res in resolutions:
+        if res.kind != "correct_fact":
+            continue
+        issue = flags.get(res.record_digest)
+        if issue is None:
+            errors.append(f"resolution {res.record_digest}: no matching check-3 large-move flag")
+            continue
+        if not res.valid():
+            errors.append(f"resolution {res.record_digest}: the correction is incomplete")
+            continue
+        if issue.day is None or issue.day > cutoff:
+            errors.append(f"resolution {res.record_digest}: a session after the cutoff")
+            continue
+        bar = history.bar_on(issue.symbol, issue.day)
+        if bar is None or bar.bar_class != "regular" or bar.close is None:
+            errors.append(f"resolution {res.record_digest}: the flagged record is not a regular bar")
+            continue
+        try:
+            new_close = Decimal(res.corrected_close)
+        except (InvalidOperation, ValueError):
+            errors.append(f"resolution {res.record_digest}: corrected_close is not a decimal")
+            continue
+        if not new_close.is_finite() or new_close <= ZERO:
+            errors.append(f"resolution {res.record_digest}: the corrected close must be positive")
+            continue
+        if bar.low is None or bar.high is None or not (bar.low <= new_close <= bar.high):
+            errors.append(f"resolution {res.record_digest}: the corrected close is outside the bar's low and high")
+            continue
+        sources: list[dict] = []
+        ok = True
+        for url, ref, quoted in ((res.source_url, res.independent_source, res.quoted),
+                                 (res.source_url_2, res.independent_source_2, res.quoted_2)):
+            try:
+                info = verify_issuer_evidence(url, ref, acceptance_dir, vendor_hosts=vendor_hosts,
+                                              fee_sha256=fee_sha256,
+                                              source_url_validator=source_url_validator)
+                host = source_url_validator(url, vendor_hosts=vendor_hosts, fee_host=FEE_DOCUMENT_HOST)
+            except CorrectionError as exc:
+                errors.append(f"resolution {res.record_digest}: {exc}")
+                ok = False
+                break
+            copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
+            text = copy.read_text("utf-8")
+            if not quoted or quoted not in text:
+                errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
+                ok = False
+                break
+            if not _quotation_states_close(quoted, new_close, text):
+                errors.append(f"resolution {res.record_digest}: the quotation does not state the corrected close to the cent")
+                ok = False
+                break
+            sources.append({"source_url": url, "host": host, "sha256": info["sha256"]})
+        if not ok:
+            continue
+        if len(sources) != 2 or sources[0]["host"] == sources[1]["host"]:
+            errors.append(f"resolution {res.record_digest}: two independent sources on different hosts are required")
+            continue
+        corrected = replace(bar, close=new_close)
+        if bar_content_digest([bar_to_row(corrected)]) != res.replacement_digest:
+            errors.append(f"resolution {res.record_digest}: replacement digest differs from the corrected bar")
+            continue
+        verified.append((res, issue.symbol, issue.day, corrected, bar.close, new_close, tuple(sources)))
+    return tuple(verified), errors
+
+
+def apply_corrections(history, verified_corrections):
+    """Return a new History with each verified close correction applied (item 20). Only
+    the close changes; every other bar field and all events stay as delivered."""
+    if not verified_corrections:
+        return history
+    bars = {s: tuple(history.bars_of(s)) for s in history.symbols}
+    for _res, symbol, day, corrected, _old, _new, _sources in verified_corrections:
+        rows = list(bars.get(symbol, ()))
+        for idx, b in enumerate(rows):
+            if b.day == day:
+                rows[idx] = corrected
+                break
+        bars[symbol] = tuple(rows)
+    return History(calendar=history.calendar, start=history.start, bars=bars,
+                   dividends=history.dividends, splits=history.splits, terminations=history.terminations)
+
+
+def confirmed_correction_issues(unresolved, corrected_bars):
+    """The corrected bar counts as confirmed for check 3 (item 20): drop its large-move
+    flag from the unresolved issues. ``corrected_bars`` is an iterable of (symbol, day)
+    pairs. Any other issue the corrected rows raise stays."""
+    corrected_bars = set(corrected_bars)
+    if not corrected_bars:
+        return tuple(unresolved)
+    return tuple(i for i in unresolved
+                 if not (i.check == 3 and i.detail.startswith("close-to-close change")
+                         and (i.symbol, i.day) in corrected_bars))
 
 
 @dataclass(frozen=True)
@@ -485,23 +865,30 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
         _check_events(symbol, divs, spl, thresholds, issues)
         _check_adjustment(symbol, bars, divs, spl, thresholds, issues)
         if notice_check:
+            from trada.data.cache import events_to_rows
             for split in spl:
                 if split.ex_date > required_end:
                     continue
                 d = history.calendar.session_before(split.ex_date)
                 if d is None:
                     continue
+                # The affected record is the exact split row (item 17): the inputs bind
+                # the symbol-aware record digest to one row, so two splits on one ex-date
+                # are distinct observations.
+                event_row = events_to_rows((), (split,), ())[0]
                 # Use the actual exchange close of the decision session, early closes
                 # included, exactly as the engine does (review 8 / SME 9).
                 if not is_known_before_open(split.announced_on, split.evidence_kind, d,
                                             split.announced_at, history.calendar.close_time(d)):
                     issues.append(_issue(11, symbol, split.ex_date,
-                                         "split not known before the open of its ex-date", is_flag=False))
+                                         "split not known before the open of its ex-date", is_flag=False,
+                                         inputs={"event": event_row}))
                 # A documented settlement with no notice date stops the engine (Q-A).
                 # PR B has no correction to supply it, so it stops the snapshot (item 15).
                 if split.has_documented_settlement and split.cash_in_lieu_announced_on is None:
                     issues.append(_issue(11, symbol, split.ex_date,
-                                         "cash-in-lieu settlement has no notice date", is_flag=False))
+                                         "cash-in-lieu settlement has no notice date", is_flag=False,
+                                         inputs={"event": event_row}))
             for div in divs:
                 if div.ex_date > required_end:
                     continue

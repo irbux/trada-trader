@@ -249,8 +249,9 @@ class _SyntheticSource:
         from trada.data.synthetic import build_synthetic_history
         self.risk_free = prereg.risk_free_proxy
         # A literal historical date, not a new module constant, so the fixture also loads
-        # against an older head (review 14). SHV's first session is 2007-01-05.
-        self.shv_start = date(2007, 1, 5)
+        # against an older head (review 14). SHV's first trading session is 2007-01-11
+        # (item 16); the fetch still requests from the inception 2007-01-05.
+        self.shv_start = date(2007, 1, 11)
         symbols = list(prereg.symbols)
         if self.risk_free and self.risk_free not in symbols:
             symbols = symbols + [self.risk_free]
