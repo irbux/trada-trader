@@ -44,12 +44,12 @@ new trial.
 base-trend-001 has 0 real-data runs and 0 accepted vintages. No result selected any
 value of base-trend-002.
 
-The old research ledger records the attempts. Its head hash is `OWNER-LEDGER-HEAD`.
-This is a placeholder. The owner gives the value, and a later commit replaces it
-before the approval.
+The old research ledger records the attempts. It holds 2 records. Its head hash is
+`sha256:0db0ea519dfe22455d0ce9b7f7da2dc30c4db0af4100c626cccf28961746e611`.
+The owner printed this value with `trada research verify` on 2026-12-12.
 
-Read the head hash with this command, with `TRADA_RESEARCH_DIR` set to the old
-research folder:
+The owner read the head hash with this command, with `TRADA_RESEARCH_DIR` set to the
+old research folder:
 
 ```
 trada research verify
@@ -160,7 +160,8 @@ the item 20 evidence rules. An unresolved flag blocks acceptance.
 
 - The saved copies are current pages. They can change after retrieval. The SHA-256
   values bind the exact bytes read on 2026-12-11.
-- The head hash of the old ledger is a placeholder until the owner gives the value.
+- The implementer did not read the old research folder. The head hash and the record
+  count are the values that the owner printed on 2026-12-12.
 - No backtest ran under base-trend-002. No strategy or fund performance result was
   read for this registration.
 - The 44 flagged train-1 fields still need an independent reviewer and the binding
