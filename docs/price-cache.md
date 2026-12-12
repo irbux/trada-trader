@@ -70,6 +70,11 @@ large move, a large dividend or repeated equal closes); it changes no data.
 `correct_fact` corrects the close of one flagged regular bar (below). Any other
 resolution kind (`document_halt`, `document_termination`) stops the check.
 
+The examples in this section use the schema-7 form of base-trend-001: the public
+entry holds `quoted`, `quoted_2` and `corrected_close`. A schema-8 registration
+(base-trend-002) refuses these keys. Its entries name a private quotation file in
+`quotation_sha256`; see "Base-trend-002 (schema 8): private quotation files" below.
+
 A confirmation must carry a structured `source_url` field: exactly one issuer HTTPS
 URL and no other text. The host check reads only this field; it never reads the free
 text for hosts. It refuses the data vendor host (and every subdomain) and the
@@ -103,7 +108,7 @@ digest of the completed event row (the notice filled in). The snapshot applies i
 same process, stores the completed row and lists it in the acceptance report; the guarded
 run reads only the snapshot. Check 11 then judges the completed row with the known-terms
 rule: a date-only notice on the decision session is still not known before the next open.
-Any other use of `supply_missing_fact` stops the check. Example with placeholder values:
+Any other use of `supply_missing_fact` stops the check. Schema-7 example with placeholder values:
 
 ```toml
 [[entry]]
@@ -136,7 +141,7 @@ process, runs every check on the corrected rows, stores the corrected bar and li
 correction (old value, new value, both sources) in the acceptance report. Because two
 independent sources agree, the corrected bar counts as confirmed for check 3; any other
 issue the corrected rows raise needs its own resolution. The guarded run reads only the
-snapshot. Any other use of `correct_fact` stops the check. Example with placeholder values:
+snapshot. Any other use of `correct_fact` stops the check. Schema-7 example with placeholder values:
 
 ```toml
 [[entry]]
@@ -204,6 +209,35 @@ acceptance report has schema `trada/acceptance/3`, with the blocks `fixed_close`
 `second_source_check` and `reference_counts`. The quotations and prices of the check-12
 entries and of the split notices are in private files `<research>/acceptance/<sha>.json`
 (schema `trada/quotation/1`). The public entry names its file in `quotation_sha256`.
+
+### Base-trend-002 (schema 8): private quotation files
+
+A schema-8 entry holds no quotation and no price. It names 1 private file
+`<research>/acceptance/<sha256>.json` in `quotation_sha256`. Placeholder example of a
+check-12 confirmation file:
+
+```json
+{"schema": "trada/quotation/1",
+ "finding_digest": "sha256:<64 hex digits of the raw check-12 finding>",
+ "field": "close",
+ "quotations": [{"copy_sha256": "<64 hex digits of the saved copy>",
+                 "quoted": "<the number as the copy states it>",
+                 "cell": {"kind": "column_header", "label": "Close"}}],
+ "attestation": {"reviewer": "<reviewer name>", "field": "close",
+                 "share_basis": "<the share basis>", "share_multiplier": "1"}}
+```
+
+- The cell record is `column_header` or `key` with a `label`, or `filing` with a
+  `heading` and a `period`. The record must occur in the saved copy and name the field.
+- A correction file holds 2 quotations and a `replacement` value in cents. Prices are
+  compared to the cent with 1 rule: half-up.
+- A split-notice file holds `"field": "split_notice_date"` and
+  `"notice": {"copy_sha256": ..., "heading": ..., "quoted": ...}`. The heading and the
+  quotation are checked as 1 passage: it must state exactly 1 date, name the notice, and
+  name no other document (such as a prospectus) and no other event date (such as a
+  record date).
+- A check-12 entry names the raw finding digest. A refused preview prints the raw digests
+  of each check-12 finding that remains, also after a correction of the other field.
 
 Do the acceptance in this order (draft 1.5, steps 6 to 8):
 
