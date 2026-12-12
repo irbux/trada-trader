@@ -144,6 +144,68 @@ def _confirm_kind(issue: "QualityIssue") -> str | None:
     return None
 
 
+_MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July",
+                "August", "September", "October", "November", "December")
+
+
+def _stated_dates(text: str) -> set[date]:
+    """The calendar dates a passage states, in the forms the issuer documents use:
+    ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. Invalid dates are skipped."""
+    import re
+    months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
+    month = "(?:" + "|".join(_MONTH_NAMES) + ")"
+    out: set[date] = set()
+
+    def add(y, m, d):
+        try:
+            out.add(date(int(y), int(m), int(d)))
+        except ValueError:
+            pass
+
+    for y, m, d in re.findall(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text):
+        add(y, m, d)
+    for mo, d, y in re.findall(rf"\b({month})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", text):
+        add(y, months[mo], d)
+    for d, mo, y in re.findall(rf"\b(\d{{1,2}})\s+({month})\s+(\d{{4}})\b", text):
+        add(y, months[mo], d)
+    for m, d, y in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
+        add(y, m, d)
+    return out
+
+
+def _stated_times(text: str) -> set:
+    """The clock times a document states, as HH:MM or HH:MM:SS."""
+    import re
+    from datetime import time
+    out = set()
+    for h, m, s in re.findall(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", text):
+        try:
+            out.add(time(int(h), int(m), int(s) if s else 0))
+        except ValueError:
+            continue
+    return out
+
+
+def _quotation_states_close(quoted: str, close: Decimal) -> bool:
+    """True when the quotation states the close as a complete number equal to the
+    entered close to the cent. A prefix of a longer number is not the close (item 20)."""
+    import re
+    from decimal import InvalidOperation, ROUND_HALF_UP
+    cent = Decimal("0.01")
+    try:
+        target = close.quantize(cent, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
+    for token in re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", quoted):
+        try:
+            value = Decimal(token).quantize(cent, rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            continue
+        if value == target:
+            return True
+    return False
+
+
 def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff,
                          vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
                          source_url_validator):
@@ -251,8 +313,9 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
             errors.append(f"resolution {res.record_digest}: a session after the cutoff")
             continue
         flagged_row = (issue.inputs or {}).get("event")
-        matches = [(s, sp) for s in history.symbols
-                   for sp in history.splits.get(s, ())
+        # The event row omits the symbol, so equal split terms across funds must not
+        # match another fund's row: search only the flagged symbol's splits (item 17).
+        matches = [(issue.symbol, sp) for sp in history.splits.get(issue.symbol, ())
                    if flagged_row is not None and events_to_rows((), (sp,), ())[0] == flagged_row]
         if not matches:
             errors.append(f"resolution {res.record_digest}: the flagged split row is not in the history")
@@ -291,8 +354,18 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
             errors.append(f"resolution {res.record_digest}: {exc}")
             continue
         copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
-        if not res.quoted or res.quoted not in copy.read_text("utf-8"):
+        text = copy.read_text("utf-8")
+        if not res.quoted or res.quoted not in text:
             errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
+            continue
+        # The quotation must state the supplied notice date, and a date_time notice
+        # needs the saved copy to state its time (item 17). A date-only document gives
+        # date_only and no time; check 11 then judges the completed row by A.8.
+        if announced_on not in _stated_dates(res.quoted):
+            errors.append(f"resolution {res.record_digest}: the quotation does not state the notice date {announced_on.isoformat()}")
+            continue
+        if kind == "date_time" and announced_at not in _stated_times(text):
+            errors.append(f"resolution {res.record_digest}: the saved copy does not state the notice time {res.announcement_time}")
             continue
         completed = replace(split, announced_on=announced_on, evidence_kind=kind, announced_at=announced_at)
         completed_row = events_to_rows((), (completed,), ())[0]
@@ -343,7 +416,6 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
     from dataclasses import replace
     from decimal import Decimal, InvalidOperation
     from pathlib import Path
-    from trada.canonical import decimal_str
     from trada.data.cache import bar_to_row, bar_content_digest
     flags = {i.record_digest: i for i in report.issues
              if i.is_flag and i.check == 3 and i.detail.startswith("close-to-close change")}
@@ -396,8 +468,8 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
                 errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
                 ok = False
                 break
-            if decimal_str(new_close) not in quoted:
-                errors.append(f"resolution {res.record_digest}: the quotation does not contain the corrected close")
+            if not _quotation_states_close(quoted, new_close):
+                errors.append(f"resolution {res.record_digest}: the quotation does not state the corrected close to the cent")
                 ok = False
                 break
             sources.append({"source_url": url, "host": host, "sha256": info["sha256"]})

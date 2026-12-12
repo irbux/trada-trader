@@ -94,11 +94,15 @@ def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
         "confirmations": [{"record_digest": r.record_digest, "kind": r.kind}
                           for r in confirmations],
         # The applied split notices (item 17). The guard binds each resolutions-file
-        # supply to this list, so an unapplied supply cannot enter a guarded run.
+        # supply to this list, so an unapplied supply cannot enter a guarded run. The
+        # evidence kind and time let the reviewer check the A.8 cutoff.
         "supplies": [{"record_digest": r.record_digest, "kind": r.kind,
                       "replacement_digest": r.replacement_digest, "symbol": symbol,
                       "ex_date": completed.ex_date.isoformat(),
-                      "announced_on": completed.announced_on.isoformat()}
+                      "announced_on": completed.announced_on.isoformat(),
+                      "announcement_evidence_kind": completed.evidence_kind,
+                      "announcement_time": completed.announced_at.isoformat()
+                      if completed.announced_at is not None else ""}
                      for r, symbol, completed in supplies],
         # The applied close corrections (item 20): old value, new value and both sources.
         "corrections": [{"record_digest": r.record_digest, "kind": r.kind,

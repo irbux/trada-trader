@@ -98,10 +98,17 @@ def _supply_toml(record_digest, replacement_digest, *, announced_on, independent
 
 def _good_supply(repo, research, issue, split, *, announced_on=NOTICE, kind="date_only",
                  notice_time="", reviewer="qa", author="irbux", source_url=None,
-                 quoted="issuer announces the split", record_digest=None,
-                 replacement_digest=None, entry_kind="supply_missing_fact"):
+                 quoted=None, record_digest=None, replacement_digest=None,
+                 entry_kind="supply_missing_fact"):
     from datetime import time
-    sha = _issuer_copy(research, b"issuer announces the split on 2006-05-01")
+    # The saved copy and the quotation state the supplied notice date, and the time
+    # when the kind is date_time (item 17: the evidence must support both).
+    statement = f"issuer announces the split on {announced_on.isoformat()}"
+    if kind == "date_time" and notice_time:
+        statement += f" at {notice_time}"
+    sha = _issuer_copy(research, statement.encode())
+    if quoted is None:
+        quoted = statement
     repd = replacement_digest if replacement_digest is not None else _completed_digest(
         split, announced_on=announced_on, kind=kind,
         notice_time=time.fromisoformat(notice_time) if notice_time else None)
@@ -290,9 +297,32 @@ class _CorrectSource(_SyntheticSource):
         return tuple(out)
 
 
-def _setup_correct(tmp_path, monkeypatch):
+class _CentCorrectSource(_SyntheticSource):
+    """SPY trades near 19.30 around CORRECT_DAY, which carries the delivered close 24.24
+    (a check-3 large move) with low 20.10 and high 24.24: the EEM 2008-10-28 shape. A
+    corrected close of 23.34 lies within the range and within a fifth of both neighbors,
+    so after the correction only the corrected bar's own flag remains (confirmed)."""
+
+    def fetch_bars(self, symbol, start, end):
+        bars = super().fetch_bars(symbol, start, end)
+        if symbol != "SPY":
+            return bars
+        prior = next(b.close for b in bars if b.day == date(2006, 1, 9))
+        scale = D("19.30") / prior
+        out = []
+        for b in bars:
+            if b.day == CORRECT_DAY:
+                out.append(regular_bar(b.day, D("20.64"), D("24.24"), D("20.10"), D("24.24"),
+                                       b.volume, D("24.24")))
+            else:
+                out.append(regular_bar(b.day, b.open * scale, b.high * scale, b.low * scale,
+                                       b.close * scale, b.volume, b.vendor_adj_close * scale))
+        return tuple(out)
+
+
+def _setup_correct(tmp_path, monkeypatch, *, source_cls=_CorrectSource):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
-    src = _CorrectSource(p)
+    src = source_cls(p)
     assert trada_fetch.main("bars", source_obj=src) == 0
     prereg_dir = Path(os.environ["TRADA_PREREG_DIR"])
     cache = Path(os.environ["TRADA_CACHE_DIR"])
@@ -416,3 +446,201 @@ def test_correct_fact_engine_reads_only_the_corrected_snapshot(tmp_path, monkeyp
     code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
     assert code == 0, (code, o, e)
     assert books
+
+
+# --- PR #9 fix round 1: the evidence must state the notice date, time and close -------
+
+@pytest.mark.parametrize("entered", ["23", "23.3"])
+def test_correct_fact_prefix_of_the_quoted_close_is_refused(tmp_path, monkeypatch, capsys, entered):
+    # Both copies give the full close 23.34. A prefix of it is not the close: read the
+    # complete number from each quotation and compare it to the cent (item 20).
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch, source_cls=_CentCorrectSource)
+    sha1, sha2 = _two_copies(research, "23.34")
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D(entered)),
+                                corrected_close=entered, sha1=sha1, sha2=sha2,
+                                quoted1="the close 23.34", quoted2="the close 23.34"))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
+
+
+def test_correct_fact_sources_disagree_to_the_cent_is_refused(tmp_path, monkeypatch, capsys):
+    # The two copies give 111.51 and 111.59. The entered 111.5 is a prefix of both, but
+    # neither source gives the entered close to the cent (item 20).
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch)
+    sha1 = _issuer_copy(research, b"issuer one reports the close 111.51 on 2006-01-10")
+    sha2 = _issuer_copy(research, b"issuer two reports the close 111.59 on 2006-01-10")
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D("111.5")),
+                                corrected_close="111.5", sha1=sha1, sha2=sha2,
+                                quoted1="the close 111.51", quoted2="the close 111.59"))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
+
+
+def test_correct_fact_exact_close_in_both_sources_is_accepted(tmp_path, monkeypatch, capsys):
+    # The control: both copies give exactly 23.34 and the entry supplies 23.34.
+    repo, research, src, p, flag, bar = _setup_correct(tmp_path, monkeypatch, source_cls=_CentCorrectSource)
+    sha1, sha2 = _two_copies(research, "23.34")
+    _append(repo, _correct_toml(flag.record_digest, _corrected_digest(bar, D("23.34")),
+                                corrected_close="23.34", sha1=sha1, sha2=sha2))
+    assert trada_fetch.main("check", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    capsys.readouterr()
+    snap = research / "snapshots" / "vintage-1"
+    with (snap / "bars" / "SPY.csv").open(newline="") as h:
+        row = next(r for r in csv.DictReader(h) if r["date"] == CORRECT_DAY.isoformat())
+    assert D(row["close"]) == D("23.34")
+
+
+@pytest.mark.parametrize("document", ["no_time", "other_time"])
+def test_supply_time_needs_the_document_time(tmp_path, monkeypatch, capsys, document):
+    # A date-only document gives date_only and no time. An entered 15:00 is refused
+    # unless the saved copy states that time (item 17).
+    from datetime import time
+    repo, research, src, p, issue, split = _setup_split(tmp_path, monkeypatch)
+    statement = f"issuer announces the split on {NOTICE.isoformat()}"
+    if document == "other_time":
+        statement += " at 16:30"
+    sha = _issuer_copy(research, statement.encode())
+    repd = _completed_digest(split, announced_on=NOTICE, kind="date_time", notice_time=time(15, 0))
+    _append(repo, _supply_toml(issue.record_digest, repd, announced_on=NOTICE.isoformat(),
+                               kind="date_time", notice_time="15:00:00",
+                               independent_source=f"https://issuer.example/notice 2026-12-08 sha256:{sha}",
+                               quoted=statement))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
+
+
+@pytest.mark.parametrize("quotation", ["iso_other_day", "month_name_other_day", "no_date"])
+def test_supply_date_must_match_the_quotation(tmp_path, monkeypatch, capsys, quotation):
+    # The supplied notice date must equal the date the quotation states (item 17).
+    repo, research, src, p, issue, split = _setup_split(tmp_path, monkeypatch)
+    if quotation == "iso_other_day":
+        statement = "issuer announces the split on 2006-05-02"
+    elif quotation == "month_name_other_day":
+        statement = "issuer announces the split on May 2, 2006"
+    else:
+        statement = "issuer announces the split"
+    sha = _issuer_copy(research, statement.encode())
+    _append(repo, _supply_toml(issue.record_digest, _completed_digest(split),
+                               announced_on=NOTICE.isoformat(),
+                               independent_source=f"https://issuer.example/notice 2026-12-08 sha256:{sha}",
+                               quoted=statement))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 64
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    assert not (research / "snapshots" / "vintage-1").exists()
+
+
+def test_supply_notice_date_must_equal_the_quoted_july_11(tmp_path):
+    # The archived EEM supplement is dated July 11, 2008. An entered 2008-07-10 notice
+    # with a quotation naming July 11 has no evidence for its date (item 17).
+    from datetime import time
+    from trada.data.bars import History
+    from trada.data.events import Split
+    from trada.data.quality import Resolution, run_quality_checks, verify_supplied_notices
+    from trada_fetch.source_url import validate_source_url
+    from tests.support.backtest import base_prereg, calendar
+    ex = date(2008, 7, 24)
+    split = Split("EEM", ex, D(3), D(1))
+    history = History(calendar=calendar(), start=ex, bars={"EEM": ()}, splits={"EEM": (split,)})
+    p = base_prereg()
+    before = run_quality_checks(history, p.quality, required_start=ex, required_end=ex,
+                                notice_check=True)
+    flag = next(i for i in before.issues if i.check == 11)
+    sha = _issuer_copy(tmp_path, b"Supplement dated July 11, 2008 to the Prospectus")
+    completed = replace(split, announced_on=date(2008, 7, 10), evidence_kind="date_time",
+                        announced_at=time(15, 0))
+    res = Resolution("supply_missing_fact", flag.record_digest,
+                     f"https://announcements.asx.example/pdf 2026-12-11 sha256:{sha}",
+                     "qa", event_content_digest(events_to_rows((), (completed,), ())), "irbux",
+                     source_url="https://announcements.asx.example/pdf",
+                     quoted="Supplement dated July 11, 2008",
+                     announced_on="2008-07-10", announcement_evidence_kind="date_time",
+                     announcement_time="15:00:00")
+    verified, errors = verify_supplied_notices([res], before, history, tmp_path / "acceptance",
+                                               cutoff=date(2011, 2, 1), vendor_hosts=("eodhd.com",),
+                                               fee_sha256=p.fees.document_sha256,
+                                               source_url_validator=validate_source_url)
+    assert not verified and errors
+
+
+@pytest.mark.parametrize("kind,notice_time,expected_time",
+                         [("date_time", "15:00:00", "15:00:00"), ("date_only", "", "")])
+def test_supply_report_entry_carries_evidence_kind_and_time(tmp_path, monkeypatch, capsys,
+                                                            kind, notice_time, expected_time):
+    # The acceptance report entry names the evidence kind and time so the reviewer can
+    # check the cutoff (item 17).
+    from tests.support.backtest import calendar
+    repo, research, src, p, issue, split = _setup_split(tmp_path, monkeypatch)
+    if kind == "date_time":
+        announced_on = calendar().session_before(EX)  # timed before the close: known
+    else:
+        announced_on = NOTICE
+    _good_supply(repo, research, issue, split, announced_on=announced_on, kind=kind,
+                 notice_time=notice_time)
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    capsys.readouterr()
+    snap = research / "snapshots" / "vintage-1"
+    report = json.loads((snap / "report.json").read_text())
+    entry = next(s for s in report["supplies"] if s["record_digest"] == issue.record_digest)
+    assert entry["announcement_evidence_kind"] == kind
+    assert entry["announcement_time"] == expected_time
+
+
+def test_three_fund_equal_split_supplies_apply_to_their_own_fund(tmp_path, monkeypatch, capsys):
+    # EEM, EFA and IJR share the same 3-for-1 split terms on 2005-06-09. The event row
+    # omits the symbol, so each supply must bind to its own fund's split row (item 17).
+    from trada.data.events import Split
+    ex = date(2005, 6, 9)
+    notice = date(2005, 5, 25)
+    funds = ("EEM", "EFA", "IJR")
+    repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
+
+    class ThreeFundSource(_SyntheticSource):
+        def fetch_events(self, symbol, start, end):
+            if symbol in funds and start <= ex <= end:
+                return (), (Split(symbol, ex, D(3), D(1)),)
+            return (), ()
+
+        def fetch_bars(self, symbol, start, end):
+            bars = super().fetch_bars(symbol, start, end)
+            if symbol not in funds:
+                return bars
+            return tuple(replace(b, open=b.open * 3, high=b.high * 3, low=b.low * 3,
+                                 close=b.close * 3) if b.day < ex else b for b in bars)
+
+    src = ThreeFundSource(p)
+    assert trada_fetch.main("bars", source_obj=src) == 0
+    prereg_dir = Path(os.environ["TRADA_PREREG_DIR"])
+    cache = Path(os.environ["TRADA_CACHE_DIR"])
+    res = trada_fetch._check_generation(p, prereg_dir, cache, research)
+    issues = [i for i in res["report"].issues
+              if i.check == 11 and i.detail.startswith("split not known")]
+    assert {i.symbol for i in issues} == set(funds)
+    assert len({i.record_digest for i in issues}) == 3
+    for issue in issues:
+        split = res["history"].splits[issue.symbol][0]
+        statement = f"issuer announces the {issue.symbol} three-for-one split on {notice.isoformat()}"
+        sha = _issuer_copy(research, statement.encode())
+        _append(repo, _supply_toml(issue.record_digest, _completed_digest(split, announced_on=notice),
+                                   announced_on=notice.isoformat(),
+                                   independent_source=f"https://issuer.example/notice 2026-12-08 sha256:{sha}",
+                                   quoted=statement))
+    capsys.readouterr()
+    assert trada_fetch.main("check", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    snap = research / "snapshots" / "vintage-1"
+    report = json.loads((snap / "report.json").read_text())
+    assert {s["symbol"] for s in report["supplies"]} == set(funds)
+    assert {s["record_digest"] for s in report["supplies"]} == {i.record_digest for i in issues}
+    assert not any(i["check"] == 11 for i in report["visible_issues"])
+    for symbol in funds:
+        with (snap / "events" / f"{symbol}.csv").open(newline="") as h:
+            srow = next(r for r in csv.DictReader(h) if r["kind"] == "split")
+        assert srow["announced_on"] == notice.isoformat()
