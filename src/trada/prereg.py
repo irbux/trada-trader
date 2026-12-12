@@ -16,11 +16,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+import trada.data
 from trada.canonical import sha256_hex
-from trada.data.calendar import ExchangeCalendar, compute_folds
+from trada.data.calendar import CalendarError, ExchangeCalendar, compute_folds, load_calendar
 from trada.data.quality import QualityThresholds, Resolution
 
 REGISTRATION_SCHEMA = "trada/prereg/7"
+REGISTRATION_SCHEMA_8 = "trada/prereg/8"
 APPROVAL_SCHEMA = "trada/prereg-approval/1"
 RESOLUTIONS_SCHEMA = "trada/prereg-resolutions/1"
 
@@ -131,6 +133,53 @@ _APPROVAL_SCHEMA: dict[str, Any] = {
     "registration_sha256": "str", "evidence_sha256": "str", "resolutions_initial_sha256": "str",
     "approved_by": "str", "approved_on": "str", "gate": "str",
 }
+
+
+# Schema 8 is schema 7 without the 3 closing-form keys, with the 4 new field keys
+# and with [data.acceptance] (draft 1.1, items 24 to 26). The text keys of the
+# acceptance block select behaviour; the loader accepts only the shipped value of
+# each, so a present text alone never passes (draft 1.4, loader checks).
+_ACCEPTANCE_SCHEMA: dict[str, Any] = {
+    "fixed_close_symbol": "str", "fixed_close_session": "str", "fixed_close_usd": "dec",
+    "fixed_close_basis": "str", "second_source": "str", "second_source_fields": "str_list",
+    "second_source_scope": "str", "missing_second_source_bar": "str",
+    "gross_error_limit_bps": "dec", "gross_error_use": "str", "flagged_field": "str",
+    "reference_counts": "str",
+}
+
+_ACCEPTANCE_VALUES: dict[str, str] = {
+    "fixed_close_basis": "as_delivered_or_after_a_correct_fact_correction",
+    "second_source": "kibot_unadjusted_daily",
+    "second_source_scope": "every_vendor_bar_in_the_vintage",
+    "missing_second_source_bar": "flag_open_and_close_each_requires_confirm_reported_value",
+    "gross_error_use": "vintage_acceptance_only_establishes_no_trade_convention_and_no_r11_equivalence",
+    "flagged_field": "a_measured_price_gap_blocks_until_resolved_by_confirm_reported_value_or_correct_fact",
+    "reference_counts": "gld_sponsor_and_bloomberg_quarter_end_agreement_counts_in_the_acceptance_report_for_information_only",
+}
+
+_SESSION_EVIDENCE_VALUE = (
+    "shown_when_each_open_and_close_of_every_vendor_bar_is_within_the_gross_error_limit_of_the_"
+    "second_source_or_is_a_resolved_price_gap_or_is_a_confirmed_missing_second_source_field_a_"
+    "source_document_must_show_only_the_field_and_the_share_basis"
+)
+
+
+def _build_schema8() -> dict[str, Any]:
+    schema = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _REG_SCHEMA.items()}
+    fields = dict(schema["data"]["field_definitions"])
+    for key in ("close_accepted_forms", "close_form", "close_form_r11_paths"):
+        del fields[key]
+    fields.update({k: "str" for k in (
+        "close_r11_paths", "trade_convention_of_open_and_close",
+        "official_close_in_other_tables", "session_of_open_and_close")})
+    data = dict(schema["data"])
+    data["field_definitions"] = fields
+    data["acceptance"] = _ACCEPTANCE_SCHEMA
+    schema["data"] = data
+    return schema
+
+
+_REG_SCHEMA_8: dict[str, Any] = _build_schema8()
 
 _ENTRY_SCHEMA: dict[str, Any] = {
     "kind": "str", "record_digest": "str", "independent_source": "str",
@@ -270,6 +319,10 @@ class Prereg:
     data_source: str
     data_plan: str
     field_definitions: dict[str, Any]
+    schema: str
+    predecessors: tuple[str, ...]
+    prior_trials: int
+    acceptance: dict[str, Any] | None
 
     def variant_params(self, number: int) -> dict[str, int]:
         if not 1 <= number <= len(self.grid_order):
@@ -285,11 +338,51 @@ def _iso_date(value: Any, where: str) -> date:
         raise PreregError(f"{where}: invalid ISO date {value!r}") from exc
 
 
+def _load_registered_calendar(name: str, version: int, sha256: str) -> ExchangeCalendar:
+    path = Path(trada.data.__file__).resolve().parent / "calendars" / f"{name.lower()}-v{version}.json"
+    try:
+        calendar = load_calendar(path)
+    except (OSError, CalendarError) as exc:
+        raise PreregError(f"the registered calendar {name} v{version} cannot be loaded: {exc}") from exc
+    if calendar.sha256 != sha256:
+        raise PreregError("the calendar hash differs from the registration")
+    return calendar
+
+
+def _check_acceptance(v: dict[str, Any], history_start: date, history_end: date) -> None:
+    """The loader checks of draft 1.4 for [data.acceptance] under schema 8."""
+    acc = v["data"]["acceptance"]
+    for key in ("fixed_close_usd", "gross_error_limit_bps"):
+        if acc[key] <= 0:
+            raise PreregError(f"data.acceptance.{key} must be a positive decimal")
+    if acc["fixed_close_symbol"] not in v["universe"]["symbols"]:
+        raise PreregError("data.acceptance.fixed_close_symbol must be a symbol of the universe")
+    for key, value in _ACCEPTANCE_VALUES.items():
+        if acc[key] != value:
+            raise PreregError(f"data.acceptance.{key} must hold the shipped value {value!r}")
+    if sorted(acc["second_source_fields"]) != ["close", "open"]:
+        raise PreregError("data.acceptance.second_source_fields must hold exactly 1 open and 1 close")
+    session = _iso_date(acc["fixed_close_session"], "data.acceptance.fixed_close_session")
+    if not history_start <= session <= history_end:
+        raise PreregError("data.acceptance.fixed_close_session must be inside the history range")
+    calendar = _load_registered_calendar(v["calendar"]["name"], v["calendar"]["version"],
+                                         v["calendar"]["sha256"])
+    if not calendar.is_session_day(session):
+        raise PreregError("data.acceptance.fixed_close_session must be a session of the registered calendar")
+    if v["data"]["field_definitions"]["session_of_open_and_close"] != _SESSION_EVIDENCE_VALUE:
+        raise PreregError("data.field_definitions.session_of_open_and_close must hold the shipped value")
+
+
 def load_registration(path: str | Path) -> Prereg:
     data, digest = _read_toml(Path(path))
-    if data.get("schema") != REGISTRATION_SCHEMA:
-        raise PreregError(f"registration schema must be {REGISTRATION_SCHEMA!r}")
-    v = _validate(data, _REG_SCHEMA, "")
+    schema_id = data.get("schema")
+    if schema_id == REGISTRATION_SCHEMA:
+        schema = _REG_SCHEMA
+    elif schema_id == REGISTRATION_SCHEMA_8:
+        schema = _REG_SCHEMA_8
+    else:
+        raise PreregError(f"registration schema must be {REGISTRATION_SCHEMA!r} or {REGISTRATION_SCHEMA_8!r}")
+    v = _validate(data, schema, "")
     if v["sizing"]["share_mode"] not in ("fractional", "whole"):
         raise PreregError("sizing.share_mode must be 'fractional' or 'whole' (one value, no list)")
     grid = v["grid"]
@@ -314,17 +407,43 @@ def load_registration(path: str | Path) -> Prereg:
     f = v["fees"]
     fees = Fees(f["sec_sell_rate"], f["taf_per_share_sell"], f["cat_per_share"],
                 f["document_sha256"], f["schedule_revised"])
+    history_start = _iso_date(v["history"]["start"], "history.start")
+    history_end = _iso_date(v["history"]["end"], "history.end")
+    acceptance = None
+    if schema_id == REGISTRATION_SCHEMA_8:
+        _check_acceptance(v, history_start, history_end)
+        acceptance = v["data"]["acceptance"]
     return Prereg(
         id=v["id"], raw=v, sha256=digest, symbols=v["universe"]["symbols"],
         benchmark=v["universe"]["benchmark"], risk_free_proxy=v["universe"]["risk_free_proxy"],
-        history_start=_iso_date(v["history"]["start"], "history.start"),
-        history_end=_iso_date(v["history"]["end"], "history.end"),
+        history_start=history_start, history_end=history_end,
         calendar_name=v["calendar"]["name"], calendar_version=v["calendar"]["version"],
         calendar_sha256=v["calendar"]["sha256"], sizing=sizing, costs=costs, fees=fees,
         initial_equity_usd=v["account"]["initial_equity_usd"], limits=v["limits"],
         grid_order=order, trials=grid["trials"], cumulative_trials=v["lineage"]["cumulative_trials"],
         quality=quality, walk_forward=v["walk_forward"], data_source=v["data"]["source"],
-        data_plan=v["data"]["plan"], field_definitions=v["data"]["field_definitions"])
+        data_plan=v["data"]["plan"], field_definitions=v["data"]["field_definitions"],
+        schema=schema_id, predecessors=v["lineage"]["predecessors"],
+        prior_trials=v["lineage"]["prior_trials"], acceptance=acceptance)
+
+
+def check_lineage(prereg: Prereg, prereg_dir: str | Path) -> None:
+    """Each predecessor SHA-256 names a registration file in the folder, and
+    prior_trials equals the cumulative registered count it inherits (A.5). The
+    loader itself checks only the sum cumulative_trials = prior_trials + trials."""
+    directory = Path(prereg_dir)
+    inherited = 0
+    for digest in prereg.predecessors:
+        match = None
+        for path in sorted(directory.glob("*.toml")):
+            if sha256_hex(path.read_bytes()) == digest:
+                match = path
+                break
+        if match is None:
+            raise PreregError(f"no registration file in {directory} has the predecessor SHA-256 {digest}")
+        inherited += load_registration(match).cumulative_trials
+    if prereg.prior_trials != inherited:
+        raise PreregError("prior_trials must equal the cumulative_trials of the predecessor files")
 
 
 @dataclass(frozen=True)
