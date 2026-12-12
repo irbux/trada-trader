@@ -389,13 +389,15 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "benchmark": prereg.benchmark,
         "risk_free_proxy": prereg.risk_free_proxy,
         # Bind the actual source of each series and the rate-0 train-1 convention (SME 14).
-        "series_sources": {s: prereg.data_source for s in series},
+        # The source comes from the accepted vintage entry: a schema-8 registration names
+        # no vendor (draft section 4). For schema 7 the vintage source is the registered one.
+        "series_sources": {s: vintage.source for s in series},
         "risk_free_proxy_first_session": SHV_INCEPTION.isoformat(),
         "risk_free_train1_convention": "rate_zero_before_proxy_inception",
         "calendar": {"name": calendar.name, "version": calendar.version, "sha256": calendar.sha256},
         "vintage": vintage.number,
         "snapshot_digest": snapshot_digest,
-        "source": prereg.data_source,
+        "source": vintage.source,
         "source_tree_digest": source_tree_digest(package_dir),
         # The current resolutions, evidence and vintages-file hashes and the initial-state
         # digest, from the exact inputs the guard verified (A.10, finding 11 / SME 11).
@@ -589,7 +591,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                 outcomes.append(outcome)
                 # L-6: only this guarded, ledger-backed entry point labels the result as
                 # real data. The internal calculation returns an unlabeled report.
-                report["source"] = prereg.data_source
+                report["source"] = vintage.source
                 report["synthetic"] = False
                 report["real_data"] = True
                 report["identity"] = run_identity

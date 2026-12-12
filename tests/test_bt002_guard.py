@@ -1,0 +1,331 @@
+"""The guard checks of draft 1.5 for a schema-8 report, and the schema-8 split notice.
+
+Draft 3.4 tests 13 and 40 (split notices); criteria 7 to 10 and 16. Each change of the
+accepted report keeps its digest equal to the vintage entry and the ledger record, so the
+guard must refuse the report on its content. Each test fails on 2dd7f54.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import date
+from decimal import Decimal as D
+
+import pytest
+
+import trada_fetch
+from trada.data.bars import History, regular_bar
+from trada.data.events import Split
+from tests.support.bt002 import (CAL, FIXED_DAY, FIXED_SYMBOL, Bt2Source, accept, capture, commit,
+                                 confirm, correct, entry_toml, guard, issuer_copy, passing_env,
+                                 quotation_file, rewrite_report, write_evidence, write_kibot)
+from tests.test_bt002_quotations import DAY, SYM, _check3_digest, _gap_env, _move_env
+
+
+def _refuses(env, text):
+    result = guard(env)
+    assert not result.ok
+    assert any(text in e for e in result.errors), result.errors
+
+
+def _confirmed_env(tmp_path, monkeypatch):
+    """An accepted vintage with 1 confirmed SPY close finding."""
+    env = _gap_env(tmp_path, monkeypatch)
+    confirm(env, env.findings(reason="price_gap")[0])
+    commit(env.repo, "entry")
+    accept(env)
+    assert guard(env).ok
+    return env
+
+
+def _missing_env(tmp_path, monkeypatch):
+    """An accepted vintage with 1 SPY bar that has no Kibot row and 2 confirmations."""
+    env = passing_env(tmp_path, monkeypatch, kibot_drop={SYM: (DAY,)})
+    for finding in env.findings(reason="missing_kibot_bar"):
+        confirm(env, finding)
+    commit(env.repo, "entries")
+    accept(env)
+    assert guard(env).ok
+    return env
+
+
+# --- test 13 ---------------------------------------------------------------------------------
+
+def test_13_the_unchanged_report_passes(tmp_path, monkeypatch):
+    env = _confirmed_env(tmp_path, monkeypatch)
+    rewrite_report(env, lambda doc: None)
+    assert guard(env).ok
+
+
+@pytest.mark.parametrize("case,match", [
+    ("no_block", "no second_source_check block"),
+    ("limit", "rule differs from the registration"),
+    ("second_source", "rule differs from the registration"),
+    ("omitted_symbol", "do not name each required symbol"),
+    ("omitted_year", "omit or add a year"),
+    ("not_reconciled", "do not reconcile with the snapshot"),
+    ("no_disposition", "it needs exactly 1 disposition"),
+    ("other_snapshot", "names another snapshot or scope"),
+    ("applied_differs", "it differs from the committed entry"),
+    ("not_applied", "the committed check-12 entry is not applied in the report"),
+    ("no_fixed_close", "no valid fixed_close block"),
+    ("schema_2", "not a passing schema-3 report"),
+    ("final_bar", "the final bar digest differs from the snapshot"),
+    ("empty_hosts", "empty vendor host list"),
+])
+def test_13_the_guard_refuses_an_incomplete_report(tmp_path, monkeypatch, case, match):
+    env = _confirmed_env(tmp_path, monkeypatch)
+
+    def change(doc):
+        block = doc["second_source_check"]
+        if case == "no_block":
+            del doc["second_source_check"]
+        elif case == "limit":
+            block["rule"]["gross_error_limit_bps"] = "150"
+        elif case == "second_source":
+            block["rule"]["second_source"] = "other_daily"
+        elif case == "omitted_symbol":
+            del block["counts"]["SHV"]
+            del block["inputs"]["SHV"]
+        elif case == "omitted_year":
+            del block["counts"]["SPY"]["2008"]
+        elif case == "not_reconciled":
+            block["counts"]["SPY"]["2006"]["in_band"] -= 1
+        elif case == "no_disposition":
+            block["findings"][0]["dispositions"] = []
+        elif case == "other_snapshot":
+            doc["snapshot_digest"] = "sha256:" + "0" * 64
+        elif case == "applied_differs":
+            block["applied"][0]["replacement_digest"] = "sha256:" + "1" * 64
+        elif case == "not_applied":
+            block["applied"] = []
+            block["findings"][0]["dispositions"] = []
+        elif case == "no_fixed_close":
+            del doc["fixed_close"]
+        elif case == "schema_2":
+            doc["schema"] = "trada/acceptance/2"
+        elif case == "final_bar":
+            block["applied"][0]["final_bar_digest"] = "sha256:" + "2" * 64
+        elif case == "empty_hosts":
+            doc["vendor_hosts"] = []
+    rewrite_report(env, change)
+    _refuses(env, match)
+
+
+def test_13_the_guard_refuses_a_snapshot_whose_eem_close_is_not_23_34():
+    from tests.support.bt002 import PREREG
+    from trada.prereg import load_registration
+    from trada.research.guard import _schema8_report_errors
+    p = load_registration(PREREG / "base-trend-002.toml")
+    hist = History(calendar=CAL, start=FIXED_DAY, bars={FIXED_SYMBOL: (regular_bar(
+        FIXED_DAY, D("23"), D("25"), D("22"), D("23.35"), D(1), D("23.35")),)})
+    vintage = type("V", (), {"snapshot_digest": "s", "scope": "train-1", "source": "eodhd",
+                             "plan": "EOD Historical Data: All World"})()
+    doc = {"schema": "trada/acceptance/3", "passing": True, "snapshot_digest": "s", "scope": "train-1",
+           "source": "eodhd", "plan": "EOD Historical Data: All World", "vendor_hosts": ["eodhd.com"],
+           "fixed_close": {"symbol": "EEM", "session": "2008-10-28", "value": "23.34",
+                           "outcome": "as_delivered"}}
+    errors = _schema8_report_errors(doc, p, vintage, {"source": "eodhd", "plan": vintage.plan}, hist, ())
+    assert "the fixed-close control EEM close on 2008-10-28 is not the registered value" in errors
+
+
+# --- criteria 7 to 10 -------------------------------------------------------------------------
+
+def test_7_the_guard_refuses_2_findings_with_the_same_digest(tmp_path, monkeypatch):
+    env = _missing_env(tmp_path, monkeypatch)
+
+    def change(doc):
+        f = doc["second_source_check"]["findings"]
+        f[1]["digest"] = f[0]["digest"]
+    rewrite_report(env, change)
+    _refuses(env, "2 findings with the same digest")
+
+
+@pytest.mark.parametrize("key,value", [("field", "open"), ("symbol", "IVV"), ("session", "2006-07-13"),
+                                       ("kind", "correct_fact"), ("reason", "vendor_bar_without_price")])
+def test_8_each_disposition_matches_its_applied_entry(tmp_path, monkeypatch, key, value):
+    env = _missing_env(tmp_path, monkeypatch)
+
+    def change(doc):
+        finding = next(f for f in doc["second_source_check"]["findings"] if f["field"] == "close")
+        if key == "kind":
+            finding["dispositions"][0]["kind"] = value
+        else:
+            finding[key] = value
+    rewrite_report(env, change)
+    _refuses(env, "its disposition does not match an applied entry")
+
+
+def test_8_a_changed_reason_does_not_equal_the_counts(tmp_path, monkeypatch):
+    env = _missing_env(tmp_path, monkeypatch)
+
+    def change(doc):
+        doc["second_source_check"]["findings"][0]["reason"] = "price_gap"
+    rewrite_report(env, change)
+    _refuses(env, "the findings of SPY 2006 do not equal the counts")
+
+
+def test_9_an_applied_entry_that_clears_2_check_12_findings_is_refused(tmp_path, monkeypatch):
+    env = _missing_env(tmp_path, monkeypatch)
+
+    def change(doc):
+        block = doc["second_source_check"]
+        both = [f["digest"] for f in block["findings"]]
+        block["applied"][0]["finding_digests"] = both
+    rewrite_report(env, change)
+    _refuses(env, "it must clear exactly 1 check-12 finding")
+
+
+def test_10_2_missing_field_findings_that_name_the_open_confirmation_are_refused(tmp_path, monkeypatch):
+    env = _missing_env(tmp_path, monkeypatch)
+
+    def change(doc):
+        block = doc["second_source_check"]
+        open_entry = next(a for a in block["applied"] if a["field"] == "open")
+        for f in block["findings"]:
+            f["dispositions"] = [{"entry_digest": open_entry["entry_digest"], "kind": open_entry["kind"]}]
+        block["applied"] = [open_entry]
+    rewrite_report(env, change)
+    result = guard(env)
+    assert not result.ok
+    assert any("does not match an applied entry" in e or "not applied in the report" in e
+               for e in result.errors), result.errors
+
+
+# --- criterion 16 -------------------------------------------------------------------------------
+
+def test_16_a_changed_private_file_with_its_new_public_hash_fails_the_entry_match(tmp_path, monkeypatch):
+    """An item 20 correction with only a check-3 flag. After the acceptance the private
+    file changes (another accepted wording) and the public entry names its new hash. The
+    record and replacement digests are unchanged, so only the entry digest can catch it."""
+    env, bar = _move_env(tmp_path, monkeypatch, close_gap=False)
+    digest3 = _check3_digest(env)
+    true_close = (bar.close / D("1.30")).quantize(D("0.01"))
+    made = correct(env, digest3, SYM, DAY, "close", str(true_close))
+    commit(env.repo, "entry")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    assert guard(env).ok
+    doc = dict(made["doc"])
+    doc["attestation"] = dict(doc["attestation"], share_basis="shares as traded, rechecked")
+    new_sha = quotation_file(env.research, doc)
+    path = env.prereg_dir / "base-trend-002.resolutions.toml"
+    path.write_text(path.read_text().replace(made["quotation_sha"], new_sha))
+    commit(env.repo, "changed private file")
+    _refuses(env, "correct_fact was not applied at acceptance")
+
+
+# --- test 40: the schema-8 split notice ------------------------------------------------------
+
+EX = date(2006, 6, 1)
+NOTICE = date(2006, 5, 1)
+
+
+class _Bt2SplitSource(Bt2Source):
+    """A 1:4 split of SPY on 2006-06-01 with no notice date (check 11 blocks)."""
+
+    def __init__(self, prereg, **kw):
+        super().__init__(prereg, **kw)
+        self.split = Split("SPY", EX, D(1), D(4), announced_on=None, evidence_kind=None)
+
+    def fetch_bars(self, symbol, start, end):
+        bars = super().fetch_bars(symbol, start, end)
+        if symbol != "SPY":
+            return bars
+        inv = D(1) / self.split.factor
+        return tuple(regular_bar(b.day, b.open * inv, b.high * inv, b.low * inv, b.close * inv,
+                                 b.volume, b.vendor_adj_close)
+                     if b.day >= EX and b.close is not None else b for b in bars)
+
+    def fetch_events(self, symbol, start, end):
+        if symbol == "SPY" and start <= EX <= end:
+            return (), (self.split,)
+        return (), ()
+
+
+def _split_env(tmp_path, monkeypatch):
+    from tests.support.bt002 import bt2_repo
+    repo, research, p = bt2_repo(tmp_path, monkeypatch)
+    src = _Bt2SplitSource(p)
+    second = write_kibot(research, src, p)
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(research, p, second)))
+    from tests.support.bt002 import Env
+    env = Env(repo, research, p, src, monkeypatch)
+    rc, out, err = capture(trada_fetch.main, "bars", source_obj=src)
+    assert rc == 0, out + err
+    res = env.result()
+    issues = [i for i in res["report"].issues if i.check == 11 and i.detail.startswith("split not known")]
+    assert len(issues) == 1, [(i.check, i.detail) for i in res["report"].issues]
+    return env, issues[0], res["history"].splits["SPY"][0]
+
+
+def _supply(env, issue, split, *, copy, quoted, heading, kind="date_only", notice_time=None):
+    from datetime import time
+    from trada.data.cache import event_content_digest, events_to_rows
+    sha = issuer_copy(env.research, copy)
+    completed = replace(split, announced_on=NOTICE, evidence_kind=kind,
+                        announced_at=time.fromisoformat(notice_time) if notice_time else None)
+    repd = event_content_digest(events_to_rows((), (completed,), ()))
+    qsha = quotation_file(env.research, {"schema": "trada/quotation/1", "finding_digest": issue.record_digest,
+                                         "field": "split_notice_date",
+                                         "notice": {"copy_sha256": sha, "quoted": quoted, "heading": heading}})
+    env.append(entry_toml(kind="supply_missing_fact", record_digest=issue.record_digest,
+                          source_url="https://issuer.example/notice",
+                          independent_source=f"https://issuer.example/notice 2026-12-12 sha256:{sha}",
+                          reviewer="qa", replacement_digest=repd, author="irbux",
+                          announced_on=NOTICE.isoformat(), announcement_evidence_kind=kind,
+                          announcement_time=notice_time, quotation_sha256=qsha))
+    return quoted
+
+
+def test_40_a_date_only_notice_with_its_quotation_in_the_private_file_passes(tmp_path, monkeypatch):
+    env, issue, split = _split_env(tmp_path, monkeypatch)
+    quoted = _supply(env, issue, split, heading="Split announcement\n",
+                     copy=f"Split announcement\nThe fund announces a 4-for-1 split on {NOTICE.isoformat()}.\n",
+                     quoted=f"The fund announces a 4-for-1 split on {NOTICE.isoformat()}.")
+    commit(env.repo, "supply")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    result = guard(env)
+    assert result.ok, result.errors
+    public = (env.prereg_dir / "base-trend-002.resolutions.toml").read_text()
+    assert quoted not in public and "quoted" not in public
+    assert env.report()["supplies"][0]["entry_digest"]
+
+
+def test_40_a_timed_notice_whose_copy_does_not_state_the_time_is_refused(tmp_path, monkeypatch):
+    env, issue, split = _split_env(tmp_path, monkeypatch)
+    _supply(env, issue, split, heading="Split announcement\n", kind="date_time", notice_time="09:00",
+            copy=f"Split announcement\nThe fund announces a 4-for-1 split on {NOTICE.isoformat()}.\n",
+            quoted=f"The fund announces a 4-for-1 split on {NOTICE.isoformat()}.")
+    rc, out, _ = env.check()
+    assert rc == 64
+    assert "exactly one US Eastern notice time" in out
+
+
+def test_item_a_a_quoted_prospectus_date_cannot_prove_a_split_notice_date(tmp_path, monkeypatch):
+    env, issue, split = _split_env(tmp_path, monkeypatch)
+    _supply(env, issue, split, heading="Prospectus dated ",
+            copy=f"Prospectus dated {NOTICE.isoformat()} for the fund. Split notice follows.\n",
+            quoted=NOTICE.isoformat())
+    rc, out, _ = env.check()
+    assert rc == 64
+    assert "does not name a split notice" in out or "names another document" in out
+
+
+def test_40_a_schema_8_supply_with_no_private_file_is_refused(tmp_path, monkeypatch):
+    env, issue, split = _split_env(tmp_path, monkeypatch)
+    from trada.data.cache import event_content_digest, events_to_rows
+    sha = issuer_copy(env.research, f"Split announcement {NOTICE.isoformat()}")
+    completed = replace(split, announced_on=NOTICE, evidence_kind="date_only")
+    env.append(entry_toml(kind="supply_missing_fact", record_digest=issue.record_digest,
+                          source_url="https://issuer.example/notice",
+                          independent_source=f"https://issuer.example/notice 2026-12-12 sha256:{sha}",
+                          reviewer="qa", replacement_digest=event_content_digest(events_to_rows((), (completed,), ())),
+                          author="irbux", announced_on=NOTICE.isoformat(),
+                          announcement_evidence_kind="date_only", quotation_sha256="d" * 64))
+    rc, out, _ = env.check()
+    assert rc == 64 and "the private quotation file is missing" in out

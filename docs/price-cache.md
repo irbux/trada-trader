@@ -177,9 +177,41 @@ registered close form. Whether the cited vendor definitions cover all three fiel
 the whole registered range (2005-01-03 through 2026-12-04), and which close form applies,
 is a human judgement. The SME reviews the report and records PASS in a review note. The
 owner commits only the vintage and report digests named in that PASS, as
-`prereg/base-trend-001.vintages.toml` (commit 4). Only then can the guarded real-data run
-use the accepted vintage. The guard requires the matching committed entry, snapshot,
-report and `vintage_accepted` record before a run.
+`prereg/<id>.vintages.toml` (commit 4), for example `prereg/base-trend-001.vintages.toml`.
+Only then can the guarded real-data run use the accepted vintage. The guard requires the
+matching committed entry, snapshot, report and `vintage_accepted` record before a run.
+
+### The registration id
+
+Every fetch command, the real backtest and `research init` select the registration files
+by the registration id. Set `TRADA_REGISTRATION` (or `trada fetch --registration <id>`).
+The code has no default id. The id gives the 6 file names: `<id>.toml`,
+`<id>.evidence.md`, `<id>.resolutions.toml`, `<id>.approval.toml`, `<id>.build.toml` and
+`<id>.vintages.toml`. The `--prereg` file of the backtest must have the id as its stem.
+
+### Base-trend-002 (schema 8): the order of the acceptance
+
+A schema-8 registration names no vendor. The adapter gives the source, the plan, the
+terms version and the vendor hosts; an empty vendor host list stops the check. The field
+evidence has schema `trada/field-evidence/2`: it names its source, the Kibot files with
+their receipts (`second_source`) and the reference counts file (`reference_counts`,
+information only). It has no `close_form`.
+
+`fetch check` and `fetch snapshot` compare each vendor bar with the unadjusted Kibot
+file of its symbol (check 12, limit 100 bps relative to Kibot, open and close). They
+also check the fixed EEM close of 23.34 USD on 2008-10-28 on the final rows. The
+acceptance report has schema `trada/acceptance/3`, with the blocks `fixed_close`,
+`second_source_check` and `reference_counts`. The quotations and prices of the check-12
+entries and of the split notices are in private files `<research>/acceptance/<sha>.json`
+(schema `trada/quotation/1`). The public entry names its file in `quotation_sha256`.
+
+Do the acceptance in this order (draft 1.5, steps 6 to 8):
+
+1. Run the preview `trada fetch check`. It must pass.
+2. Run `trada fetch snapshot`. It writes the snapshot and its acceptance report and
+   prints the vintage digest and the acceptance report digest.
+3. The SME names both digests in the PASS note (item 12).
+4. Only then does the owner commit `prereg/base-trend-002.vintages.toml` (commit 4).
 
 ## Bar rows
 
