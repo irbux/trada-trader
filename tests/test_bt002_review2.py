@@ -224,3 +224,45 @@ def test_2_the_run_identity_labels_the_first_shv_session(tmp_path, monkeypatch, 
 def test_2_the_fetch_request_still_starts_at_the_shv_inception():
     from trada.data.quality import SHV_FIRST_SESSION, SHV_INCEPTION
     assert (SHV_INCEPTION, SHV_FIRST_SESSION) == (date(2007, 1, 5), date(2007, 1, 11))
+
+
+# --- 3. a committed check-12 confirmation that is not applied ---------------------------------
+
+def test_3_a_stale_check_12_confirmation_stops_preview_and_snapshot(tmp_path, monkeypatch):
+    """The reviewer's case: a confirmation made from final-row digests stays in the file
+    next to the valid raw confirmation. Both commands refuse and write nothing."""
+    from tests.support.bt002 import bar_digest, correct
+    from tests.test_bt002_quotations import DAY, SYM, _gap_env
+    env = _gap_env(tmp_path, monkeypatch, open_factor=D("1.05"))
+    found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
+    bar = env.bar(SYM, DAY)
+    new = max(min((bar.close * D("0.95")).quantize(D("0.01")), bar.high), bar.low)
+    correct(env, found["close"].record_digest, SYM, DAY, "close", str(new))
+    res = env.result()
+    final = next(i for i in res["report"].issues if i.check == 12 and i.inputs["field"] == "open")
+    confirm(env, final, replacement=bar_digest(res["history"].bar_on(SYM, DAY)))
+    confirm(env, found["open"])
+    commit(env.repo, "entries")
+    ledger = env.research / "ledger" / "run-ledger.jsonl"
+    before = ledger.read_text()
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert f"resolution {final.record_digest}: the committed check-12 confirmation is not applied" in out
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+    assert ledger.read_text() == before  # no receipt
+
+
+def test_3_a_confirmation_whose_finding_disappeared_stops_preview(tmp_path, monkeypatch):
+    """The SME case: the reference changes after the confirmation, so the finding is gone
+    and the old entry is not applied."""
+    from tests.test_bt002_quotations import DAY, SYM, _gap_env
+    env = _gap_env(tmp_path, monkeypatch)
+    finding = env.findings(reason="price_gap")[0]
+    confirm(env, finding)
+    second = write_kibot(env.research, env.src, env.p)  # the refreshed reference agrees
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(env.research, env.p, second)))
+    assert env.findings(reason="price_gap") == []
+    rc, out, _ = env.check()
+    assert rc == 64
+    assert "the committed check-12 confirmation is not applied" in out

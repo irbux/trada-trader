@@ -375,6 +375,15 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         for entry in block["applied"]:
             if not any(d in {f["digest"] for f in block["findings"]} for d in entry["finding_digests"]):
                 result["messages"].append(f"entry {entry['record_digest']}: it names no raw check-12 finding")
+        # Each committed check-12 confirmation must be an applied entry before a snapshot is
+        # published, as the guard requires (PR #11 review round 2, finding 1). A stale entry
+        # stops preview and snapshot. Check-3 confirmations (no field) are handled above.
+        from trada.data.quality import entry_digest
+        applied_digests = {e["entry_digest"] for e in block["applied"]}
+        for r in resolutions:
+            if r.kind == "confirm_reported_value" and r.field and entry_digest(r) not in applied_digests:
+                result["messages"].append(f"resolution {r.record_digest}: the committed check-12 "
+                                          "confirmation is not applied")
         delivered_bar = history.bar_on(acceptance["fixed_close_symbol"], session)
         result["fixed_close_outcome"] = (
             "as_delivered" if delivered_bar is not None and delivered_bar.close == acceptance["fixed_close_usd"]
