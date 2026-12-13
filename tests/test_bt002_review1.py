@@ -9,7 +9,9 @@ trada-0004-pr11-sme-e5714da.md:
 3. The report does not depend on the order of the corrections (reviewer 4, SME 9).
 4. A schema-8 run records the source and the plan (reviewer 5, SME 3).
 5. 1 half-up rule for confirmations and corrections (SME 11).
-Each test fails on e5714da. The issuer text is invented; it has the form of the archived
+9 of the 13 tests fail on e5714da. The other 4 are controls that pass on both heads: the
+supplement date, the prospectus heading, the half-up confirmation and the valid open
+correction of test 35. The issuer text is invented; it has the form of the archived
 notice (a supplement dated on 1 day to a prospectus dated on another day).
 """
 
@@ -30,7 +32,9 @@ from tests.test_bt002_quotations import DAY, SYM, _gap_env
 
 COPY = ("Example Trust\nSupplement dated May 1, 2006 to the Prospectus dated January 1, 2006 "
         "for the Example Index Fund\nSplit notice: shareholders of record on May 15, 2006 receive "
-        "3 shares for each share held.\n")
+        "3 shares for each share held.\nFund shares will begin trading on a split-adjusted basis "
+        "on June 1, 2006.\n")
+EFFECTIVE = "Fund shares will begin trading on a split-adjusted basis on June 1, 2006."
 
 
 def _notice_entry(env, issue, split, *, heading, quoted, announced_on):
@@ -39,7 +43,8 @@ def _notice_entry(env, issue, split, *, heading, quoted, announced_on):
     completed = replace(split, announced_on=announced_on, evidence_kind="date_only", announced_at=None)
     qsha = quotation_file(env.research, {"schema": "trada/quotation/1", "finding_digest": issue.record_digest,
                                          "field": "split_notice_date",
-                                         "notice": {"copy_sha256": sha, "quoted": quoted, "heading": heading}})
+                                         "notice": {"copy_sha256": sha, "quoted": quoted, "heading": heading,
+                                                    "effective_quoted": EFFECTIVE}})
     return entry_toml(kind="supply_missing_fact", record_digest=issue.record_digest,
                       source_url="https://issuer.example/notice",
                       independent_source=f"https://issuer.example/notice 2026-12-12 sha256:{sha}",
@@ -95,7 +100,8 @@ def test_1_a_prospectus_or_record_date_is_refused_by_preview_snapshot_and_guard(
             assert match in out, out
     assert not (env.research / "snapshots" / "vintage-1").exists()
     # The guard: accept a vintage with the valid supply, then commit the bad entry in its
-    # place. The guard verifies the notice again and refuses it.
+    # place. The guard compares the committed entry with the accepted supply digest and
+    # refuses it; it does not parse the notice again.
     path.write_text(frozen + _notice_entry(env, issue, split, **GOOD))
     commit(env.repo, "good supply")
     accept(env)
@@ -151,6 +157,8 @@ def test_2_a_confirmation_of_the_final_row_digest_is_refused_before_the_snapshot
 # --- 3. the report does not depend on the order of the corrections -----------------------------
 
 def test_3_2_corrections_give_the_same_report_in_both_file_orders(tmp_path, monkeypatch):
+    """Compares 3 report blocks (corrections, second_source_check, fixed_close), not the
+    full report."""
     reports = []
     for order in ("open_first", "close_first"):
         env = _gap_env(tmp_path / order, monkeypatch, open_factor=D("0.98"), close_factor=D("0.98"))

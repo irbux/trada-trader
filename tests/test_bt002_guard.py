@@ -221,6 +221,8 @@ def test_16_a_changed_private_file_with_its_new_public_hash_fails_the_entry_matc
 
 EX = date(2006, 6, 1)
 NOTICE = date(2006, 5, 1)
+# The passage that gives the first split-adjusted trading date (PR #11 SME round 2).
+EFFECTIVE = "Fund shares will begin trading on a split-adjusted basis on June 1, 2006."
 
 
 class _Bt2SplitSource(Bt2Source):
@@ -261,16 +263,18 @@ def _split_env(tmp_path, monkeypatch):
     return env, issues[0], res["history"].splits["SPY"][0]
 
 
-def _supply(env, issue, split, *, copy, quoted, heading, kind="date_only", notice_time=None):
+def _supply(env, issue, split, *, copy, quoted, heading, kind="date_only", notice_time=None,
+            effective=EFFECTIVE):
     from datetime import time
     from trada.data.cache import event_content_digest, events_to_rows
-    sha = issuer_copy(env.research, copy)
+    sha = issuer_copy(env.research, copy + EFFECTIVE + "\n")
     completed = replace(split, announced_on=NOTICE, evidence_kind=kind,
                         announced_at=time.fromisoformat(notice_time) if notice_time else None)
     repd = event_content_digest(events_to_rows((), (completed,), ()))
     qsha = quotation_file(env.research, {"schema": "trada/quotation/1", "finding_digest": issue.record_digest,
                                          "field": "split_notice_date",
-                                         "notice": {"copy_sha256": sha, "quoted": quoted, "heading": heading}})
+                                         "notice": {"copy_sha256": sha, "quoted": quoted, "heading": heading,
+                                                    "effective_quoted": effective}})
     env.append(entry_toml(kind="supply_missing_fact", record_digest=issue.record_digest,
                           source_url="https://issuer.example/notice",
                           independent_source=f"https://issuer.example/notice 2026-12-12 sha256:{sha}",

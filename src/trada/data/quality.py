@@ -790,8 +790,9 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
     if doc.get("field") != "split_notice_date":
         raise CorrectionError("the private quotation file does not name the field split_notice_date")
     notice = doc.get("notice")
-    if not isinstance(notice, dict) or set(notice) != {"copy_sha256", "quoted", "heading"}:
-        raise CorrectionError("the private quotation file has no notice quotation with its heading")
+    if not isinstance(notice, dict) or set(notice) != {"copy_sha256", "quoted", "heading", "effective_quoted"}:
+        raise CorrectionError("the private quotation file has no notice quotation with its heading "
+                              "and its first split-adjusted trading date")
     if notice["copy_sha256"] != copy_sha:
         raise CorrectionError("the notice quotation names another saved copy than its source")
     quoted, heading = notice["quoted"], notice["heading"]
@@ -811,6 +812,56 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
     if any(w in _OTHER_EVENT_TERMS for w in words):
         raise CorrectionError("the heading and the quotation name another event date than the split notice")
     return passage
+
+
+_EFFECTIVE_TERMS = ("split", "adjusted", "trading")
+
+
+def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, notice_date: date) -> date:
+    """The first split-adjusted trading date that the notice states (PR #11 SME round 2,
+    blocker 1). The private file quotes, from the same saved copy as the notice date, the
+    passage that gives this date (``effective_quoted``). The caller compares it with the
+    flagged ex-date, so a genuine notice of 1 split cannot clear another split of the same
+    fund. The passage must name a split-adjusted start of trading and state exactly 1
+    date. A month and day with no year ("July 24th") takes the year of the notice date and
+    must be after the notice date. Return that date."""
+    import re
+    from pathlib import Path
+    doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
+    quoted = (doc.get("notice") or {}).get("effective_quoted")
+    if not isinstance(quoted, str) or not quoted.strip():
+        raise CorrectionError("the notice has no quoted first split-adjusted trading date")
+    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
+    if quoted not in text:
+        raise CorrectionError("the quoted first split-adjusted trading date is absent from the saved copy")
+    words = _words(quoted)
+    if not all(t in words for t in _EFFECTIVE_TERMS):
+        raise CorrectionError("the effective passage does not name the start of split-adjusted trading")
+    full = _date_matches(quoted)
+    month = "(?:" + "|".join(_MONTH_NAMES) + ")"
+    months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
+    partial = []
+    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", quoted):
+        if any(a <= m.start() < b for a, b, _ in full):
+            continue
+        try:
+            partial.append(date(notice_date.year, months[m.group(1)], int(m.group(2))))
+        except ValueError:
+            continue
+    dates = {d for _, _, d in full} | set(partial)
+    if len(dates) != 1 or len(full) + len(partial) != 1:
+        raise CorrectionError("the effective passage must state exactly 1 date")
+    if full and not _quotation_date_complete(quoted, text):
+        raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
+    if partial:
+        # A month and day cut from a full date ("July 24" of "July 24, 2009") is refused.
+        at = text.index(quoted) + len(quoted)
+        if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", text[at:]):
+            raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
+    effective = next(iter(dates))
+    if effective <= notice_date:
+        raise CorrectionError("the first split-adjusted trading date is not after the notice date")
+    return effective
 
 
 def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cutoff,
@@ -903,6 +954,19 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
         if not quoted or quoted not in text:
             errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
             continue
+        if schema8:
+            # Bind the notice to the split it describes: its first split-adjusted trading
+            # date must equal the flagged ex-date (PR #11 SME round 2, blocker 1).
+            try:
+                effective = _notice_effective_date(res, acceptance_dir, info["sha256"], announced_on)
+            except CorrectionError as exc:
+                errors.append(f"resolution {res.record_digest}: {exc}")
+                continue
+            if effective != split.ex_date:
+                errors.append(f"resolution {res.record_digest}: the notice gives the first split-adjusted "
+                              f"trading date {effective.isoformat()}, not the flagged ex-date "
+                              f"{split.ex_date.isoformat()}")
+                continue
         # One fact per quotation (item 17): the quotation must state exactly one date,
         # the supplied notice date. A date_time notice needs exactly one US Eastern time
         # in the quotation itself; no time is read from the rest of the copy. A date-only
