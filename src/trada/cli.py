@@ -364,7 +364,7 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
                   package_dir, window, pair, snapshot_digest, guard=None) -> dict:
     from trada.research.guard import settings_digest, source_tree_digest
     from trada.canonical import hash_canonical
-    from trada.data.quality import SHV_INCEPTION
+    from trada.data.quality import SHV_FIRST_SESSION
     series = list(prereg.symbols)
     if prereg.risk_free_proxy and prereg.risk_free_proxy not in series:
         series = series + [prereg.risk_free_proxy]
@@ -392,7 +392,10 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         # The source comes from the accepted vintage entry: a schema-8 registration names
         # no vendor (draft section 4). For schema 7 the vintage source is the registered one.
         "series_sources": {s: vintage.source for s in series},
-        "risk_free_proxy_first_session": SHV_INCEPTION.isoformat(),
+        # The first SHV trading session (2007-01-11), as in the snapshot and the coverage
+        # check. The fetch request still starts at the inception 2007-01-05; the rate-0
+        # convention below covers the time before it (PR #11 SME round 2, finding 2).
+        "risk_free_proxy_first_session": SHV_FIRST_SESSION.isoformat(),
         "risk_free_train1_convention": "rate_zero_before_proxy_inception",
         "calendar": {"name": calendar.name, "version": calendar.version, "sha256": calendar.sha256},
         "vintage": vintage.number,

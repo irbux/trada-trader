@@ -203,3 +203,24 @@ def test_1_the_effective_passage_refusals(tmp_path, monkeypatch, effective, matc
     rc, out, _ = env.check()
     assert rc == 64
     assert match in out, out
+
+
+# --- 2. the first SHV session in the run identity --------------------------------------------
+
+def test_2_the_run_identity_labels_the_first_shv_session(tmp_path, monkeypatch, capsys):
+    from tests.support.bt002 import passing_env
+    from tests.test_prb_round4_final import _guarded
+    env = passing_env(tmp_path, monkeypatch)
+    accept(env)
+    monkeypatch.setenv("TRADA_CODE_COMMIT", git(env.repo, "rev-parse", "HEAD"))
+    code, out, err, _ = _guarded(env.repo, monkeypatch, capsys, variant="1",
+                                 reg=env.prereg_dir / "base-trend-002.toml")
+    assert code == 0, err
+    identity = json.loads(out)["identity"]
+    assert identity["risk_free_proxy_first_session"] == "2007-01-11"
+    assert identity["risk_free_train1_convention"] == "rate_zero_before_proxy_inception"
+
+
+def test_2_the_fetch_request_still_starts_at_the_shv_inception():
+    from trada.data.quality import SHV_FIRST_SESSION, SHV_INCEPTION
+    assert (SHV_INCEPTION, SHV_FIRST_SESSION) == (date(2007, 1, 5), date(2007, 1, 11))
