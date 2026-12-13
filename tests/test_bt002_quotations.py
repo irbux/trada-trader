@@ -2,7 +2,8 @@
 
 Draft 3.4 tests 17 to 21, 31 to 36 and 40; criteria 1 to 6, 12 to 15 and 17; moved item a
 (field binding by the recorded header). The cases use SPY, not EEM, so the EEM control
-cannot hide a field error (criterion 5). Each test fails on 2dd7f54.
+cannot hide a field error (criterion 5). The tests fail on 2dd7f54, except the static check
+of the frozen resolutions file, which passes on both heads by design.
 """
 
 from __future__ import annotations
@@ -461,7 +462,7 @@ def test_33_2_corrections_on_1_bar_give_the_same_result_in_both_file_orders(tmp_
         res = env.result()
         final = res["history"].bar_on(SYM, DAY)
         results.append((final.open, final.close, bar_digest(final)))
-    # The full reports of both orders are compared in tests/test_bt002_review1.py, test 3.
+    # 3 report blocks of both orders are compared in tests/test_bt002_review1.py, test 3.
     assert results[0] == results[1]
 
 
