@@ -296,6 +296,9 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
         return errors
     # 7. Each raw finding has a unique digest.
     digests = [f.get("digest") for f in findings if isinstance(f, dict)]
+    if not all(isinstance(d, str) for d in digests):
+        errors.append("the second_source_check holds a finding digest that is not a string")
+        return errors
     if len(digests) != len(findings) or len(set(digests)) != len(digests):
         errors.append("the second_source_check holds 2 findings with the same digest")
         return errors
@@ -337,7 +340,9 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
     # 8 (criteria 8 to 10). Each disposition matches its applied entry in both directions.
     applied_by_digest: dict[str, dict] = {}
     for a in applied:
-        if not isinstance(a, dict) or a.get("entry_digest") in applied_by_digest:
+        if (not isinstance(a, dict) or not isinstance(a.get("entry_digest"), str)
+                or not _is_digest_list(a.get("finding_digests"))
+                or a["entry_digest"] in applied_by_digest):
             errors.append("the applied list holds a malformed or repeated entry")
             return errors
         applied_by_digest[a["entry_digest"]] = a
@@ -356,18 +361,16 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
                 or a.get("field") != f.get("field")):
             errors.append(f"finding {f['digest']}: its disposition does not match an applied entry")
     committed = {entry_digest(r): r for r in resolutions}
-    # The accepted corrections give the delivered values of each corrected field.
+    # The accepted corrections give the delivered values of each corrected field, and the
+    # check-3 flags of the delivered bars.
     try:
         delivered = _delivered_values(doc.get("corrections"))
+        check3 = _delivered_large_move_flags(history, prereg, delivered) if delivered else {}
     except _MalformedReport as exc:
         errors.append(str(exc))
         return errors
-    check3: dict[str, tuple[str, str]] | None = None  # computed on the first check-3 digest
 
     def is_check3_flag(digest: str, symbol: object, session: object) -> bool:
-        nonlocal check3
-        if check3 is None:
-            check3 = _delivered_large_move_flags(history, prereg, delivered)
         return check3.get(digest) == (symbol, session)
 
     errors.extend(_corrections_errors(doc["corrections"], applied_by_digest, finding_by_digest,
@@ -425,6 +428,10 @@ class _MalformedReport(ValueError):
 _PRICE_FIELDS = ("open", "close")
 
 
+def _is_digest_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(d, str) for d in value)
+
+
 def _delivered_values(corrections: object) -> dict[tuple[str, str, str], Decimal]:
     """The delivered value of each corrected field, keyed by symbol, day and field: the
     old value of each accepted correction. Each old value must be a finite positive price."""
@@ -433,7 +440,8 @@ def _delivered_values(corrections: object) -> dict[tuple[str, str, str], Decimal
     delivered: dict[tuple[str, str, str], Decimal] = {}
     for c in corrections:
         if (not isinstance(c, dict) or not isinstance(c.get("symbol"), str)
-                or not isinstance(c.get("day"), str) or c.get("field") not in _PRICE_FIELDS):
+                or not isinstance(c.get("day"), str) or c.get("field") not in _PRICE_FIELDS
+                or not isinstance(c.get("entry_digest"), str) or not _is_digest_list(c.get("finding_digests"))):
             raise _MalformedReport("the acceptance report has a malformed corrections list")
         key = (c["symbol"], c["day"], c["field"])
         try:
@@ -464,7 +472,12 @@ def _delivered_large_move_flags(history: History, prereg: Prereg,
             day = b.day.isoformat()
             values = {f: delivered[(symbol, day, f)] for f in _PRICE_FIELDS if (symbol, day, f) in delivered}
             bars.append(replace(b, **values) if values else b)
-        for issue in large_move_flags(symbol, tuple(bars), history.splits.get(symbol, ()), prereg.quality):
+        try:
+            issues = large_move_flags(symbol, tuple(bars), history.splits.get(symbol, ()), prereg.quality)
+        except ArithmeticError as exc:
+            raise _MalformedReport(f"the delivered values of {symbol} cannot be checked: "
+                                   f"{type(exc).__name__}") from exc
+        for issue in issues:
             flags[issue.record_digest] = (symbol, issue.day.isoformat())
     return flags
 

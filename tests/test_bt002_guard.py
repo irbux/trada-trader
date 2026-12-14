@@ -332,6 +332,41 @@ def test_review_r1_5_an_old_value_that_is_not_a_finite_positive_price_is_a_guard
     _refuses(env, "the old value is not a finite positive price")
 
 
+# --- review round 2, point 5: malformed values give guard errors ---------------------------------
+
+def _nested_in_corrections(doc):
+    doc["corrections"][0]["finding_digests"].append([])
+
+
+def _nested_in_applied(doc):
+    doc["second_source_check"]["applied"][0]["finding_digests"].append([])
+
+
+def _list_as_finding_digest(doc):
+    doc["second_source_check"]["findings"][0]["digest"] = []
+
+
+def _oversize_old_value(doc):
+    doc["corrections"][0]["old_value"] = "1e1000000"
+
+
+@pytest.mark.parametrize("change,match", [
+    (_nested_in_corrections, "the acceptance report has a malformed corrections list"),
+    (_nested_in_applied, "the applied list holds a malformed or repeated entry"),
+    (_list_as_finding_digest, "the second_source_check holds a finding digest that is not a string"),
+    (_oversize_old_value, "the delivered values of SPY cannot be checked: Overflow"),
+])
+def test_review_r2_5_a_malformed_digest_or_an_oversize_old_value_is_a_guard_error(
+        tmp_path, monkeypatch, change, match):
+    env = _joined_env(tmp_path, monkeypatch)
+    original = env.report()
+    rewrite_report(env, change)
+    _refuses(env, match)
+    rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
+    result = guard(env)
+    assert result.ok, result.errors
+
+
 def test_10_2_missing_field_findings_that_name_the_open_confirmation_are_refused(tmp_path, monkeypatch):
     env = _missing_env(tmp_path, monkeypatch)
 
