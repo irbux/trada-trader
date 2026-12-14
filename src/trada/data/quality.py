@@ -817,6 +817,10 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
 _EFFECTIVE_TERMS = ("split", "adjusted", "trading")
 
 
+# A year in a passage: 4 digits, or 2 digits after an apostrophe ("'09", "’09").
+_YEAR_TOKEN = r"(?<!\d)(\d{4})(?!\d)|['‘’`´]\s?\d{2}(?!\d)"
+
+
 def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, notice_date: date) -> date:
     """The first split-adjusted trading date that the notice states (PR #11 SME round 2,
     blocker 1). The private file quotes, from the same saved copy as the notice date, the
@@ -854,13 +858,22 @@ def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, not
     if full and not _quotation_date_complete(quoted, text):
         raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
     if partial:
-        # The notice year applies only to a passage that states no year ("July 24th of 2009").
-        if re.search(r"\d{4}", quoted):
+        # The notice year applies only to a passage that states no year ("July 24th of 2009",
+        # "July 24th, '09").
+        if re.search(_YEAR_TOKEN, quoted):
             raise CorrectionError("the effective passage states a year that is not part of its date")
         # A month and day cut from a full date ("July 24" of "July 24, 2009") is refused.
         at = text.index(quoted) + partial[0][0]
         if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", text[at:]):
             raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
+        # The rest of its sentence in the saved copy states no other year: a quotation cut
+        # before " of 2009" or ", '09" does not take the notice year. A 2-digit year is
+        # always refused.
+        rest = re.match(r"[^.;\n]*", text[at:]).group(0)
+        for y in re.finditer(_YEAR_TOKEN, rest):
+            if y.group(1) is None or int(y.group(1)) != notice_date.year:
+                raise CorrectionError("the saved copy states another year after the first "
+                                      "split-adjusted trading date")
     effective = next(iter(dates))
     if effective <= notice_date:
         raise CorrectionError("the first split-adjusted trading date is not after the notice date")

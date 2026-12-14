@@ -262,6 +262,54 @@ def test_review_1_a_notice_with_the_split_year_or_no_year_clears_the_split(tmp_p
     assert result.ok, result.errors
 
 
+def _eem_2008_copy_and_quote(monkeypatch, copy_stated, quoted_stated):
+    """The 2008 supplement: the saved copy states the effective date as ``copy_stated``,
+    and the quotation ends with ``quoted_stated`` (with no final period)."""
+    n = dict(NOTICES["supplement_2008"])
+    n["copy"] = n["copy"].replace("July 24th.", copy_stated + ".")
+    n["effective"] = n["effective"].replace("July 24th.", quoted_stated)
+    assert n["effective"] in n["copy"]
+    monkeypatch.setitem(NOTICES, "supplement_2008", n)
+
+
+def _check_and_snapshot(env, issues, splits, match):
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert match in out, out
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+
+
+@pytest.mark.parametrize("copy_stated", ["July 24th of 2009", "July 24th in 2009", "July 24th, \u201909",
+                                         "July 24th, '09", "July 24th (2009)", "July 24th, \u201908"])
+def test_review_r1_1_a_copy_with_a_year_after_the_cut_quotation_is_refused(tmp_path, monkeypatch, copy_stated):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_copy_and_quote(monkeypatch, copy_stated, "July 24th")
+    _check_and_snapshot(env, issues, splits, "the saved copy states another year after the first "
+                                             "split-adjusted trading date")
+
+
+@pytest.mark.parametrize("quoted_stated", ["July 24th, \u201909", "July 24th, '09", "July 24th, \u201908"])
+def test_review_r1_1_a_quotation_with_a_2_digit_year_is_refused(tmp_path, monkeypatch, quoted_stated):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_copy_and_quote(monkeypatch, quoted_stated, quoted_stated)
+    _check_and_snapshot(env, issues, splits, "the effective passage states a year that is not part of its date")
+
+
+def test_review_r1_1_a_copy_with_the_notice_year_after_the_cut_quotation_passes(tmp_path, monkeypatch):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_copy_and_quote(monkeypatch, "July 24th of 2008", "July 24th")
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    result = guard(env)
+    assert result.ok, result.errors
+
+
 @pytest.mark.parametrize("text,day", [
     ("August 1st, 2009", date(2009, 8, 1)), ("July 2nd, 2009", date(2009, 7, 2)),
     ("July 3rd, 2009", date(2009, 7, 3)), ("July 24th, 2009", date(2009, 7, 24)),
