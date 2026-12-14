@@ -310,6 +310,45 @@ def test_review_r1_1_a_copy_with_the_notice_year_after_the_cut_quotation_passes(
     assert result.ok, result.errors
 
 
+ANOTHER_YEAR = "the saved copy states another year after the first split-adjusted trading date"
+NOT_COMPLETE = "the first split-adjusted trading date is not complete at its position in the saved copy"
+
+
+@pytest.mark.parametrize("copy_stated,quoted_stated,match", [
+    ("July 24th of\n2009", "July 24th", ANOTHER_YEAR),
+    ("July 24th,\n'09", "July 24th", ANOTHER_YEAR),
+    ("July 24th,\n\u201909", "July 24th", ANOTHER_YEAR),
+    ("July 24th\n2009", "July 24th", NOT_COMPLETE),
+    ("July 24th (\n2009)", "July 24th", ANOTHER_YEAR),
+    ("July 24th of\n  2009", "July 24th", ANOTHER_YEAR),
+    ("July 24th, 09", "July 24th", ANOTHER_YEAR),
+    ("July 24th, 09", "July 24th, 09", ANOTHER_YEAR),
+    ("July 24th 09", "July 24th 09", ANOTHER_YEAR),
+    ("July 24th, 08", "July 24th, 08", ANOTHER_YEAR),
+    ("July 24th,\n08", "July 24th", ANOTHER_YEAR),
+])
+def test_review_r2_1_a_year_that_continues_the_date_across_whitespace_is_refused(
+        tmp_path, monkeypatch, copy_stated, quoted_stated, match):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_copy_and_quote(monkeypatch, copy_stated, quoted_stated)
+    _check_and_snapshot(env, issues, splits, match)
+
+
+@pytest.mark.parametrize("copy_stated", ["July 24th.\nThe 2009 annual report follows",
+                                         "July 24th of\n2008"])
+def test_review_r2_1_a_yearless_date_or_the_notice_year_on_the_next_line_passes(
+        tmp_path, monkeypatch, copy_stated):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_copy_and_quote(monkeypatch, copy_stated, "July 24th")
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    result = guard(env)
+    assert result.ok, result.errors
+
+
 @pytest.mark.parametrize("text,day", [
     ("August 1st, 2009", date(2009, 8, 1)), ("July 2nd, 2009", date(2009, 7, 2)),
     ("July 3rd, 2009", date(2009, 7, 3)), ("July 24th, 2009", date(2009, 7, 24)),

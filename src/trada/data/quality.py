@@ -819,6 +819,10 @@ _EFFECTIVE_TERMS = ("split", "adjusted", "trading")
 
 # A year in a passage: 4 digits, or 2 digits after an apostrophe ("'09", "’09").
 _YEAR_TOKEN = r"(?<!\d)(\d{4})(?!\d)|['‘’`´]\s?\d{2}(?!\d)"
+# A year that continues a month and day: an ordinal suffix, then whitespace, a comma, an
+# opening parenthesis, "of" or "in", an apostrophe, and 2 or 4 digits.
+_YEAR_CONTINUATION = (r"(?:st|nd|rd|th)?\s*(?:,|\(|of\b|in\b)?\s*['‘’`´]?\s*"
+                      r"(\d{2}|\d{4})(?!\d)")
 
 
 def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, notice_date: date) -> date:
@@ -866,10 +870,18 @@ def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, not
         at = text.index(quoted) + partial[0][0]
         if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", text[at:]):
             raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
+        # A number that continues the date across any whitespace, line breaks included, is
+        # its year ("July 24th of\n2009", "July 24th, 09"). Only the notice year in 4 digits
+        # passes; a 2-digit year, with or without an apostrophe, is ambiguous and refused.
+        cont = re.match(_YEAR_CONTINUATION, text[at:])
+        if cont and (len(cont.group(1)) != 4 or int(cont.group(1)) != notice_date.year):
+            raise CorrectionError("the saved copy states another year after the first "
+                                  "split-adjusted trading date")
         # The rest of its sentence in the saved copy states no other year: a quotation cut
         # before " of 2009" or ", '09" does not take the notice year. A 2-digit year is
-        # always refused.
-        rest = re.match(r"[^.;\n]*", text[at:]).group(0)
+        # always refused. A single line break does not end the sentence; a period, a
+        # semicolon or an empty line does.
+        rest = re.match(r"(?:[^.;\n]|\n(?![ \t]*\n))*", text[at:]).group(0)
         for y in re.finditer(_YEAR_TOKEN, rest):
             if y.group(1) is None or int(y.group(1)) != notice_date.year:
                 raise CorrectionError("the saved copy states another year after the first "
