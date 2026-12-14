@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import os
 import socket
+# Import ssl before the socket guard replaces socket.socket: ssl subclasses it at import.
+# Without this, a module that imports trada_fetch inside a test fails when it runs alone
+# (an order dependence). The guard still blocks every socket a test opens.
+import ssl  # noqa: F401
 from pathlib import Path
 
 import pytest
@@ -11,13 +15,48 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def session_basetemp(root: Path, pid: int) -> Path:
+    """The base folder of 1 test session: <root>/.tmp/pytest/run-<pid>.
+
+    pytest removes its whole base folder when a session starts. With 1 shared folder, a
+    second session (for example a side run while the full suite runs) removed the
+    tmp_path trees of the first session, and a test of the first session failed with a
+    missing file. This was the cause of the PR #9 failure of
+    test_invalid_supply_is_refused[notice_on_ex], which passed alone. Each session now
+    has its own folder. The folders of sessions that ended are removed here."""
+    import shutil
+    parent = root / ".tmp" / "pytest"
+    parent.mkdir(parents=True, exist_ok=True)
+    for old in parent.glob("run-*"):
+        try:
+            other = int(old.name[4:])
+        except ValueError:
+            continue
+        if other != pid and not _pid_alive(other):
+            for path in old.rglob("*"):
+                try:
+                    os.chmod(path, 0o777)
+                except OSError:
+                    pass
+            shutil.rmtree(old, ignore_errors=True)
+    return parent / f"run-{pid}"
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     # Every test state directory is a tmp_path below <repository root>/.tmp/pytest.
     if not config.option.basetemp:
-        # pytest creates the base folder but not its parent.
-        (REPO_ROOT / ".tmp").mkdir(exist_ok=True)
-        config.option.basetemp = str(REPO_ROOT / ".tmp" / "pytest")
+        config.option.basetemp = str(session_basetemp(REPO_ROOT, os.getpid()))
 
 
 class NetworkBlocked(AssertionError):
@@ -62,6 +101,10 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # leaks into a test (E1). Tests never use a real key.
     monkeypatch.delenv("EODHD_API_TOKEN", raising=False)
     monkeypatch.delenv("EODHD_API_URL", raising=False)
+    # The registration id selects the registration files; the code has no default id
+    # (draft 3.2). The existing fetch tests use base-trend-001; a test of another id, or
+    # of a missing id, sets or removes it.
+    monkeypatch.setenv("TRADA_REGISTRATION", "base-trend-001")
 
 
 @pytest.fixture(autouse=True)

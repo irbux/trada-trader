@@ -121,7 +121,7 @@ def test_t52_guard_refuses_without_build_and_vintage(tmp_path):
     import trada
     repo = _git_repo(tmp_path)
     limits, _ = load_limits(REPO / "config" / "limits.toml")
-    result = authorize_real_run(prereg_dir=repo / "prereg", limits=limits,
+    result = authorize_real_run(prereg_dir=repo / "prereg", registration_id="base-trend-001", limits=limits,
                                 sizing_config=None, allowed_symbols=limits.allowed_symbols,
                                 calendar=CAL, research_dir=tmp_path / "research",
                                 package_dir=Path(trada.__file__).resolve().parent,
@@ -270,7 +270,7 @@ def test_t52_guard_passes_complete_scenario(tmp_path, monkeypatch):
     from trada.config import SizingConfig
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
-    result = authorize_real_run(prereg_dir=repo / "prereg", limits=limits,
+    result = authorize_real_run(prereg_dir=repo / "prereg", registration_id="base-trend-001", limits=limits,
                                 sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
                                 calendar=CAL, research_dir=research,
                                 package_dir=Path(trada.__file__).resolve().parent,
@@ -288,7 +288,7 @@ def test_t77_real_window_has_no_later_rows(tmp_path, monkeypatch):
     limits, _ = load_limits(REPO / "config" / "limits.toml")
     sizing = SizingConfig(p.sizing.headroom, p.sizing.rebalance_band, p.sizing.min_order_notional_usd,
                           p.sizing.share_mode, p.sizing.quantity_step)
-    result = authorize_real_run(prereg_dir=repo / "prereg", limits=limits,
+    result = authorize_real_run(prereg_dir=repo / "prereg", registration_id="base-trend-001", limits=limits,
                                 sizing_config=sizing, allowed_symbols=limits.allowed_symbols,
                                 calendar=CAL, research_dir=research,
                                 package_dir=Path(trada.__file__).resolve().parent,

@@ -201,6 +201,10 @@ class EodhdSource(_Adapter):
 
     name = "eodhd"
     data_host = "eodhd.com"
+    # The vendor identity comes from the adapter, not the registration (draft section 4):
+    # a schema-8 registration names no vendor. The generation manifest records both.
+    plan = "EOD Historical Data: All World"
+    terms_version = "2026-12-08"
 
     def __init__(self, opener: Opener | None = None, *, retrieval_time: datetime | None = None,
                  cutoff: date | None = None) -> None:

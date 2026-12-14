@@ -29,9 +29,10 @@ from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_content_digest,
                               event_content_digest, generation_digest, _parse_csv_bytes,
                               row_to_bar, rows_to_events)
 from trada.data.calendar import ExchangeCalendar
-from trada.prereg import (Approval, Prereg, PreregError, check_fold_dates,
-                          check_limits_and_sizing, load_approval, load_build, load_registration,
-                          load_resolutions, load_vintages)
+from trada.prereg import (Approval, Prereg, PreregError, RegistrationPaths, check_fold_dates,
+                          check_limits_and_sizing, check_lineage, check_registration_names,
+                          load_approval, load_build, load_registration, load_resolutions,
+                          load_vintages, registration_paths)
 
 
 class GuardError(ValueError):
@@ -114,26 +115,32 @@ def _requested_registration_errors(requested_path: str | Path | None, prereg: Pr
     return []
 
 
-def _approved_inputs_errors(pdir: Path, prereg: Prereg, approval: Approval) -> list[str]:
+def _approved_inputs_errors(paths: RegistrationPaths, prereg: Prereg, approval: Approval) -> list[str]:
     """The registration, evidence and initial resolutions hashes equal the approval
     file (item 2). The resolutions file may grow by valid confirmations, so only its
-    initial content is fixed."""
+    initial content is fixed. The approval and the resolutions file must name this
+    registration (draft 3.1), and the lineage must hold in the folder (A.5)."""
     errors: list[str] = []
     try:
         if prereg.sha256 != approval.registration_sha256:
             errors.append("the registration differs from the approved hash")
-        evidence_sha = sha256_hex((pdir / "base-trend-001.evidence.md").read_bytes())
+        evidence_sha = sha256_hex(paths.evidence.read_bytes())
         if evidence_sha != approval.evidence_sha256:
             errors.append("the evidence file differs from the approved hash")
-        resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
+        resolutions = load_resolutions(paths.resolutions, registration_schema=prereg.schema)
         if sha256_hex(resolutions.initial_bytes) != approval.resolutions_initial_sha256:
             errors.append("the initial resolutions differ from the approved hash")
+        check_registration_names(prereg, approval=approval, resolutions=resolutions)
     except (OSError, PreregError) as exc:
         errors.append(f"an approved input is missing or invalid: {exc}")
+    try:
+        check_lineage(prereg, paths.registration.parent)
+    except (OSError, PreregError) as exc:
+        errors.append(f"the lineage check failed: {exc}")
     return errors
 
 
-def _build_errors(prereg: Prereg, pdir: Path, package_dir: Path,
+def _build_errors(prereg: Prereg, paths: RegistrationPaths, package_dir: Path,
                   limits: Limits | None, sizing_config: SizingConfig | None) -> tuple[list[str], Any]:
     """The running source tree and effective settings equal the newest build entry
     (item 3, condition 3). A later reviewed build does not invalidate an unchanged
@@ -141,7 +148,8 @@ def _build_errors(prereg: Prereg, pdir: Path, package_dir: Path,
     errors: list[str] = []
     build = None
     try:
-        build = load_build(pdir / "base-trend-001.build.toml")
+        build = load_build(paths.build)
+        check_registration_names(prereg, build=build)
         if source_tree_digest(package_dir) != build.source_tree_digest:
             errors.append("the running source tree differs from the reviewed build")
         if limits is not None and sizing_config is not None:
@@ -216,6 +224,176 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
     return manifest["files"], snap_digest, history, manifest
 
 
+_COUNT_KEYS = ("regular", "no_trade", "no_eligible_price", "in_band", "price_gap",
+               "missing_kibot_bar", "vendor_bar_without_price")
+_PERMITTED = {"price_gap": ("confirm_reported_value", "correct_fact"),
+              "missing_kibot_bar": ("confirm_reported_value",)}
+
+
+def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: dict,
+                           history: History, resolutions) -> list[str]:
+    """The guard checks for a schema-8 report (draft 1.5, guard checks 1 to 8, and the
+    criteria 7 to 10 of draft section 7). The guard does not read the second-source files
+    and does not run check 12 again: it reconciles the accepted report with the snapshot
+    and the committed resolutions. An incomplete report fails, also when its digest equals
+    the vintage entry."""
+    from decimal import Decimal, InvalidOperation
+    from trada.data.quality import check_fixed_close, entry_digest
+    errors: list[str] = []
+    if doc.get("schema") != "trada/acceptance/3" or doc.get("passing") is not True:
+        return ["the acceptance report is not a passing schema-3 report"]
+    if doc.get("snapshot_digest") != vintage.snapshot_digest or doc.get("scope") != vintage.scope:
+        errors.append("the acceptance report names another snapshot or scope")
+    # The vendor identity comes from the accepted vintage (draft section 4).
+    if not (vintage.source == doc.get("source") == manifest.get("source")
+            and vintage.plan == doc.get("plan") == manifest.get("plan")):
+        errors.append("the source or plan of the vintage, the report and the snapshot differ")
+    if not doc.get("vendor_hosts"):
+        errors.append("the acceptance report has an empty vendor host list")
+    acc = prereg.acceptance
+    # 2. The fixed-close control passes on the snapshot rows, and its block is present.
+    fc = doc.get("fixed_close")
+    try:
+        fc_ok = (isinstance(fc, dict) and fc.get("symbol") == acc["fixed_close_symbol"]
+                 and fc.get("session") == acc["fixed_close_session"]
+                 and Decimal(str(fc.get("value"))) == acc["fixed_close_usd"]
+                 and fc.get("outcome") in ("as_delivered", "after_correct_fact"))
+    except InvalidOperation:
+        fc_ok = False
+    if not fc_ok:
+        errors.append("the acceptance report has no valid fixed_close block")
+    failure = check_fixed_close(history, acc["fixed_close_symbol"],
+                                date.fromisoformat(acc["fixed_close_session"]), acc["fixed_close_usd"])
+    if failure:
+        errors.append(failure)
+    block = doc.get("second_source_check")
+    if not isinstance(block, dict):
+        errors.append("the acceptance report has no second_source_check block (a skipped comparison)")
+        return errors
+    # 3. The rule equals the registration.
+    rule = {"second_source": acc["second_source"], "fields": list(acc["second_source_fields"]),
+            "gross_error_limit_bps": str(acc["gross_error_limit_bps"]),
+            "scope": acc["second_source_scope"],
+            "missing_second_source_bar": acc["missing_second_source_bar"]}
+    if block.get("rule") != rule:
+        errors.append("the second_source_check rule differs from the registration")
+    # 4. The inputs and the counts name each required symbol and each year of its bars.
+    required = list(prereg.symbols)
+    if prereg.risk_free_proxy and prereg.risk_free_proxy not in required:
+        required.append(prereg.risk_free_proxy)
+    inputs, counts = block.get("inputs"), block.get("counts")
+    if not isinstance(inputs, dict) or set(inputs) != set(required):
+        errors.append("the second_source_check inputs do not name each required symbol")
+    if not isinstance(counts, dict) or set(counts) != set(required) or set(history.symbols) != set(required):
+        errors.append("the second_source_check counts do not name each required symbol")
+        return errors
+    findings = block.get("findings")
+    applied = block.get("applied")
+    if not isinstance(findings, list) or not isinstance(applied, list):
+        errors.append("the second_source_check findings or applied list is missing")
+        return errors
+    # 7. Each raw finding has a unique digest.
+    digests = [f.get("digest") for f in findings if isinstance(f, dict)]
+    if len(digests) != len(findings) or len(set(digests)) != len(digests):
+        errors.append("the second_source_check holds 2 findings with the same digest")
+        return errors
+    # The findings of each symbol, year and reason; each reason must equal its count.
+    by_year: dict[tuple, int] = {}
+    for f in findings:
+        key = (f.get("symbol"), str(f.get("session", ""))[:4], f.get("reason"))
+        by_year[key] = by_year.get(key, 0) + 1
+    # 5 and 6. The counts reconcile with the snapshot bars of all classes.
+    for symbol in required:
+        snap: dict[str, dict[str, int]] = {}
+        for bar in history.bars_of(symbol):
+            year = snap.setdefault(str(bar.day.year), {"regular": 0, "no_trade": 0, "no_eligible_price": 0})
+            year[bar.bar_class] += 1
+        given = counts.get(symbol)
+        extra = {k[1] for k in by_year if k[0] == symbol} - set(snap)
+        if extra:
+            errors.append(f"the findings of {symbol} name a year with no snapshot bar")
+        if not isinstance(given, dict) or set(given) != set(snap):
+            errors.append(f"the second_source_check counts of {symbol} omit or add a year")
+            continue
+        for year, classes in snap.items():
+            c = given[year]
+            if not isinstance(c, dict) or set(c) != set(_COUNT_KEYS) or not all(
+                    isinstance(c[k], int) and not isinstance(c[k], bool) and c[k] >= 0 for k in _COUNT_KEYS):
+                errors.append(f"the second_source_check counts of {symbol} {year} are malformed")
+                continue
+            bars = sum(classes.values())
+            if any(c[k] != classes[k] for k in classes):
+                errors.append(f"the bar counts of {symbol} {year} differ from the snapshot")
+            if (c["in_band"] + c["price_gap"] + c["missing_kibot_bar"]
+                    + 2 * c["vendor_bar_without_price"]) != 2 * bars:
+                errors.append(f"the field counts of {symbol} {year} do not reconcile with the snapshot")
+            if c["in_band"] + c["price_gap"] > 2 * classes["regular"]:
+                errors.append(f"the compared fields of {symbol} {year} exceed the regular bars")
+            if any(by_year.get((symbol, year, reason), 0) != c[reason]
+                   for reason in ("price_gap", "missing_kibot_bar", "vendor_bar_without_price")):
+                errors.append(f"the findings of {symbol} {year} do not equal the counts")
+    # 8 (criteria 8 to 10). Each disposition matches its applied entry in both directions.
+    applied_by_digest: dict[str, dict] = {}
+    for a in applied:
+        if not isinstance(a, dict) or a.get("entry_digest") in applied_by_digest:
+            errors.append("the applied list holds a malformed or repeated entry")
+            return errors
+        applied_by_digest[a["entry_digest"]] = a
+    finding_by_digest = {f["digest"]: f for f in findings}
+    for f in findings:
+        dispositions = f.get("dispositions")
+        if not isinstance(dispositions, list) or len(dispositions) != 1:
+            errors.append(f"finding {f['digest']}: it needs exactly 1 disposition")
+            continue
+        d = dispositions[0]
+        a = applied_by_digest.get(d.get("entry_digest"))
+        if (a is None or a.get("kind") != d.get("kind")
+                or d.get("kind") not in _PERMITTED.get(f.get("reason"), ())
+                or f["digest"] not in (a.get("finding_digests") or ())
+                or a.get("symbol") != f.get("symbol") or a.get("session") != f.get("session")
+                or a.get("field") != f.get("field")):
+            errors.append(f"finding {f['digest']}: its disposition does not match an applied entry")
+    committed = {entry_digest(r): r for r in resolutions}
+    for a in applied:
+        named = list(a.get("finding_digests") or ())
+        own = [d for d in named if d in finding_by_digest]
+        other = [d for d in named if d not in finding_by_digest]
+        # Only 1 shared entry is permitted: a check-3 flag and a measured check-12 finding
+        # of the same corrected close (criterion 9).
+        if len(own) != 1 or (other and not (a.get("kind") == "correct_fact"
+                                            and a.get("field") == "close" and len(other) == 1)):
+            errors.append(f"applied entry {a['entry_digest']}: it must clear exactly 1 check-12 finding")
+            continue
+        disp = finding_by_digest[own[0]].get("dispositions") or [{}]
+        if disp[0].get("entry_digest") != a["entry_digest"]:
+            errors.append(f"applied entry {a['entry_digest']}: its finding names another entry")
+        # 7. Each applied entry equals 1 committed entry.
+        r = committed.get(a["entry_digest"])
+        if (r is None or r.kind != a.get("kind") or r.field != a.get("field")
+                or r.record_digest != a.get("record_digest")
+                or r.replacement_digest != a.get("replacement_digest")):
+            errors.append(f"applied entry {a['entry_digest']}: it differs from the committed entry")
+            continue
+        # The final bar digest equals the content digest of that bar in the snapshot.
+        try:
+            bar = history.bar_on(a["symbol"], date.fromisoformat(a["session"]))
+        except (KeyError, ValueError, TypeError):
+            bar = None
+        if bar is None or bar_content_digest([_bar_row(bar)]) != a.get("final_bar_digest"):
+            errors.append(f"applied entry {a['entry_digest']}: the final bar digest differs from the snapshot")
+    # Each committed check-12 confirmation is in the applied list.
+    applied_digests = set(applied_by_digest)
+    for digest, r in committed.items():
+        if r.kind == "confirm_reported_value" and r.field and digest not in applied_digests:
+            errors.append(f"resolution {r.record_digest}: the committed check-12 entry is not applied in the report")
+    return errors
+
+
+def _bar_row(bar) -> dict:
+    from trada.data.cache import bar_to_row
+    return bar_to_row(bar)
+
+
 def _quality_errors(history: History, prereg: Prereg, resolutions, research: Path,
                     vendor_hosts: tuple[str, ...] = (), source_url_validator=None,
                     applied_supplies: dict | None = None,
@@ -246,16 +424,24 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
                                                      fee_sha256=prereg.fees.document_sha256,
                                                      source_url_validator=source_url_validator)
         errors.extend(conf_errors)
+        schema8 = prereg.schema == "trada/prereg/8"
+        from trada.data.quality import entry_digest
         for res in resolutions:
             if res.kind == "supply_missing_fact":
                 listed = (applied_supplies or {}).get(res.record_digest)
-                if listed is None or listed.get("replacement_digest") != res.replacement_digest:
+                if (listed is None or listed.get("replacement_digest") != res.replacement_digest
+                        or (schema8 and listed.get("entry_digest") != entry_digest(res))):
                     errors.append(f"resolution {res.record_digest}: supply_missing_fact was not applied at acceptance")
             elif res.kind == "correct_fact":
+                # Schema 8: the digest of the full committed entry, with quotation_sha256,
+                # must equal the accepted correction. A changed private file with its new
+                # public hash under the same finding fails (criterion 16).
                 listed = (applied_corrections or {}).get(res.record_digest)
-                if listed is None or listed.get("replacement_digest") != res.replacement_digest:
+                if (listed is None or listed.get("replacement_digest") != res.replacement_digest
+                        or (schema8 and (listed.get("entry_digest") != entry_digest(res)
+                                         or listed.get("field") != res.field))):
                     errors.append(f"resolution {res.record_digest}: correct_fact was not applied at acceptance")
-        corrected_bars = [(c["symbol"], date.fromisoformat(c["day"]))
+        corrected_bars = [(c["symbol"], date.fromisoformat(c["day"]), c.get("field", "close"))
                           for c in (applied_corrections or {}).values()]
         unresolved = confirmed_correction_issues(report.unresolved(verified), corrected_bars)
         if not report.field_definitions_ok or unresolved:
@@ -266,7 +452,8 @@ def _quality_errors(history: History, prereg: Prereg, resolutions, research: Pat
 
 
 def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Path,
-                              package_dir: str | Path, limits: Limits | None = None,
+                              package_dir: str | Path, registration_id: str,
+                              limits: Limits | None = None,
                               sizing_config: SizingConfig | None = None,
                               need_ledger: bool = True,
                               requested_path: str | Path | None = None) -> tuple[list[str], Any]:
@@ -278,18 +465,21 @@ def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Pat
     Return (errors, approved registration); fetch uses that object and never reopens the
     file (X4, review 5). The registration is None when it cannot be loaded."""
     errors: list[str] = []
-    pdir, research = Path(prereg_dir), Path(research_dir)
+    research = Path(research_dir)
     try:
-        prereg = load_registration(pdir / "base-trend-001.toml")
+        paths = registration_paths(prereg_dir, registration_id)
+        prereg = load_registration(paths.registration)
+        if prereg.id != registration_id:
+            raise PreregError(f"the registration file {paths.registration.name} holds the id {prereg.id!r}")
     except (PreregError, OSError) as exc:
         return [f"the registration is missing or invalid: {exc}"], None
     errors.extend(_requested_registration_errors(requested_path, prereg))
     try:
-        approval = load_approval(pdir / "base-trend-001.approval.toml")
-        errors.extend(_approved_inputs_errors(pdir, prereg, approval))
+        approval = load_approval(paths.approval)
+        errors.extend(_approved_inputs_errors(paths, prereg, approval))
     except (PreregError, OSError) as exc:
         errors.append(f"the approval is missing or invalid: {exc}")
-    build_errors, _ = _build_errors(prereg, pdir, Path(package_dir), limits, sizing_config)
+    build_errors, _ = _build_errors(prereg, paths, Path(package_dir), limits, sizing_config)
     errors.extend(build_errors)
     if need_ledger:
         try:
@@ -315,12 +505,13 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                        sizing_config: SizingConfig | None,
                        allowed_symbols: tuple[str, ...], calendar: ExchangeCalendar,
                        research_dir: str | Path, package_dir: str | Path,
-                       window: str, pair: tuple[int, int],
+                       window: str, pair: tuple[int, int], registration_id: str,
                        requested_path: str | Path | None = None,
                        source_url_validator=None) -> GuardResult:
     errors: list[str] = []
-    pdir = Path(prereg_dir)
     research = Path(research_dir)
+    # The id selects the 6 files; the code has no default id (draft 3.2).
+    paths = registration_paths(prereg_dir, registration_id)
 
     # The guard itself enforces the PR B window and pair (item 2, R-11).
     if window != "train-1":
@@ -328,12 +519,14 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     if tuple(pair) != (1, 0):
         errors.append("the real-data path authorizes only the pair (1, 0) (R-11)")
 
-    prereg = load_registration(pdir / "base-trend-001.toml")
-    approval = load_approval(pdir / "base-trend-001.approval.toml")
-    resolutions = load_resolutions(pdir / "base-trend-001.resolutions.toml")
+    prereg = load_registration(paths.registration)
+    if prereg.id != registration_id:
+        errors.append(f"the registration file {paths.registration.name} holds the id {prereg.id!r}")
+    approval = load_approval(paths.approval)
+    resolutions = load_resolutions(paths.resolutions, registration_schema=prereg.schema)
     resolutions_sha256 = resolutions.sha256
     try:
-        evidence_sha256 = sha256_hex((pdir / "base-trend-001.evidence.md").read_bytes())
+        evidence_sha256 = sha256_hex(paths.evidence.read_bytes())
     except OSError:
         evidence_sha256 = None
     initial_state_digest = hash_canonical({"initial_equity_usd": str(prereg.initial_equity_usd),
@@ -342,7 +535,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
 
     # 1. The registration, evidence and initial resolutions hashes equal the approval,
     #    and the caller's selected file resolves to the same approved bytes (B1).
-    errors.extend(_approved_inputs_errors(pdir, prereg, approval))
+    errors.extend(_approved_inputs_errors(paths, prereg, approval))
     errors.extend(_requested_registration_errors(requested_path, prereg))
 
     # 2. PR B applies confirm_reported_value, the split-notice supply_missing_fact and
@@ -353,7 +546,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
             errors.append(f"resolution {entry.record_digest}: kind {entry.kind!r} is not applied in PR B")
 
     # 3. The running source tree and effective settings equal the newest build entry.
-    build_errors, build = _build_errors(prereg, pdir, Path(package_dir), limits, sizing_config)
+    build_errors, build = _build_errors(prereg, paths, Path(package_dir), limits, sizing_config)
     errors.extend(build_errors)
 
     # 4. The registered limits and sizing equal the loaded config.
@@ -382,7 +575,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     applied_supplies: dict = {}
     applied_corrections: dict = {}
     try:
-        vintages = load_vintages(pdir / "base-trend-001.vintages.toml")
+        vintages = load_vintages(paths.vintages)
+        check_registration_names(prereg, vintages=vintages)
         vintages_sha256 = vintages.sha256
         vintage = vintages.newest
         if vintage is None:
@@ -412,6 +606,9 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                     reg = report_doc.get("registration", {})
                     if reg.get("sha256") != prereg.sha256 or reg.get("id") != prereg.id:
                         errors.append("the acceptance report names a different registration")
+                    if prereg.schema == "trada/prereg/8":
+                        errors.extend(_schema8_report_errors(report_doc, prereg, vintage, _manifest,
+                                                             history, resolutions.entries))
     except (GuardError, FileNotFoundError, OSError, PreregError) as exc:
         errors.append(f"vintage check failed: {exc}")
 

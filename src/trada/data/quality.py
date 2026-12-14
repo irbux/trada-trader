@@ -80,6 +80,15 @@ class Resolution:
     source_url_2: str = ""
     independent_source_2: str = ""
     quoted_2: str = ""
+    # Schema 8 (draft 1.4, items 26 and 27). The entry states the observation it resolves:
+    # the symbol, the session and the field. A check-12 confirmation states the share
+    # multiplier. The public file holds no quotation and no price: quotation_sha256 binds
+    # the private quotation file under <research>/acceptance/.
+    symbol: str = ""
+    session: str = ""
+    field: str = ""
+    share_multiplier: str = ""
+    quotation_sha256: str = ""
 
     def valid(self) -> bool:
         return (self.kind in RESOLUTION_KINDS and bool(self.record_digest)
@@ -89,6 +98,167 @@ class Resolution:
 
 class CorrectionError(ValueError):
     """A correction lacks evidence, applicability or a valid replacement."""
+
+
+def entry_digest(res: "Resolution") -> str:
+    """The digest of the full committed entry (draft 1.5, ``applied``). It binds every
+    public field, with the reviewer, the evidence and ``quotation_sha256``, so a changed
+    private file with its new public hash gives another entry digest (criterion 16)."""
+    from dataclasses import asdict
+    return hash_canonical(asdict(res))
+
+
+# --- the private quotation file (design items 27 and 28, draft 1.4 rules 7 and 10) -----
+
+QUOTATION_SCHEMA = "trada/quotation/1"
+_CENT = Decimal("0.01")
+
+
+def to_cent(value: Decimal) -> Decimal:
+    """The 1 rounding rule for prices compared to the cent: half-up, the same for a
+    confirmation and a correction (PR #11 SME round 1, finding 11). It never depends on
+    the active decimal context."""
+    from decimal import ROUND_HALF_UP
+    return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+_PRICE_FIELDS = ("open", "high", "low", "close", "volume")
+_FIELD_TERMS = {"open": ("open", "opening"), "high": ("high",), "low": ("low",),
+                "close": ("close", "closing"), "volume": ("volume",)}
+_ADJUSTED_TERMS = ("adj", "adjusted", "adjclose")
+# A notice heading must name the notice and no other document (item 28, design item 30):
+# a quoted prospectus date cannot prove a split notice date.
+_NOTICE_TERMS = ("split", "supplement", "notice", "announce", "announces", "announced",
+                 "announcement", "release")
+_OTHER_DOCUMENT_TERMS = ("prospectus", "report", "statement", "sai", "factsheet", "fact",
+                         "filing", "registration", "proxy", "annual", "semi")
+# Dates of other events that a notice states next to its own date (PR #11 review round 1):
+# the record date and the payable date are not the notice date.
+_OTHER_EVENT_TERMS = ("record", "payable", "payment", "effective", "ex")
+
+
+def _words(text: str) -> list[str]:
+    import re
+    # Split camelCase keys such as adjClose before the words are compared.
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    return re.findall(r"[a-z]+", text.lower())
+
+
+def named_price_fields(text: str) -> set[str]:
+    """The price fields a label or a quotation names (item 28). An adjusted close is its
+    own field: "Adj Close" names ``adjusted_close``, not ``close``."""
+    words = _words(text)
+    out: set[str] = set()
+    adjusted = any(w in _ADJUSTED_TERMS for w in words)
+    if adjusted:
+        out.add("adjusted_close")
+    for name, terms in _FIELD_TERMS.items():
+        if name == "close" and adjusted:
+            continue
+        if any(w in terms for w in words):
+            out.add(name)
+    return out
+
+
+def load_quotation_file(acceptance_dir, sha: str, *, finding_digest: str) -> dict:
+    """Read 1 private quotation file (item 27). The file is ``<sha>.json`` below the
+    acceptance folder, named by its SHA-256 as a saved copy is. The verifier checks the
+    SHA-256 of the file and that its finding digest equals the entry; then the caller reads
+    the quotations from it. Raise CorrectionError on any difference."""
+    import json
+    import re
+    from pathlib import Path
+    from trada.canonical import sha256_hex
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise CorrectionError("quotation_sha256 must name 1 private quotation file by its SHA-256")
+    path = Path(acceptance_dir) / f"{sha}.json"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise CorrectionError("the private quotation file is missing")
+    if sha256_hex(raw) != sha:
+        raise CorrectionError("the private quotation file digest differs from quotation_sha256")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise CorrectionError("the private quotation file is not JSON")
+    if not isinstance(doc, dict) or doc.get("schema") != QUOTATION_SCHEMA:
+        raise CorrectionError(f"the private quotation file schema must be {QUOTATION_SCHEMA!r}")
+    if doc.get("finding_digest") != finding_digest:
+        raise CorrectionError("the private quotation file names another finding digest")
+    return doc
+
+
+def _check_cell_record(cell, field: str, text: str) -> None:
+    """The record of the quoted cell (item 28, criteria 1 and 2): the column header or
+    the key of the cell, or for a filing the heading and the period. The record must occur
+    in the saved copy, and it must name exactly the field of the finding. A record that
+    names another price field, such as a High cell for a Close, is refused."""
+    if not isinstance(cell, dict):
+        raise CorrectionError("the quotation has no record of the quoted cell (column header, key or filing heading)")
+    kind = cell.get("kind")
+    if kind in ("column_header", "key"):
+        if set(cell) != {"kind", "label"}:
+            raise CorrectionError("a column header or key record holds exactly kind and label")
+        label = cell.get("label")
+    elif kind == "filing":
+        if set(cell) != {"kind", "heading", "period"}:
+            raise CorrectionError("a filing record holds exactly kind, heading and period")
+        label = cell.get("heading")
+        period = cell.get("period")
+        if not isinstance(period, str) or not period.strip() or period not in text:
+            raise CorrectionError("the filing period of the quoted cell is absent from the saved copy")
+    else:
+        raise CorrectionError("the quotation has no record of the quoted cell (column header, key or filing heading)")
+    if not isinstance(label, str) or not label.strip() or label not in text:
+        raise CorrectionError("the recorded header of the quoted cell is absent from the saved copy")
+    named = named_price_fields(label)
+    if named != {field}:
+        raise CorrectionError(f"the recorded header {label!r} does not name the field {field} "
+                              f"(it names {sorted(named) or 'no price field'})")
+
+
+def _check_attestation(doc: dict, res: "Resolution", field: str, multiplier: Decimal) -> None:
+    """The independent reviewer attests the field and the share basis, with the multiplier
+    (item 28, criterion 4). A multiplier other than 1 needs an attested share basis."""
+    att = doc.get("attestation")
+    if not isinstance(att, dict) or set(att) != {"reviewer", "field", "share_basis", "share_multiplier"}:
+        raise CorrectionError("the private quotation file has no reviewer attestation of the field and the share basis")
+    if att.get("reviewer") != res.reviewer or not res.reviewer or res.reviewer == res.author:
+        raise CorrectionError("the attestation is not by the independent reviewer of the entry")
+    if att.get("field") != field:
+        raise CorrectionError("the attestation names another field")
+    try:
+        attested = Decimal(str(att.get("share_multiplier")))
+    except Exception:
+        raise CorrectionError("the attested share multiplier is not a decimal")
+    if attested != multiplier:
+        raise CorrectionError("the attested share multiplier differs from the entry")
+    basis = att.get("share_basis")
+    if not isinstance(basis, str) or not basis.strip():
+        raise CorrectionError("the attestation states no share basis"
+                              + (" for a multiplier other than 1" if multiplier != 1 else ""))
+
+
+def _quoted_price(quotation, field: str, acceptance_dir, copy_sha: str) -> Decimal:
+    """1 price quotation of a private file: it names the verified saved copy, it occurs in
+    that copy, its cell record names the field, it names no other price field, and it
+    states exactly 1 complete number (draft 1.4, rule 7). Return that number."""
+    from pathlib import Path
+    if not isinstance(quotation, dict) or set(quotation) != {"copy_sha256", "quoted", "cell"}:
+        raise CorrectionError("a quotation holds exactly copy_sha256, quoted and cell")
+    if quotation["copy_sha256"] != copy_sha:
+        raise CorrectionError("the quotation names another saved copy than its source")
+    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
+    quoted = quotation["quoted"]
+    if not isinstance(quoted, str) or not quoted or quoted not in text:
+        raise CorrectionError("the quotation is absent from the saved copy")
+    _check_cell_record(quotation["cell"], field, text)
+    other = named_price_fields(quoted) - {field}
+    if other:
+        raise CorrectionError(f"the quotation names another price field ({', '.join(sorted(other))})")
+    value = quotation_number(quoted, text)
+    if value is None:
+        raise CorrectionError("the quotation must state exactly 1 complete number")
+    return value
 
 
 def verify_issuer_evidence(source_url: str, independent_source: str, acceptance_dir, *,
@@ -211,39 +381,77 @@ def _quotation_date_complete(quoted: str, text: str) -> bool:
 # A notice time must be US Eastern to compare with the exchange close (item 17). These
 # markers identify Eastern; a time marked with any other zone is not the exchange's time.
 _EASTERN_ZONES = ("et", "est", "edt", "eastern")
-_OTHER_ZONES = ("pt", "pst", "pdt", "ct", "cst", "cdt", "mt", "mst", "mdt", "utc", "gmt")
+_OTHER_ZONES = ("pt", "pst", "pdt", "ct", "cst", "cdt", "mt", "mst", "mdt", "utc", "gmt",
+                "pacific", "central", "mountain")
 
 
-def _quotation_notice_times(quoted: str) -> set:
-    """The US Eastern clock times the quotation states (item 17). AM/PM is resolved
-    ('4:30 PM' is 16:30). A time needs an Eastern zone indication, attached to it or
-    stated elsewhere in the quotation; a time in another zone, or with no zone
-    indication, is not a stated Eastern time. The caller refuses 0 or 2+ times and never
-    reads a time from the rest of the saved copy."""
+_CLOCK_ZONES = "|".join(sorted(_EASTERN_ZONES + _OTHER_ZONES, key=len, reverse=True))
+_CLOCK_RE = (r"(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?"
+             r"(?:\s*([ap])\.?\s*m\.?)?"
+             r"(?:\s*(" + _CLOCK_ZONES + r"))?\b")
+# What can continue a clock time in the copy: a digit, a colon, an AM/PM marker or a zone.
+_CLOCK_CONTINUES = r"(?:[\d:]|\s*(?:[ap]\.?\s*m\b|[ap]\.(?:\s|$)|(?:" + _CLOCK_ZONES + r")\b))"
+
+
+def _quotation_clock_times(quoted: str) -> list[tuple]:
+    """Every clock time the quotation states, in any zone or none, with its span:
+    (start, end, hour, minute, second, zone). AM/PM is resolved ('4:30 PM' is 16:30)."""
     import re
-    from datetime import time
-    zones = "|".join(sorted(_EASTERN_ZONES + _OTHER_ZONES, key=len, reverse=True))
-    pattern = (r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?"
-               r"(?:\s*([ap])\.?\s*m\.?)?"
-               r"(?:\s*(" + zones + r"))?\b")
-    eastern_document = any(re.search(rf"\b{z}\b", quoted, re.IGNORECASE) for z in _EASTERN_ZONES)
-    out = set()
-    for h, minute, second, ap, zone in re.findall(pattern, quoted, re.IGNORECASE):
+    out = []
+    for m in re.finditer(_CLOCK_RE, quoted, re.IGNORECASE):
+        h, minute, second, ap, zone = m.groups()
         hour = int(h)
         if ap and ap.lower() == "p" and hour < 12:
             hour += 12
         elif ap and ap.lower() == "a" and hour == 12:
             hour = 0
-        z = zone.lower() if zone else ""
+        out.append((m.start(), m.end(), hour, int(minute), int(second) if second else 0,
+                    zone.lower() if zone else ""))
+    return out
+
+
+def _quotation_notice_times(quoted: str) -> set:
+    """The US Eastern clock times the quotation states (item 17). A time needs an Eastern
+    zone indication, attached to it or stated elsewhere in the quotation; a time in another
+    zone, or with no zone indication, is not a stated Eastern time. The caller counts all
+    clock times first (``_quotation_clock_times``): a time in another zone is not dropped
+    before the count (PR #9 round 3, follow-up 4)."""
+    import re
+    from datetime import time
+    eastern_document = any(re.search(rf"\b{z}\b", quoted, re.IGNORECASE) for z in _EASTERN_ZONES)
+    out = set()
+    for _i, _j, hour, minute, second, z in _quotation_clock_times(quoted):
         if z in _OTHER_ZONES:
             continue
         if not z and not eastern_document:
             continue
         try:
-            out.add(time(hour, int(minute), int(second) if second else 0))
+            out.add(time(hour, minute, second))
         except ValueError:
             continue
     return out
+
+
+def _quotation_clocks_complete(quoted: str, text: str) -> bool:
+    """True when every clock time of the quotation is complete at its position in the
+    saved copy: the copy does not continue it just before or just after the quotation with
+    a digit, a colon, an AM/PM marker or a zone. A quotation that ends at '4:30' while the
+    copy continues with ' PM' does not state 04:30 (PR #9 round 3, follow-up 4)."""
+    import re
+    clocks = _quotation_clock_times(quoted)
+    start = 0
+    while True:
+        k = text.find(quoted, start)
+        if k < 0:
+            break
+        start = k + 1
+        for i, j, *_ in clocks:
+            before = k + i - 1
+            if before >= 0 and (text[before].isdigit() or text[before] == ":"):
+                return False
+            if j == len(quoted) and re.match(_CLOCK_CONTINUES, text[k + j:], re.IGNORECASE):
+                return False
+    return True
 
 
 def _comma_is_thousands(text: str, p: int) -> bool:
@@ -264,58 +472,98 @@ def _comma_is_thousands(text: str, p: int) -> bool:
     return not (r >= 0 and text[r] == "." and r - 1 >= 0 and text[r - 1].isdigit())
 
 
-def _quotation_states_close(quoted: str, close: Decimal, text: str) -> bool:
-    """True when the quotation states exactly one complete number equal to the entered
-    close to the cent, and that number does not continue in the saved copy just outside
-    the quotation (item 20). A date is not a price number. A prefix of a longer number is
-    not the close: the characters before and after the number in the copy must not extend
-    it (no digit, and no '.' joined to a digit). A comma joined to a digit extends the
-    number only when it is a thousands separator inside one number; a comma that separates
-    two numbers (a JSON array separator) ends the number. Sentence punctuation after the
-    number (a final '.' or ',' not followed by a digit) is allowed. The caller refuses a
-    quotation with 0 or 2+ numbers."""
+_NUMBER_RE = r"\b\d{4}-\d{1,2}-\d{1,2}\b|(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?!\d|\.\d)"
+_PLAIN_NUMBER_RE = r"\b\d{4}-\d{1,2}-\d{1,2}\b|(?<![\d.])\d+(?:\.\d+)?(?!\d|\.\d)"
+
+
+def _in_json_array(text: str, i: int, j: int) -> bool:
+    """True when text[i:j] lies inside 1 JSON array of numbers, such as
+    ``[19.299999237060547,23.34000015258789]``. In valid JSON a comma always separates 2
+    values, so it never groups thousands (review of PR #9 at 73c21d3, follow-up)."""
+    import json
+    left = text.rfind("[", 0, i + 1)
+    if left < 0:
+        return False
+    right = text.find("]", left + 1)
+    if right < 0 or right + 1 < j:
+        return False
+    inner = text[left + 1:right]
+    if "[" in inner or "]" in inner:
+        return False
+    try:
+        values = json.loads(text[left:right + 1])
+    except ValueError:
+        return False
+    return (isinstance(values, list) and bool(values)
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values))
+
+
+def quotation_number(quoted: str, text: str) -> Decimal | None:
+    """The 1 complete number the quotation states, or None (items 20 and 27). A date is
+    not a price number. A prefix of a longer number is not the number: the characters
+    before and after the number in the copy must not extend it (no digit, and no '.'
+    joined to a digit). A comma joined to a digit extends the number only when it is a
+    thousands separator inside 1 number; a comma that separates 2 numbers ends it. Inside
+    a JSON array of numbers a comma always separates 2 numbers, so ``[99,100.25]`` states
+    the 2 numbers 99 and 100.25, never 99100.25. Sentence punctuation after the number (a
+    final '.' or ',' not followed by a digit) is allowed. Every occurrence of the quotation
+    in the copy must give the same 1 number; 0 or 2+ numbers give None."""
     import re
-    from decimal import InvalidOperation, ROUND_HALF_UP
-    cent = Decimal("0.01")
-    try:
-        target = close.quantize(cent, rounding=ROUND_HALF_UP)
-    except InvalidOperation:
-        return False
-    numbers = [m for m in re.finditer(
-        r"\b\d{4}-\d{1,2}-\d{1,2}\b|(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?!\d|\.\d)", quoted)
-        if "-" not in m.group(0)]
-    if len(numbers) != 1:
-        return False
-    match = numbers[0]
-    try:
-        value = Decimal(match.group(0).replace(",", "")).quantize(cent, rounding=ROUND_HALF_UP)
-    except InvalidOperation:
-        return False
-    if value != target:
-        return False
-    i, j = match.span()
+    from decimal import InvalidOperation
+    found: Decimal | None = None
     start = 0
+    occurrences = 0
     while True:
         k = text.find(quoted, start)
         if k < 0:
             break
+        occurrences += 1
+        start = k + 1
+        json_array = _in_json_array(text, k, k + len(quoted))
+        pattern = _PLAIN_NUMBER_RE if json_array else _NUMBER_RE
+        numbers = [m for m in re.finditer(pattern, quoted) if "-" not in m.group(0)]
+        if len(numbers) != 1:
+            return None
+        match = numbers[0]
+        try:
+            value = Decimal(match.group(0).replace(",", ""))
+        except InvalidOperation:
+            return None
+        i, j = match.span()
         after, before = k + j, k + i - 1
         if after < len(text):
             c = text[after]
             if c.isdigit() or (c == "." and after + 1 < len(text) and text[after + 1].isdigit()):
-                return False
-            if (c == "," and after + 1 < len(text) and text[after + 1].isdigit()
+                return None
+            if (not json_array and c == "," and after + 1 < len(text) and text[after + 1].isdigit()
                     and _comma_is_thousands(text, after)):
-                return False
+                return None
         if before >= 0:
             c = text[before]
             if c.isdigit() or (c == "." and before - 1 >= 0 and text[before - 1].isdigit()):
-                return False
-            if (c == "," and before - 1 >= 0 and text[before - 1].isdigit()
+                return None
+            if (not json_array and c == "," and before - 1 >= 0 and text[before - 1].isdigit()
                     and _comma_is_thousands(text, before)):
-                return False
-        start = k + 1
-    return True
+                return None
+        if found is not None and value != found:
+            return None
+        found = value
+    return found if occurrences else None
+
+
+def _quotation_states_close(quoted: str, close: Decimal, text: str) -> bool:
+    """True when the quotation states exactly one complete number equal to the entered
+    close to the cent (item 20; see ``quotation_number``). The caller refuses a quotation
+    with 0 or 2+ numbers."""
+    from decimal import InvalidOperation, ROUND_HALF_UP
+    value = quotation_number(quoted, text)
+    if value is None:
+        return False
+    try:
+        return (value.quantize(_CENT, rounding=ROUND_HALF_UP)
+                == close.quantize(_CENT, rounding=ROUND_HALF_UP))
+    except InvalidOperation:
+        return False
 
 
 def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff,
@@ -387,9 +635,238 @@ def verify_confirmations(resolutions, report, history, acceptance_dir, *, cutoff
     return tuple(verified), errors
 
 
+def _check_stated_observation(res: "Resolution", issue: "QualityIssue", field: str) -> str | None:
+    """The entry states the symbol, the session and the field of its finding (draft 1.4,
+    rule 3). Return the reason of a difference, else None."""
+    if res.symbol != issue.symbol:
+        return "the stated symbol differs from the finding"
+    if issue.day is None or res.session != issue.day.isoformat():
+        return "the stated session differs from the finding"
+    if res.field != field:
+        return "the stated field differs from the finding"
+    return None
+
+
+def duplicate_entry_errors(resolutions) -> tuple[set[str], list[str]]:
+    """One finding, one entry (draft 1.4, rule 4): 2 entries that name the same raw finding
+    are both refused. Return the refused record digests and the errors."""
+    from collections import Counter
+    counts = Counter(r.record_digest for r in resolutions)
+    refused = {d for d, n in counts.items() if n > 1}
+    return refused, [f"resolution {d}: {counts[d]} entries name this finding; both are refused"
+                     for d in sorted(refused)]
+
+
+def verify_second_source_confirmations(resolutions, report, history, acceptance_dir, *, cutoff,
+                                       vendor_hosts: tuple[str, ...] = (),
+                                       second_source_hosts: tuple[str, ...] = (),
+                                       fee_sha256: str | None = None, source_url_validator):
+    """Verify ``confirm_reported_value`` entries for check-12 findings (draft 1.4, rules
+    1 to 8; items 26(d), 27 and 28). Return (verified, errors); each verified item is
+    (resolution, finding).
+
+    A confirmation names the raw finding digest in ``record_digest`` and states its symbol,
+    session and field. ``replacement_digest`` equals the content digest of the delivered
+    bar, taken from the symbol of the finding. The structured source is not the vendor, not
+    the second source and not the fee document, or a subdomain of one. A reviewer who is
+    not the author attests the field and the share basis in the private quotation file.
+    The file binds 1 quotation of the verified saved copy: the cell record names the field,
+    the quotation names no other price field, it states exactly 1 complete number, and that
+    number times the share multiplier equals the delivered value to the cent. It clears a
+    ``price_gap`` or a ``missing_kibot_bar`` finding; a ``vendor_bar_without_price``
+    finding has no delivered value, so no confirmation clears it. A confirmation that
+    names no check-12 finding is left to the other verifiers."""
+    from decimal import InvalidOperation, ROUND_HALF_UP
+    from trada.data.cache import bar_content_digest, bar_to_row
+    findings = {i.record_digest: i for i in report.issues if i.check == CHECK_SECOND_SOURCE}
+    excluded = tuple(vendor_hosts) + tuple(second_source_hosts)
+    verified: list = []
+    errors: list[str] = []
+    for res in resolutions:
+        if res.kind != "confirm_reported_value":
+            continue
+        issue = findings.get(res.record_digest)
+        if issue is None:
+            continue
+        rd = res.record_digest
+        inputs = issue.inputs or {}
+        field, reason = inputs.get("field"), inputs.get("reason")
+        if reason == REASON_WITHOUT_PRICE:
+            errors.append(f"resolution {rd}: a vendor bar without a price has no delivered value to confirm")
+            continue
+        if not res.valid():
+            errors.append(f"resolution {rd}: the confirmation is incomplete or the reviewer is the author")
+            continue
+        if issue.day is None or issue.day > cutoff:
+            errors.append(f"resolution {rd}: a session after the cutoff")
+            continue
+        problem = _check_stated_observation(res, issue, field)
+        if problem:
+            errors.append(f"resolution {rd}: {problem}")
+            continue
+        bar = history.bar_on(issue.symbol, issue.day)
+        if bar is None or bar_content_digest([bar_to_row(bar)]) != res.replacement_digest:
+            errors.append(f"resolution {rd}: replacement digest differs from the delivered bar")
+            continue
+        delivered = getattr(bar, field, None)
+        if delivered is None:
+            errors.append(f"resolution {rd}: the field has no delivered value")
+            continue
+        try:
+            multiplier = Decimal(res.share_multiplier)
+        except (InvalidOperation, ValueError):
+            errors.append(f"resolution {rd}: share_multiplier is not a decimal")
+            continue
+        if not multiplier.is_finite() or multiplier <= ZERO:
+            errors.append(f"resolution {rd}: share_multiplier must be positive")
+            continue
+        try:
+            info = verify_issuer_evidence(res.source_url, res.independent_source, acceptance_dir,
+                                          vendor_hosts=excluded, fee_sha256=fee_sha256,
+                                          source_url_validator=source_url_validator)
+            doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=rd)
+            if doc.get("field") != field:
+                raise CorrectionError("the private quotation file names another field")
+            quotations = doc.get("quotations")
+            if not isinstance(quotations, list) or len(quotations) != 1 or "replacement" in doc:
+                raise CorrectionError("a confirmation binds exactly 1 quotation and no replacement")
+            _check_attestation(doc, res, field, multiplier)
+            number = _quoted_price(quotations[0], field, acceptance_dir, info["sha256"])
+            stated = to_cent(number * multiplier)
+            if stated != to_cent(delivered):
+                raise CorrectionError("the quoted number times the share multiplier is not the delivered value to the cent")
+        except CorrectionError as exc:
+            errors.append(f"resolution {rd}: {exc}")
+            continue
+        except (OSError, InvalidOperation) as exc:
+            errors.append(f"resolution {rd}: the quotation cannot be read: {exc}")
+            continue
+        verified.append((res, issue))
+    return tuple(verified), errors
+
+
+def clear_second_source_findings(unresolved, cleared, history):
+    """The second run (draft 1.4, order of work, steps 4 to 6). A check-12 finding of the
+    final rows is cleared only when its symbol, session and field have a verified entry
+    and the final value is the supported one: the delivered value for a confirmation, the
+    replacement for a correction. Only a confirmation clears a ``missing_kibot_bar``
+    finding. ``cleared`` maps (symbol, session, field) to a list of (kind, value). A
+    ``vendor_bar_without_price`` finding is an error and is never cleared. This also
+    clears a field that is still outside the limit after a valid entry (step 5)."""
+    out = []
+    for issue in unresolved:
+        if issue.check == CHECK_SECOND_SOURCE and issue.is_flag:
+            inputs = issue.inputs or {}
+            field = inputs.get("field")
+            bar = history.bar_on(issue.symbol, issue.day)
+            value = getattr(bar, field, None) if bar is not None else None
+            ok = False
+            for kind, supported in cleared.get((issue.symbol, issue.day, field), ()):
+                if inputs.get("reason") == REASON_MISSING and kind != "confirm_reported_value":
+                    continue
+                if value is not None and value == supported:
+                    ok = True
+                    break
+            if ok:
+                continue
+        out.append(issue)
+    return tuple(out)
+
+
+def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
+    """The split-notice passage of a schema-8 entry (draft 1.4, rule 10; item 28). The
+    public entry holds no quotation: ``quotation_sha256`` binds a private file with the
+    record digest of the entry and the notice quotation with the SHA-256 of its saved copy.
+    The file records the heading that the copy puts directly before the quoted text.
+
+    The heading and the quotation are checked together as 1 passage (PR #11 review round
+    1, blocker 1; moved item a). A split of 1 sentence between the heading and the
+    quotation cannot hide a second document or a second date: the caller requires that
+    the whole passage states exactly 1 date, the notice date. The passage must name the
+    notice, and it must name no other document (a prospectus) and no other event date (a
+    record date) on either side of the boundary. Return the passage."""
+    from pathlib import Path
+    doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
+    if doc.get("field") != "split_notice_date":
+        raise CorrectionError("the private quotation file does not name the field split_notice_date")
+    notice = doc.get("notice")
+    if not isinstance(notice, dict) or set(notice) != {"copy_sha256", "quoted", "heading", "effective_quoted"}:
+        raise CorrectionError("the private quotation file has no notice quotation with its heading "
+                              "and its first split-adjusted trading date")
+    if notice["copy_sha256"] != copy_sha:
+        raise CorrectionError("the notice quotation names another saved copy than its source")
+    quoted, heading = notice["quoted"], notice["heading"]
+    if not isinstance(quoted, str) or not quoted:
+        raise CorrectionError("the notice quotation is empty")
+    if not isinstance(heading, str) or not heading.strip():
+        raise CorrectionError("the notice quotation has no recorded heading")
+    passage = heading + quoted
+    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
+    if passage not in text:
+        raise CorrectionError("the recorded heading is not directly before the quotation in the saved copy")
+    words = _words(passage)
+    if not any(w in _NOTICE_TERMS for w in _words(heading)):
+        raise CorrectionError("the recorded heading does not name a split notice")
+    if any(w in _OTHER_DOCUMENT_TERMS for w in words):
+        raise CorrectionError("the heading and the quotation name another document than the split notice")
+    if any(w in _OTHER_EVENT_TERMS for w in words):
+        raise CorrectionError("the heading and the quotation name another event date than the split notice")
+    return passage
+
+
+_EFFECTIVE_TERMS = ("split", "adjusted", "trading")
+
+
+def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, notice_date: date) -> date:
+    """The first split-adjusted trading date that the notice states (PR #11 SME round 2,
+    blocker 1). The private file quotes, from the same saved copy as the notice date, the
+    passage that gives this date (``effective_quoted``). The caller compares it with the
+    flagged ex-date, so a genuine notice of 1 split cannot clear another split of the same
+    fund. The passage must name a split-adjusted start of trading and state exactly 1
+    date. A month and day with no year ("July 24th") takes the year of the notice date and
+    must be after the notice date. Return that date."""
+    import re
+    from pathlib import Path
+    doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
+    quoted = (doc.get("notice") or {}).get("effective_quoted")
+    if not isinstance(quoted, str) or not quoted.strip():
+        raise CorrectionError("the notice has no quoted first split-adjusted trading date")
+    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
+    if quoted not in text:
+        raise CorrectionError("the quoted first split-adjusted trading date is absent from the saved copy")
+    words = _words(quoted)
+    if not all(t in words for t in _EFFECTIVE_TERMS):
+        raise CorrectionError("the effective passage does not name the start of split-adjusted trading")
+    full = _date_matches(quoted)
+    month = "(?:" + "|".join(_MONTH_NAMES) + ")"
+    months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
+    partial = []
+    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", quoted):
+        if any(a <= m.start() < b for a, b, _ in full):
+            continue
+        try:
+            partial.append(date(notice_date.year, months[m.group(1)], int(m.group(2))))
+        except ValueError:
+            continue
+    dates = {d for _, _, d in full} | set(partial)
+    if len(dates) != 1 or len(full) + len(partial) != 1:
+        raise CorrectionError("the effective passage must state exactly 1 date")
+    if full and not _quotation_date_complete(quoted, text):
+        raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
+    if partial:
+        # A month and day cut from a full date ("July 24" of "July 24, 2009") is refused.
+        at = text.index(quoted) + len(quoted)
+        if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", text[at:]):
+            raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
+    effective = next(iter(dates))
+    if effective <= notice_date:
+        raise CorrectionError("the first split-adjusted trading date is not after the notice date")
+    return effective
+
+
 def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cutoff,
                             vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
-                            source_url_validator):
+                            source_url_validator, schema8: bool = False):
     """Verify ``supply_missing_fact`` split notices (item 17). Return (verified, errors).
 
     Each applies only to the empty notice date of one split row that check 11 flags as not
@@ -467,28 +944,57 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
             continue
         copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
         text = copy.read_text("utf-8")
-        if not res.quoted or res.quoted not in text:
+        quoted = res.quoted
+        if schema8:
+            try:
+                quoted = _notice_quotation(res, acceptance_dir, info["sha256"])
+            except CorrectionError as exc:
+                errors.append(f"resolution {res.record_digest}: {exc}")
+                continue
+        if not quoted or quoted not in text:
             errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
             continue
+        if schema8:
+            # Bind the notice to the split it describes: its first split-adjusted trading
+            # date must equal the flagged ex-date (PR #11 SME round 2, blocker 1).
+            try:
+                effective = _notice_effective_date(res, acceptance_dir, info["sha256"], announced_on)
+            except CorrectionError as exc:
+                errors.append(f"resolution {res.record_digest}: {exc}")
+                continue
+            if effective != split.ex_date:
+                errors.append(f"resolution {res.record_digest}: the notice gives the first split-adjusted "
+                              f"trading date {effective.isoformat()}, not the flagged ex-date "
+                              f"{split.ex_date.isoformat()}")
+                continue
         # One fact per quotation (item 17): the quotation must state exactly one date,
         # the supplied notice date. A date_time notice needs exactly one US Eastern time
         # in the quotation itself; no time is read from the rest of the copy. A date-only
         # document gives date_only and no time; check 11 then judges the row by A.8.
-        dates = _stated_dates(res.quoted)
+        dates = _stated_dates(quoted)
         if len(dates) != 1:
             errors.append(f"resolution {res.record_digest}: the quotation must state exactly one date (it states {len(dates)})")
             continue
         if announced_on not in dates:
             errors.append(f"resolution {res.record_digest}: the quotation does not state the notice date {announced_on.isoformat()}")
             continue
-        if not _quotation_date_complete(res.quoted, text):
+        if not _quotation_date_complete(quoted, text):
             errors.append(f"resolution {res.record_digest}: the notice date is not complete at its position in the saved copy")
             continue
+        # Count every clock time, in any zone, before a publication time is selected
+        # (PR #9 round 3, follow-up 4). A clock cut at the quotation boundary is refused.
+        clocks = _quotation_clock_times(quoted)
         if kind == "date_time":
-            times = _quotation_notice_times(res.quoted)
-            if len(times) != 1 or announced_at not in times:
+            times = _quotation_notice_times(quoted)
+            if len(clocks) != 1 or len(times) != 1 or announced_at not in times:
                 errors.append(f"resolution {res.record_digest}: the quotation must state exactly one US Eastern notice time {res.announcement_time}")
                 continue
+            if not _quotation_clocks_complete(quoted, text):
+                errors.append(f"resolution {res.record_digest}: the notice time is not complete at its position in the saved copy")
+                continue
+        elif len(clocks) > 1:
+            errors.append(f"resolution {res.record_digest}: a date-only quotation states {len(clocks)} clock times")
+            continue
         completed = replace(split, announced_on=announced_on, evidence_kind=kind, announced_at=announced_at)
         completed_row = events_to_rows((), (completed,), ())[0]
         if event_content_digest([completed_row]) != res.replacement_digest:
@@ -519,106 +1025,193 @@ def apply_supplies(history, verified_supplies):
                    dividends=history.dividends, splits=splits, terminations=history.terminations)
 
 
+def _publisher(host: str) -> str:
+    """The last 2 labels of a host: ``query1.finance.yahoo.com`` and ``finance.yahoo.com``
+    count as 1 publisher (draft 1.4, rule 9). This is the strict side for ``example.co.uk``."""
+    return ".".join(host.split(".")[-2:])
+
+
 def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff,
                          vendor_hosts: tuple[str, ...] = (), fee_sha256: str | None = None,
-                         source_url_validator):
-    """Verify ``correct_fact`` close corrections (item 20). Return (verified, errors).
+                         source_url_validator, second_source_hosts: tuple[str, ...] = (),
+                         schema8: bool = False):
+    """Verify ``correct_fact`` corrections (items 20 and 25). Return (verified, errors).
 
-    Each applies only to the ``close`` of one regular bar that carries a check-3
-    large-move flag, identified by the symbol-aware affected-record digest. It needs two
-    independent sources on different hosts, each with a structured ``source_url`` through
-    the shared validator, a saved copy under acceptance/ with its SHA-256, a quotation
-    that occurs in the copy and contains the corrected close, and a real retrieval date.
-    Both sources must give the same corrected close to the cent. The corrected close must
-    lie within the bar's low and high. It changes no other field. The replacement digest
-    is the content digest of the corrected bar. Reviewer is not the author. The caller
-    applies the correction, re-runs every check on the corrected rows, and the corrected
-    bar counts as confirmed for check 3. Any other use of ``correct_fact`` stops the
-    check."""
+    Item 20: a correction applies to the ``close`` of one regular bar that carries a
+    check-3 large-move flag, identified by the symbol-aware affected-record digest. Item 25
+    (schema 8): it also applies to the open or the close of a regular bar with a measured
+    check-12 ``price_gap`` finding of that field. A correction never clears a
+    ``missing_kibot_bar`` finding, and an open correction never clears a check-3 flag. One
+    close correction joins both raw findings of that close: the check-3 flag and the
+    check-12 close finding (draft 1.4, "What authorizes a correction", item 3).
+
+    It needs two independent sources on 2 hosts that do not share their last 2 labels,
+    each with a structured ``source_url`` through the shared validator, a saved copy under
+    acceptance/ with its SHA-256, and a real retrieval date. When the entry clears a
+    check-12 finding, directly or by the join, the second-source hosts are refused too
+    (criterion 12). Under schema 8 the 2 quotations and the replacement come from the
+    private quotation file (item 27); each quotation states exactly 1 complete number,
+    its cell record names the field, and both state the replacement to the cent. The
+    replacement is the cent that the 2 sources establish (criterion 15). The value must lie
+    within the bar's low and high. Only the named field changes; the replacement digest is
+    the content digest of the delivered bar with only that field replaced. 2 corrections of
+    the same field of 1 bar are both refused. Reviewer is not the author."""
     from dataclasses import replace
     from decimal import Decimal, InvalidOperation
     from pathlib import Path
     from trada.data.cache import bar_to_row, bar_content_digest
-    flags = {i.record_digest: i for i in report.issues
-             if i.is_flag and i.check == 3 and i.detail.startswith("close-to-close change")}
+    check3 = {i.record_digest: i for i in report.issues
+              if i.is_flag and i.check == 3 and i.detail.startswith("close-to-close change")}
+    check12 = {i.record_digest: i for i in report.issues if i.check == CHECK_SECOND_SOURCE}
     verified: list = []
     errors: list[str] = []
     for res in resolutions:
         if res.kind != "correct_fact":
             continue
-        issue = flags.get(res.record_digest)
-        if issue is None:
-            errors.append(f"resolution {res.record_digest}: no matching check-3 large-move flag")
+        rd = res.record_digest
+        if rd in check3:
+            issue, field = check3[rd], "close"
+        elif schema8 and rd in check12:
+            issue = check12[rd]
+            inputs = issue.inputs or {}
+            if inputs.get("reason") != REASON_PRICE_GAP:
+                errors.append(f"resolution {rd}: a correction clears only a measured price gap, "
+                              f"not {inputs.get('reason')}")
+                continue
+            field = inputs.get("field")
+        else:
+            errors.append(f"resolution {rd}: no matching check-3 large-move flag"
+                          + (" or check-12 price gap" if schema8 else ""))
             continue
         if not res.valid():
-            errors.append(f"resolution {res.record_digest}: the correction is incomplete")
+            errors.append(f"resolution {rd}: the correction is incomplete")
             continue
         if issue.day is None or issue.day > cutoff:
-            errors.append(f"resolution {res.record_digest}: a session after the cutoff")
+            errors.append(f"resolution {rd}: a session after the cutoff")
             continue
+        if schema8:
+            problem = _check_stated_observation(res, issue, field)
+            if problem:
+                errors.append(f"resolution {rd}: {problem}")
+                continue
         bar = history.bar_on(issue.symbol, issue.day)
-        if bar is None or bar.bar_class != "regular" or bar.close is None:
-            errors.append(f"resolution {res.record_digest}: the flagged record is not a regular bar")
+        if bar is None or bar.bar_class != "regular" or getattr(bar, field) is None:
+            errors.append(f"resolution {rd}: the flagged record is not a regular bar")
             continue
+        # The raw findings this one correction clears (a close joins check 3 and check 12).
+        joined = [rd]
+        if field == "close":
+            for other in list(check3.values()) + [i for i in check12.values()
+                                                   if (i.inputs or {}).get("field") == "close"
+                                                   and (i.inputs or {}).get("reason") == REASON_PRICE_GAP]:
+                if (other.symbol, other.day) == (issue.symbol, issue.day) and other.record_digest != rd:
+                    joined.append(other.record_digest)
+        clears_check12 = any(d in check12 for d in joined)
+        excluded = tuple(vendor_hosts) + (tuple(second_source_hosts) if clears_check12 else ())
+        quotations = None
         try:
-            new_close = Decimal(res.corrected_close)
+            if schema8:
+                doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=rd)
+                if doc.get("field") != field:
+                    raise CorrectionError("the private quotation file names another field")
+                quotations = doc.get("quotations")
+                if not isinstance(quotations, list) or len(quotations) != 2:
+                    raise CorrectionError("a correction binds exactly 2 quotations")
+                if not isinstance(doc.get("replacement"), str) or not doc.get("replacement"):
+                    raise CorrectionError("the private quotation file holds no replacement value")
+                if res.share_multiplier not in ("", "1"):
+                    raise CorrectionError("a correction takes no share multiplier")
+                _check_attestation(doc, res, field, Decimal(1))
+                new_value = Decimal(doc["replacement"])
+                if not new_value.is_finite() or new_value != to_cent(new_value):
+                    raise CorrectionError("the replacement must be the cent that the 2 sources establish")
+                new_value = to_cent(new_value)
+            else:
+                new_value = Decimal(res.corrected_close)
+        except CorrectionError as exc:
+            errors.append(f"resolution {rd}: {exc}")
+            continue
         except (InvalidOperation, ValueError):
-            errors.append(f"resolution {res.record_digest}: corrected_close is not a decimal")
+            errors.append(f"resolution {rd}: the replacement is not a decimal")
             continue
-        if not new_close.is_finite() or new_close <= ZERO:
-            errors.append(f"resolution {res.record_digest}: the corrected close must be positive")
+        if not new_value.is_finite() or new_value <= ZERO:
+            errors.append(f"resolution {rd}: the corrected value must be positive")
             continue
-        if bar.low is None or bar.high is None or not (bar.low <= new_close <= bar.high):
-            errors.append(f"resolution {res.record_digest}: the corrected close is outside the bar's low and high")
+        if bar.low is None or bar.high is None or not (bar.low <= new_value <= bar.high):
+            errors.append(f"resolution {rd}: the corrected value is outside the bar's low and high")
             continue
         sources: list[dict] = []
         ok = True
-        for url, ref, quoted in ((res.source_url, res.independent_source, res.quoted),
-                                 (res.source_url_2, res.independent_source_2, res.quoted_2)):
+        pairs = ((res.source_url, res.independent_source, res.quoted),
+                 (res.source_url_2, res.independent_source_2, res.quoted_2))
+        for k, (url, ref, quoted) in enumerate(pairs):
             try:
-                info = verify_issuer_evidence(url, ref, acceptance_dir, vendor_hosts=vendor_hosts,
+                info = verify_issuer_evidence(url, ref, acceptance_dir, vendor_hosts=excluded,
                                               fee_sha256=fee_sha256,
                                               source_url_validator=source_url_validator)
-                host = source_url_validator(url, vendor_hosts=vendor_hosts, fee_host=FEE_DOCUMENT_HOST)
+                host = source_url_validator(url, vendor_hosts=excluded, fee_host=FEE_DOCUMENT_HOST)
+                if schema8:
+                    number = _quoted_price(quotations[k], field, acceptance_dir, info["sha256"])
+                    if to_cent(number) != new_value:
+                        raise CorrectionError("the quotation does not state the replacement to the cent")
+                else:
+                    copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
+                    text = copy.read_text("utf-8")
+                    if not quoted or quoted not in text:
+                        raise CorrectionError("the quotation is absent from the saved copy")
+                    if not _quotation_states_close(quoted, new_value, text):
+                        raise CorrectionError("the quotation does not state the corrected close to the cent")
             except CorrectionError as exc:
-                errors.append(f"resolution {res.record_digest}: {exc}")
+                errors.append(f"resolution {rd}: {exc}")
                 ok = False
                 break
-            copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
-            text = copy.read_text("utf-8")
-            if not quoted or quoted not in text:
-                errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
-                ok = False
-                break
-            if not _quotation_states_close(quoted, new_close, text):
-                errors.append(f"resolution {res.record_digest}: the quotation does not state the corrected close to the cent")
+            except (OSError, InvalidOperation) as exc:
+                errors.append(f"resolution {rd}: the quotation cannot be read: {exc}")
                 ok = False
                 break
             sources.append({"source_url": url, "host": host, "sha256": info["sha256"]})
         if not ok:
             continue
-        if len(sources) != 2 or sources[0]["host"] == sources[1]["host"]:
-            errors.append(f"resolution {res.record_digest}: two independent sources on different hosts are required")
+        if (len(sources) != 2 or sources[0]["host"] == sources[1]["host"]
+                or _publisher(sources[0]["host"]) == _publisher(sources[1]["host"])):
+            errors.append(f"resolution {rd}: two independent sources on different hosts are required")
             continue
-        corrected = replace(bar, close=new_close)
+        corrected = replace(bar, **{field: new_value})
         if bar_content_digest([bar_to_row(corrected)]) != res.replacement_digest:
-            errors.append(f"resolution {res.record_digest}: replacement digest differs from the corrected bar")
+            errors.append(f"resolution {rd}: replacement digest differs from the corrected bar")
             continue
-        verified.append((res, issue.symbol, issue.day, corrected, bar.close, new_close, tuple(sources)))
-    return tuple(verified), errors
+        verified.append((res, issue.symbol, issue.day, corrected, getattr(bar, field), new_value,
+                         tuple(sources), field, tuple(joined)))
+    # 2 corrections of the same field of 1 bar are both refused, so 2 different
+    # replacements for one field cannot both apply (draft 1.4, rule 4).
+    from collections import Counter
+    targets = Counter((v[1], v[2], v[7]) for v in verified)
+    kept = []
+    for v in verified:
+        if targets[(v[1], v[2], v[7])] > 1:
+            errors.append(f"resolution {v[0].record_digest}: 2 corrections name the {v[7]} of "
+                          f"{v[1]} on {v[2].isoformat()}; both are refused")
+        else:
+            kept.append(v)
+    return tuple(kept), errors
 
 
 def apply_corrections(history, verified_corrections):
-    """Return a new History with each verified close correction applied (item 20). Only
-    the close changes; every other bar field and all events stay as delivered."""
+    """Return a new History with each verified correction applied (items 20 and 25).
+    Only the named field changes; every other bar field and all events stay as delivered.
+    The corrections replace different fields, so the result does not depend on their
+    order (draft 1.4, order of work, step 2)."""
+    from dataclasses import replace
     if not verified_corrections:
         return history
     bars = {s: tuple(history.bars_of(s)) for s in history.symbols}
-    for _res, symbol, day, corrected, _old, _new, _sources in verified_corrections:
+    for item in verified_corrections:
+        symbol, day, new = item[1], item[2], item[5]
+        field = item[7] if len(item) > 7 else "close"
         rows = list(bars.get(symbol, ()))
         for idx, b in enumerate(rows):
             if b.day == day:
-                rows[idx] = corrected
+                rows[idx] = replace(b, **{field: new})
                 break
         bars[symbol] = tuple(rows)
     return History(calendar=history.calendar, start=history.start, bars=bars,
@@ -626,15 +1219,21 @@ def apply_corrections(history, verified_corrections):
 
 
 def confirmed_correction_issues(unresolved, corrected_bars):
-    """The corrected bar counts as confirmed for check 3 (item 20): drop its large-move
-    flag from the unresolved issues. ``corrected_bars`` is an iterable of (symbol, day)
-    pairs. Any other issue the corrected rows raise stays."""
-    corrected_bars = set(corrected_bars)
-    if not corrected_bars:
+    """A corrected close counts as confirmed for check 3 (item 20): drop the large-move
+    flag of its bar from the unresolved issues. ``corrected_bars`` is an iterable of
+    (symbol, day) pairs, read as close corrections, or (symbol, day, field) triples. An
+    open correction never clears a check-3 flag (draft 1.4). Any other issue the corrected
+    rows raise stays."""
+    closes = set()
+    for item in corrected_bars:
+        field = item[2] if len(item) > 2 else "close"
+        if field == "close":
+            closes.add((item[0], item[1]))
+    if not closes:
         return tuple(unresolved)
     return tuple(i for i in unresolved
                  if not (i.check == 3 and i.detail.startswith("close-to-close change")
-                         and (i.symbol, i.day) in corrected_bars))
+                         and (i.symbol, i.day) in closes))
 
 
 @dataclass(frozen=True)
@@ -682,6 +1281,8 @@ class QualityReport:
     issues: tuple[QualityIssue, ...] = ()
     field_definitions_ok: bool = True
     unknown_distribution_count: int = 0
+    # Check 12 counts for each symbol and year (draft 1.5); None when check 12 did not run.
+    second_source_counts: dict | None = None
 
     def unresolved(self, resolutions: tuple[Resolution, ...] = ()) -> tuple[QualityIssue, ...]:
         # Only a verified confirm_reported_value clears a check-3 flag (item 7). The
@@ -797,20 +1398,31 @@ def _check_flags(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, 
 
 def _check_events(symbol: str, dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
                   th: QualityThresholds, issues: list[QualityIssue]) -> None:
+    # Each check-4 and check-5 issue binds its own event row. So the refusal prints the
+    # digest of that event, also when a split and a dividend share the ex-date (PR #9
+    # round-3 follow-up: a dividend with no pay date printed the split digest).
+    from trada.data.cache import events_to_rows
     for split in splits:
+        row = {"event": events_to_rows((), (split,), ())[0]}
         factor = split.factor
         if not factor > ZERO or factor < th.split_factor_min or factor > th.split_factor_max:
             issues.append(_issue(4, symbol, split.ex_date,
-                                 f"split factor {factor} outside the allowed range", is_flag=False))
+                                 f"split factor {factor} outside the allowed range", is_flag=False,
+                                 inputs=row))
         if split.new is None or split.old is None:
-            issues.append(_issue(5, symbol, split.ex_date, "split needs both numbers", is_flag=False))
+            issues.append(_issue(5, symbol, split.ex_date, "split needs both numbers", is_flag=False,
+                                 inputs=row))
     for div in dividends:
-        if div.amount < ZERO:
-            issues.append(_issue(4, symbol, div.ex_date, "negative distribution is rejected", is_flag=False))
+        row = {"event": events_to_rows((div,), (), ())[0]}
+        if div.amount is not None and div.amount < ZERO:
+            issues.append(_issue(4, symbol, div.ex_date, "negative distribution is rejected", is_flag=False,
+                                 inputs=row))
         if div.pay_date is None:
-            issues.append(_issue(5, symbol, div.ex_date, "dividend needs a pay date", is_flag=False))
+            issues.append(_issue(5, symbol, div.ex_date, "dividend needs a pay date", is_flag=False,
+                                 inputs=row))
         if div.amount is None:
-            issues.append(_issue(5, symbol, div.ex_date, "dividend needs an amount", is_flag=False))
+            issues.append(_issue(5, symbol, div.ex_date, "dividend needs an amount", is_flag=False,
+                                 inputs=row))
 
 
 def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Dividend, ...],
@@ -905,13 +1517,115 @@ def _check_adjustment(symbol: str, bars: tuple[Bar, ...], dividends: tuple[Divid
     period_error(tuple(b.day for b in valid), th.adjustment_tolerance_full, "full range")
 
 
+# --- check 12: the gross-error check against the second source (draft 1.4, items 24-26) ---
+
+CHECK_SECOND_SOURCE = 12
+REASON_IN_BAND = "in_band"
+REASON_PRICE_GAP = "price_gap"
+REASON_MISSING = "missing_kibot_bar"
+REASON_WITHOUT_PRICE = "vendor_bar_without_price"
+SECOND_SOURCE_FIELDS = ("open", "close")
+
+
+def gross_error(source: Decimal, second: Decimal, limit_bps: Decimal) -> bool:
+    """The measure of item 25: flag when 10,000 x abs(source - second) > limit x second.
+    The denominator is the second-source value. Equality is not a flag. Exact decimals
+    with enough precision for the products, and no division."""
+    from decimal import localcontext
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return Decimal(10000) * abs(source - second) > limit_bps * second
+
+
+def _empty_counts() -> dict[str, int]:
+    return {"regular": 0, "no_trade": 0, "no_eligible_price": 0, REASON_IN_BAND: 0,
+            REASON_PRICE_GAP: 0, REASON_MISSING: 0, REASON_WITHOUT_PRICE: 0}
+
+
+def second_source_finding(symbol: str, bar: Bar, field: str, reason: str,
+                          second_value: str) -> QualityIssue:
+    """1 raw finding of check 12. Its digest binds check 12, the symbol, the session, the
+    field, the content digest of the bar and the second-source value of that field or the
+    reason ``missing_kibot_bar`` (draft 1.4, rule 1). The bar digest holds no symbol, so the
+    finding digest carries it. A ``vendor_bar_without_price`` finding is an error: no entry
+    clears it. The other findings block until a resolution clears them."""
+    from trada.data.cache import bar_content_digest, bar_to_row
+    inputs = {"field": field, "reason": reason, "bar_class": bar.bar_class,
+              "bar_digest": bar_content_digest([bar_to_row(bar)]), "second_source": second_value}
+    return _issue(CHECK_SECOND_SOURCE, symbol, bar.day, f"{reason} {field}",
+                  is_flag=reason != REASON_WITHOUT_PRICE, inputs=inputs)
+
+
+def check_second_source(history: History, second_source, limit_bps: Decimal, *,
+                        cutoff: date | None = None) -> tuple[list[QualityIssue], dict]:
+    """Check 12 (draft 1.4, scope of item 26(d)). It starts from each vendor bar of each
+    class, not from the second-source rows. It looks for the second-source row first, then
+    reads the bar class. Each field (open, close) gets exactly 1 outcome:
+    ``missing_kibot_bar`` (no second-source row, any bar class), ``in_band``,
+    ``price_gap`` (a regular bar), or 1 ``vendor_bar_without_price`` finding for a bar that
+    is not regular while the second source has a row. No field is skipped. Return the
+    findings and the counts for each symbol and year."""
+    if second_source is None:
+        raise ValueError("check 12 needs the verified second-source input; it is never skipped")
+    issues: list[QualityIssue] = []
+    counts: dict[str, dict[str, dict[str, int]]] = {}
+    for symbol in history.symbols:
+        rows = second_source.get(symbol, {})
+        per_year = counts.setdefault(symbol, {})
+        for bar in history.bars_of(symbol):
+            if cutoff is not None and bar.day > cutoff:
+                continue
+            c = per_year.setdefault(str(bar.day.year), _empty_counts())
+            c[bar.bar_class] += 1
+            second = rows.get(bar.day)
+            if second is None:
+                for field in SECOND_SOURCE_FIELDS:
+                    c[REASON_MISSING] += 1
+                    issues.append(second_source_finding(symbol, bar, field, REASON_MISSING, REASON_MISSING))
+                continue
+            if bar.bar_class != "regular":
+                c[REASON_WITHOUT_PRICE] += 1
+                issues.append(second_source_finding(
+                    symbol, bar, "open_and_close", REASON_WITHOUT_PRICE,
+                    f"{second[0]}/{second[1]}"))
+                continue
+            for field, second_value in zip(SECOND_SOURCE_FIELDS, second):
+                value = getattr(bar, field)
+                if value is not None and not gross_error(value, second_value, limit_bps):
+                    c[REASON_IN_BAND] += 1
+                    continue
+                c[REASON_PRICE_GAP] += 1
+                issues.append(second_source_finding(symbol, bar, field, REASON_PRICE_GAP,
+                                                    str(second_value)))
+    return issues, counts
+
+
+def check_fixed_close(history: History, symbol: str, session: date, value: Decimal) -> str | None:
+    """The EEM control (draft 1.4): the completed regular bar of ``symbol`` on ``session``
+    must have a close equal to ``value``, compared as exact decimals (23.340 is equal,
+    23.341 is not). Return None on a pass, else the reason. A missing bar, a bar that is
+    not regular or a bar with no close fails. A confirmation does not change the close, so
+    a wrong close with a confirmation fails. A close within the gross-error limit of the
+    second source but not equal to the value fails."""
+    bar = history.bar_on(symbol, session)
+    if bar is None:
+        return f"the fixed-close control has no {symbol} bar on {session.isoformat()}"
+    if bar.bar_class != "regular" or bar.close is None:
+        return f"the fixed-close control {symbol} bar on {session.isoformat()} has no regular close"
+    if bar.close != value:
+        return f"the fixed-close control {symbol} close on {session.isoformat()} is not the registered value"
+    return None
+
+
 def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                        required_start: date, required_end: date,
                        field_definitions_ok: bool = True,
                        known_through: date | None = None,
                        required_symbols: tuple[str, ...] | None = None,
                        symbol_starts: Mapping[str, date] | None = None,
-                       notice_check: bool = False) -> QualityReport:
+                       notice_check: bool = False,
+                       second_source=None,
+                       gross_error_limit_bps: Decimal | None = None) -> QualityReport:
     """Run the checks of C.2. ``required_symbols`` enforces the registered universe
     (R13/S14); ``symbol_starts`` gives a series its own applicable start (R-6, SHV).
     ``notice_check`` runs check 11 at each visible event's own decision session, the
@@ -976,4 +1690,11 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
         for symbol, term in history.terminations.items():
             issues.append(_issue(8, symbol, term.day,
                                  "a termination is not supported in the PR B data path", is_flag=False))
-    return QualityReport(tuple(issues), field_definitions_ok, unknown)
+    counts = None
+    if gross_error_limit_bps is not None:
+        # Check 12 runs for a schema-8 registration only. With no verified second-source
+        # input it is an error; it is never skipped (draft 1.4, item 8).
+        found, counts = check_second_source(history, second_source, gross_error_limit_bps,
+                                            cutoff=required_end)
+        issues.extend(found)
+    return QualityReport(tuple(issues), field_definitions_ok, unknown, counts)

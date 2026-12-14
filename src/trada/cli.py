@@ -101,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     fetch = sub.add_parser("fetch", help="download real data (refused before the build authorization)")
     fetch.add_argument("fetch_command", nargs="?", default="bars", choices=["bars", "check", "snapshot"])
     fetch.add_argument("--source", default="eodhd")
+    fetch.add_argument("--registration", metavar="ID",
+                       help="registration id (or TRADA_REGISTRATION); no default")
     return parser
 
 
@@ -362,7 +364,7 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
                   package_dir, window, pair, snapshot_digest, guard=None) -> dict:
     from trada.research.guard import settings_digest, source_tree_digest
     from trada.canonical import hash_canonical
-    from trada.data.quality import SHV_INCEPTION
+    from trada.data.quality import SHV_FIRST_SESSION
     series = list(prereg.symbols)
     if prereg.risk_free_proxy and prereg.risk_free_proxy not in series:
         series = series + [prereg.risk_free_proxy]
@@ -387,13 +389,19 @@ def _run_identity(prereg, approval, build, vintage, calendar, limits, sizing_con
         "benchmark": prereg.benchmark,
         "risk_free_proxy": prereg.risk_free_proxy,
         # Bind the actual source of each series and the rate-0 train-1 convention (SME 14).
-        "series_sources": {s: prereg.data_source for s in series},
-        "risk_free_proxy_first_session": SHV_INCEPTION.isoformat(),
+        # The source comes from the accepted vintage entry: a schema-8 registration names
+        # no vendor (draft section 4). For schema 7 the vintage source is the registered one.
+        "series_sources": {s: vintage.source for s in series},
+        # The first SHV trading session (2007-01-11), as in the snapshot and the coverage
+        # check. The fetch request still starts at the inception 2007-01-05; the rate-0
+        # convention below covers the time before it (PR #11 SME round 2, finding 2).
+        "risk_free_proxy_first_session": SHV_FIRST_SESSION.isoformat(),
         "risk_free_train1_convention": "rate_zero_before_proxy_inception",
         "calendar": {"name": calendar.name, "version": calendar.version, "sha256": calendar.sha256},
         "vintage": vintage.number,
         "snapshot_digest": snapshot_digest,
-        "source": prereg.data_source,
+        "source": vintage.source,
+        **({"plan": vintage.plan} if prereg.schema == "trada/prereg/8" else {}),
         "source_tree_digest": source_tree_digest(package_dir),
         # The current resolutions, evidence and vintages-file hashes and the initial-state
         # digest, from the exact inputs the guard verified (A.10, finding 11 / SME 11).
@@ -524,7 +532,14 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         # The registration and authorizations come from the --prereg folder. The addendum
         # removes the fixed checkout path and the git proofs; the guard binds the hashes.
         prereg_dir = Path(args.prereg).resolve().parent
-        result = guard.authorize_real_run(prereg_dir=prereg_dir,
+        # The id is the file stem of --prereg, and it must equal the id in the file
+        # (draft 3.2); the guard then selects the 6 files of that id.
+        from trada.prereg import check_registration_file_name
+        try:
+            check_registration_file_name(args.prereg, prereg)
+        except PreregError as exc:
+            return _refuse(str(exc))
+        result = guard.authorize_real_run(prereg_dir=prereg_dir, registration_id=prereg.id,
                                           limits=limits, sizing_config=config.sizing,
                                           allowed_symbols=limits.allowed_symbols, calendar=calendar,
                                           research_dir=research_dir, package_dir=package_dir,
@@ -580,7 +595,12 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                 outcomes.append(outcome)
                 # L-6: only this guarded, ledger-backed entry point labels the result as
                 # real data. The internal calculation returns an unlabeled report.
-                report["source"] = prereg.data_source
+                report["source"] = vintage.source
+                if prereg.schema == "trada/prereg/8":
+                    # Draft test 28: a schema-8 run records the source and the plan of the
+                    # accepted vintage (PR #11 review round 1, finding 5). Base-trend-001
+                    # keeps its identity unchanged.
+                    report["plan"] = vintage.plan
                 report["synthetic"] = False
                 report["real_data"] = True
                 report["identity"] = run_identity
@@ -642,6 +662,12 @@ def cmd_research(args: argparse.Namespace) -> int:
         if prereg_path is None:
             raise UsageError("research init needs --prereg")
         prereg = load_registration(prereg_path)
+        from trada.prereg import check_registration_file_name
+        try:
+            check_registration_file_name(prereg_path, prereg)
+        except PreregError as exc:
+            _err(f"research init: {exc}")
+            return ExitCode.USAGE
         # A.11 / Q1: the ledger is initialized only after the reviewed build (commit 3)
         # is committed. A registration alone is not enough (finding 1 / SME 6).
         from trada.research.guard import check_fetch_authorization
@@ -666,6 +692,7 @@ def cmd_research(args: argparse.Namespace) -> int:
         errors, _approved = check_fetch_authorization(prereg_dir=prereg_dir,
                                            research_dir=research_dir,
                                            package_dir=Path(_trada.__file__).resolve().parent,
+                                           registration_id=prereg.id,
                                            limits=limits, sizing_config=sizing,
                                            need_ledger=False, requested_path=prereg_path)
         if errors:
@@ -694,7 +721,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     import trada_fetch
     # L-9: fetch honors the selected --config (or TRADA_CONFIG) the same way the run does.
     config_path = getattr(args, "config", None) or os.environ.get("TRADA_CONFIG")
-    return int(trada_fetch.main(args.fetch_command, source=args.source, config_path=config_path))
+    return int(trada_fetch.main(args.fetch_command, source=args.source, config_path=config_path,
+                                registration=getattr(args, "registration", None)))
 
 
 COMMANDS: dict[str, Any] = {

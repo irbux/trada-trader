@@ -12,6 +12,7 @@ owner commits the vintage (item 12). The code proposes one registered close form
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 from pathlib import Path
@@ -20,6 +21,11 @@ from typing import Any
 from trada.canonical import sha256_hex
 
 FIELD_EVIDENCE_SCHEMA = "trada/field-evidence/1"
+# A schema-8 registration requires schema 2 (draft 1.5). The registration schema selects
+# the verifier; the evidence file cannot select it.
+FIELD_EVIDENCE_SCHEMA_2 = "trada/field-evidence/2"
+_SCHEMA_2_KEYS = frozenset({"schema", "source", "range_start", "range_end", "fields",
+                            "second_source", "reference_counts", "source_facts"})
 REQUIRED_FIELDS = ("open", "close", "volume")
 _PENDING = frozenset({"undated", "pending", "date pending", "source pending", ""})
 # The registered broker fee document (A.4). Its address is not the title; the address
@@ -72,13 +78,25 @@ def verify_field_evidence(evidence: Any, field_definitions: dict[str, Any], *,
         raise FieldEvidenceError("the field evidence is not a mapping")
     if evidence.get("schema") != FIELD_EVIDENCE_SCHEMA:
         raise FieldEvidenceError("unknown field-evidence schema")
+    _check_coverage(evidence, history_start, history_end)
+    close_form = evidence.get("close_form")
+    if not close_form or close_form not in field_definitions["close_accepted_forms"]:
+        raise FieldEvidenceError("the field evidence documents no accepted close form")
+    _check_fields(evidence, fee_sha256=fee_sha256, fee_address=fee_address,
+                  acceptance_dir=acceptance_dir)
+    return close_form
+
+
+def _check_coverage(evidence: dict, history_start: str, history_end: str) -> None:
     range_start = _valid_range_date(evidence.get("range_start"), "range_start")
     range_end = _valid_range_date(evidence.get("range_end"), "range_end")
     if range_start > date.fromisoformat(history_start) or range_end < date.fromisoformat(history_end):
         raise FieldEvidenceError("the field evidence does not cover the whole registered range")
-    close_form = evidence.get("close_form")
-    if not close_form or close_form not in field_definitions["close_accepted_forms"]:
-        raise FieldEvidenceError("the field evidence documents no accepted close form")
+
+
+def _check_fields(evidence: dict, *, fee_sha256: str, fee_address: str, acceptance_dir: Path) -> None:
+    """The 4 checks of each field entry: the hash, a real date, the quotation in the
+    saved copy, and not the fee document (item 8)."""
     fields = evidence.get("fields")
     if not isinstance(fields, dict):
         raise FieldEvidenceError("the field evidence has no field mapping")
@@ -104,4 +122,50 @@ def verify_field_evidence(evidence: Any, field_definitions: dict[str, Any], *,
         # The quotation must actually occur in the saved document (review 4 / SME 4).
         if quoted not in saved.read_text("utf-8"):
             raise FieldEvidenceError(f"field {name} quotation is absent from the saved document")
-    return close_form
+
+
+def verify_field_evidence_2(evidence: Any, *, source: str, fee_sha256: str, fee_address: str,
+                            history_start: str, history_end: str,
+                            acceptance_dir: Path) -> dict[str, Any]:
+    """Verify field evidence schema 2 for a schema-8 registration (draft 1.5).
+
+    It keeps the 4 checks of each field entry and the coverage of the registered range.
+    ``close_form`` is removed and refused. ``source`` must equal the name of the selected
+    adapter and the source of the generation. ``second_source`` is checked by the
+    second-source reader. ``reference_counts`` is required: the copy and its SHA-256 are
+    verified, and the counts are read from the verified file for the report; no count
+    decides anything. Return the verified reference counts."""
+    if not isinstance(evidence, dict):
+        raise FieldEvidenceError("the field evidence is not a mapping")
+    if evidence.get("schema") != FIELD_EVIDENCE_SCHEMA_2:
+        raise FieldEvidenceError("a schema-8 registration requires field evidence schema "
+                                 f"{FIELD_EVIDENCE_SCHEMA_2!r}")
+    if "close_form" in evidence:
+        raise FieldEvidenceError("field evidence schema 2 has no close_form")
+    extra = set(evidence) - _SCHEMA_2_KEYS
+    if extra:
+        raise FieldEvidenceError(f"unknown field-evidence key: {', '.join(sorted(extra))}")
+    if evidence.get("source") != source:
+        raise FieldEvidenceError(f"the field evidence source {evidence.get('source')!r} is not the "
+                                 f"source of the generation and the adapter {source!r}")
+    _check_coverage(evidence, history_start, history_end)
+    _check_fields(evidence, fee_sha256=fee_sha256, fee_address=fee_address,
+                  acceptance_dir=acceptance_dir)
+    counts = evidence.get("reference_counts")
+    if not isinstance(counts, dict) or set(counts) != {"copy", "sha256"}:
+        raise FieldEvidenceError("reference_counts must hold exactly copy and sha256")
+    copy = counts["copy"]
+    if not isinstance(copy, str) or not copy or copy.startswith("/") or ".." in Path(copy).parts:
+        raise FieldEvidenceError("reference_counts.copy must be below the acceptance folder")
+    saved = acceptance_dir / copy
+    try:
+        raw = saved.read_bytes()
+    except OSError as exc:
+        raise FieldEvidenceError(f"the reference count file is missing: {exc}") from exc
+    if sha256_hex(raw) != counts["sha256"]:
+        raise FieldEvidenceError("the reference count file digest does not match")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise FieldEvidenceError("the reference count file is not JSON") from exc
+    return {"copy": copy, "sha256": counts["sha256"], "counts": data}
