@@ -354,6 +354,7 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
                 or a.get("field") != f.get("field")):
             errors.append(f"finding {f['digest']}: its disposition does not match an applied entry")
     committed = {entry_digest(r): r for r in resolutions}
+    check3: dict[str, tuple[str, str]] | None = None  # computed on the first joined digest
     for a in applied:
         named = list(a.get("finding_digests") or ())
         own = [d for d in named if d in finding_by_digest]
@@ -364,6 +365,22 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
                                             and a.get("field") == "close" and len(other) == 1)):
             errors.append(f"applied entry {a['entry_digest']}: it must clear exactly 1 check-12 finding")
             continue
+        # The first finding digest is the finding that the committed entry names (criterion 8).
+        if named[0] != a.get("record_digest"):
+            errors.append(f"applied entry {a['entry_digest']}: its first finding digest is not "
+                          f"the record digest of the entry")
+            continue
+        # A joined digest is the check-3 flag of the same close, on the delivered closes.
+        if other:
+            if check3 is None:
+                check3 = _delivered_large_move_flags(history, prereg, doc.get("corrections"))
+            if check3 is None:
+                errors.append("the acceptance report has a malformed corrections list")
+                return errors
+            if check3.get(other[0]) != (a.get("symbol"), a.get("session")):
+                errors.append(f"applied entry {a['entry_digest']}: its joined digest is not the "
+                              f"check-3 flag of its close")
+                continue
         disp = finding_by_digest[own[0]].get("dispositions") or [{}]
         if disp[0].get("entry_digest") != a["entry_digest"]:
             errors.append(f"applied entry {a['entry_digest']}: its finding names another entry")
@@ -387,6 +404,36 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
         if r.kind == "confirm_reported_value" and r.field and digest not in applied_digests:
             errors.append(f"resolution {r.record_digest}: the committed check-12 entry is not applied in the report")
     return errors
+
+
+def _delivered_large_move_flags(history: History, prereg: Prereg,
+                                corrections: object) -> dict[str, tuple[str, str]] | None:
+    """The check-3 close-to-close flags of the delivered bars: the snapshot bars with each
+    accepted close correction set back to its old value. Return symbol and session by
+    flag digest, or None for a malformed corrections list."""
+    from dataclasses import replace
+    from decimal import Decimal, InvalidOperation
+    from trada.data.quality import large_move_flags
+    delivered: dict[tuple[str, str], Decimal] = {}
+    if not isinstance(corrections, list):
+        return None
+    for c in corrections:
+        if not isinstance(c, dict):
+            return None
+        if c.get("field") != "close":
+            continue
+        try:
+            delivered[(c.get("symbol"), c.get("day"))] = Decimal(str(c.get("old_value")))
+        except InvalidOperation:
+            return None
+    flags: dict[str, tuple[str, str]] = {}
+    for symbol in history.symbols:
+        bars = tuple(replace(b, close=delivered[(symbol, b.day.isoformat())])
+                     if (symbol, b.day.isoformat()) in delivered else b
+                     for b in history.bars_of(symbol))
+        for issue in large_move_flags(symbol, bars, history.splits.get(symbol, ()), prereg.quality):
+            flags[issue.record_digest] = (symbol, issue.day.isoformat())
+    return flags
 
 
 def _bar_row(bar) -> dict:

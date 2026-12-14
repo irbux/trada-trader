@@ -1221,6 +1221,16 @@ def apply_corrections(history, verified_corrections):
                    dividends=history.dividends, splits=history.splits, terminations=history.terminations)
 
 
+def large_move_flags(symbol: str, bars: tuple[Bar, ...], splits: tuple[Split, ...],
+                     thresholds: QualityThresholds) -> tuple[QualityIssue, ...]:
+    """The check-3 close-to-close flags of 1 symbol's bars, with the digests that the full
+    checks give them. The guard uses them to verify the check-3 flag that a close
+    correction joins (criterion 9)."""
+    issues: list[QualityIssue] = []
+    _check_flags(symbol, bars, (), splits, thresholds, issues)
+    return tuple(i for i in issues if i.detail.startswith("close-to-close change"))
+
+
 def confirmed_correction_issues(unresolved, corrected_bars):
     """A corrected close counts as confirmed for check 3 (item 20): drop the large-move
     flag of its bar from the unresolved issues. ``corrected_bars`` is an iterable of

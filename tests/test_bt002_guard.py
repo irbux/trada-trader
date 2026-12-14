@@ -177,6 +177,90 @@ def test_9_an_applied_entry_that_clears_2_check_12_findings_is_refused(tmp_path,
     _refuses(env, "it must clear exactly 1 check-12 finding")
 
 
+# --- the 2026-12-14 reviewer test, finding 3: the finding digests of an applied entry ----------
+
+def _corrected_env(tmp_path, monkeypatch):
+    """An accepted vintage with 1 SPY close correction of a check-12 finding and no check-3 flag."""
+    env = _gap_env(tmp_path, monkeypatch)
+    finding = env.findings(reason="price_gap")[0]
+    assert not [i for i in env.result()["raw_report"].issues if i.check == 3]
+    bar = env.bar(SYM, DAY)
+    new = max(min((bar.close * D("0.95")).quantize(D("0.01")), bar.high), bar.low)
+    correct(env, finding.record_digest, SYM, DAY, "close", str(new))
+    commit(env.repo, "entry")
+    accept(env)
+    assert guard(env).ok
+    return env
+
+
+def _changed_finding_digest(doc):
+    block = doc["second_source_check"]
+    ids = block["applied"][0]["finding_digests"]
+    assert len(ids) == 1 and block["findings"][0]["digest"] == ids[0]
+    ids[0] = block["findings"][0]["digest"] = "sha256:" + "b" * 64
+
+
+def _added_finding_digest(doc):
+    doc["second_source_check"]["applied"][0]["finding_digests"].append("sha256:" + "a" * 64)
+
+
+@pytest.mark.parametrize("make_env", [_corrected_env, _confirmed_env])
+def test_review_3_a_changed_finding_digest_is_refused(tmp_path, monkeypatch, make_env):
+    env = make_env(tmp_path, monkeypatch)
+    rewrite_report(env, _changed_finding_digest)
+    _refuses(env, "its first finding digest is not the record digest of the entry")
+
+
+def test_review_3_an_added_finding_digest_is_refused(tmp_path, monkeypatch):
+    env = _corrected_env(tmp_path, monkeypatch)
+    rewrite_report(env, _added_finding_digest)
+    _refuses(env, "its joined digest is not the check-3 flag of its close")
+
+
+def test_review_3_the_restored_report_passes_again(tmp_path, monkeypatch):
+    env = _corrected_env(tmp_path, monkeypatch)
+    original = env.report()
+    rewrite_report(env, _added_finding_digest)
+    assert not guard(env).ok
+    rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
+    result = guard(env)
+    assert result.ok, result.errors
+
+
+def _joined_env(tmp_path, monkeypatch):
+    """An accepted vintage with 1 close correction of the check-12 finding that joins the
+    check-3 flag of the same close."""
+    env, bar = _move_env(tmp_path, monkeypatch, close_gap=True)
+    digest3 = _check3_digest(env)
+    gap = env.findings(reason="price_gap", symbol=SYM, field="close")[0]
+    correct(env, gap.record_digest, SYM, DAY, "close", str((bar.close / D("1.30")).quantize(D("0.01"))))
+    commit(env.repo, "entry")
+    accept(env)
+    applied = env.report()["second_source_check"]["applied"]
+    assert [a["finding_digests"] for a in applied] == [[gap.record_digest, digest3]]
+    return env
+
+
+def test_review_3_a_joined_check_3_flag_of_the_same_close_passes(tmp_path, monkeypatch):
+    env = _joined_env(tmp_path, monkeypatch)
+    result = guard(env)
+    assert result.ok, result.errors
+
+
+def test_review_3_a_joined_digest_of_another_flag_or_no_flag_is_refused(tmp_path, monkeypatch):
+    env = _joined_env(tmp_path, monkeypatch)
+    later = [i for i in env.result()["raw_report"].issues
+             if i.check == 3 and i.symbol == SYM and i.day > DAY and i.detail.startswith("close-to-close")]
+    assert later, "the close falls back on the next session: a second check-3 flag"
+    original = env.report()
+    for other in (later[0].record_digest, "sha256:" + "a" * 64):
+        def change(doc, other=other):
+            doc["second_source_check"]["applied"][0]["finding_digests"][1] = other
+        rewrite_report(env, change)
+        _refuses(env, "its joined digest is not the check-3 flag of its close")
+        rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
+
+
 def test_10_2_missing_field_findings_that_name_the_open_confirmation_are_refused(tmp_path, monkeypatch):
     env = _missing_env(tmp_path, monkeypatch)
 
