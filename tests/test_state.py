@@ -73,15 +73,18 @@ def test_test_state_dirs_are_inside_the_session_base_folder(tmp_path, request):
     assert Path(request.config.option.basetemp).resolve() in tmp_path.resolve().parents
 
 
-def test_a_basetemp_from_pytest_addopts_is_kept(tmp_path):
+@pytest.mark.parametrize("folder", ["fromenv", "from env with spaces"])
+def test_a_basetemp_from_pytest_addopts_is_kept(tmp_path, folder):
     import os
+    import shlex
     import subprocess
     import sys
     from tests.conftest import REPO_ROOT
-    base = tmp_path / "fromenv"
-    env = {**os.environ, "PYTEST_ADDOPTS": f"--basetemp={base}"}
+    base = tmp_path / folder
+    env = {**os.environ, "PYTEST_ADDOPTS": shlex.join([f"--basetemp={base}"])}
     test = "tests/test_state.py::test_test_state_dirs_are_inside_the_session_base_folder"
     run = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", test],
                          cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
-    assert run.returncode == 0, run.stdout + run.stderr
-    assert (base / "test_test_state_dirs_are_insid0").is_dir()
+    assert run.returncode == 0 and "1 passed" in run.stdout, run.stdout + run.stderr
+    # The child checks its effective folder; here only that it ran below the given one.
+    assert base.is_dir() and any(base.iterdir())
