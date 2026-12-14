@@ -322,8 +322,8 @@ _MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July",
 
 def _date_matches(text: str) -> list[tuple[int, int, date]]:
     """The calendar dates a passage states with their spans, in the forms the issuer
-    documents use: ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. Invalid dates
-    are skipped."""
+    documents use: ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. A day can carry
+    an ordinal suffix: 'July 24th, 2009' and '24th July 2009'. Invalid dates are skipped."""
     import re
     months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
     month = "(?:" + "|".join(_MONTH_NAMES) + ")"
@@ -338,10 +338,10 @@ def _date_matches(text: str) -> list[tuple[int, int, date]]:
     for m in re.finditer(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text):
         y, mo, d = m.groups()
         add(m, y, mo, d)
-    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", text):
+    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b", text):
         mo, d, y = m.groups()
         add(m, y, months[mo], d)
-    for m in re.finditer(rf"\b(\d{{1,2}})\s+({month})\s+(\d{{4}})\b", text):
+    for m in re.finditer(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({month})\s+(\d{{4}})\b", text):
         d, mo, y = m.groups()
         add(m, y, months[mo], d)
     for m in re.finditer(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
@@ -823,8 +823,8 @@ def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, not
     passage that gives this date (``effective_quoted``). The caller compares it with the
     flagged ex-date, so a genuine notice of 1 split cannot clear another split of the same
     fund. The passage must name a split-adjusted start of trading and state exactly 1
-    date. A month and day with no year ("July 24th") takes the year of the notice date and
-    must be after the notice date. Return that date."""
+    date. A month and day with no year ("July 24th") takes the year of the notice date only
+    in a passage that states no year, and must be after the notice date. Return that date."""
     import re
     from pathlib import Path
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
@@ -845,17 +845,20 @@ def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, not
         if any(a <= m.start() < b for a, b, _ in full):
             continue
         try:
-            partial.append(date(notice_date.year, months[m.group(1)], int(m.group(2))))
+            partial.append((m.end(), date(notice_date.year, months[m.group(1)], int(m.group(2)))))
         except ValueError:
             continue
-    dates = {d for _, _, d in full} | set(partial)
+    dates = {d for _, _, d in full} | {d for _, d in partial}
     if len(dates) != 1 or len(full) + len(partial) != 1:
         raise CorrectionError("the effective passage must state exactly 1 date")
     if full and not _quotation_date_complete(quoted, text):
         raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
     if partial:
+        # The notice year applies only to a passage that states no year ("July 24th of 2009").
+        if re.search(r"\d{4}", quoted):
+            raise CorrectionError("the effective passage states a year that is not part of its date")
         # A month and day cut from a full date ("July 24" of "July 24, 2009") is refused.
-        at = text.index(quoted) + len(quoted)
+        at = text.index(quoted) + partial[0][0]
         if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", text[at:]):
             raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
     effective = next(iter(dates))

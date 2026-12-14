@@ -205,6 +205,73 @@ def test_1_the_effective_passage_refusals(tmp_path, monkeypatch, effective, matc
     assert match in out, out
 
 
+# --- the 2026-12-14 reviewer test, finding 1: the year of the effective date ----------------
+
+def _eem_2008_notice(monkeypatch, stated):
+    """The 2008 supplement with its effective date written as ``stated``."""
+    n = dict(NOTICES["supplement_2008"])
+    n["copy"] = n["copy"].replace("July 24th", stated)
+    n["effective"] = n["effective"].replace("July 24th", stated)
+    monkeypatch.setitem(NOTICES, "supplement_2008", n)
+
+
+@pytest.mark.parametrize("stated,match", [
+    ("July 24, 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("July 24th, 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("July 24th 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("24th July 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("24 July 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("Jul 24th 2009", "the effective passage must state exactly 1 date"),
+    ("July 24th of 2009", "the effective passage states a year that is not part of its date"),
+])
+def test_review_1_a_notice_with_another_year_is_refused_by_preview_snapshot_and_guard(
+        tmp_path, monkeypatch, stated, match):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    path = env.prereg_dir / "base-trend-002.resolutions.toml"
+    frozen = path.read_text()
+    right = _supplies(env, issues, splits)
+    _eem_2008_notice(monkeypatch, stated)
+    wrong = _supplies(env, issues, splits)
+    path.write_text(frozen + wrong)
+    commit(env.repo, "wrong year")
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert match in out, out
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+    # The guard: a vintage accepted with the right supply, then the wrong entry committed.
+    path.write_text(frozen + right)
+    commit(env.repo, "right supplies")
+    accept(env)
+    assert guard(env).ok
+    path.write_text(frozen + wrong)
+    commit(env.repo, "wrong year after acceptance")
+    assert not guard(env).ok
+
+
+@pytest.mark.parametrize("stated", ["July 24th", "July 24th, 2008", "24th July 2008"])
+def test_review_1_a_notice_with_the_split_year_or_no_year_clears_the_split(tmp_path, monkeypatch, stated):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_notice(monkeypatch, stated)
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    result = guard(env)
+    assert result.ok, result.errors
+
+
+@pytest.mark.parametrize("text,day", [
+    ("August 1st, 2009", date(2009, 8, 1)), ("July 2nd, 2009", date(2009, 7, 2)),
+    ("July 3rd, 2009", date(2009, 7, 3)), ("July 24th, 2009", date(2009, 7, 24)),
+    ("1st August 2009", date(2009, 8, 1)), ("22nd July 2008", date(2008, 7, 22)),
+])
+def test_review_1_an_ordinal_day_is_read_with_its_year(text, day):
+    from trada.data.quality import _stated_dates
+    assert _stated_dates(f"trading on a split-adjusted basis on {text}.") == {day}
+
+
 # --- 2. the first SHV session in the run identity --------------------------------------------
 
 def test_2_the_run_identity_labels_the_first_shv_session(tmp_path, monkeypatch, capsys):
