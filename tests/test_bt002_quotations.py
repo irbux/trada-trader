@@ -502,6 +502,34 @@ def test_32_a_confirmed_open_and_a_corrected_close_on_1_bar(tmp_path, monkeypatc
     assert guard(env).ok
 
 
+def test_32_an_open_and_a_joined_close_correction_on_1_bar_pass_the_guard(tmp_path, monkeypatch):
+    """A large move of the close and open and close gaps on 1 bar. The close correction
+    joins the check-3 flag, which binds the delivered open too: the guard restores both
+    corrected fields before it computes the flag (review round 1, point 3)."""
+    def jump(b):
+        c = (b.close * D("1.30")).quantize(D("0.0001"))
+        return replace(b, close=c, high=max(b.high, c), vendor_adj_close=c)
+    env = _gap_env(tmp_path, monkeypatch, open_factor=D("0.98"), close_factor=1 / D("1.30"),
+                   source_changes={(SYM, DAY): jump})
+    digest3 = _check3_digest(env)
+    bar = env.bar(SYM, DAY)
+    found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
+    assert set(found) == {"open", "close"}
+    new = {"open": bar.open * D("0.98"), "close": bar.close / D("1.30")}
+    for field, issue in found.items():
+        value = max(bar.low, min(new[field].quantize(D("0.01")), bar.high))
+        assert value != getattr(bar, field)
+        correct(env, issue.record_digest, SYM, DAY, field, str(value))
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    applied = {a["field"]: a for a in env.report()["second_source_check"]["applied"]}
+    assert applied["close"]["finding_digests"] == [found["close"].record_digest, digest3]
+    assert len(env.report()["corrections"]) == 2
+    result = guard(env)
+    assert result.ok, result.errors
+
+
 def test_33_2_corrections_on_1_bar_give_the_same_result_in_both_file_orders(tmp_path, monkeypatch):
     results = []
     for order in ("open_first", "close_first"):

@@ -261,6 +261,77 @@ def test_review_3_a_joined_digest_of_another_flag_or_no_flag_is_refused(tmp_path
         rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
 
 
+# --- review round 1: the corrections list agrees with applied and the findings ------------------
+
+def _joined_env_in_order(tmp_path, monkeypatch, order):
+    """An accepted joined close correction. ``check12_first`` commits the check-12 digest,
+    ``check3_first`` the check-3 flag (both orders are accepted)."""
+    if order == "check12_first":
+        return _joined_env(tmp_path, monkeypatch)
+    env, bar = _move_env(tmp_path, monkeypatch, close_gap=True)
+    digest3 = _check3_digest(env)
+    gap = env.findings(reason="price_gap", symbol=SYM, field="close")[0]
+    correct(env, digest3, SYM, DAY, "close", str((bar.close / D("1.30")).quantize(D("0.01"))))
+    commit(env.repo, "entry")
+    accept(env)
+    applied = env.report()["second_source_check"]["applied"]
+    assert [a["finding_digests"] for a in applied] == [[digest3, gap.record_digest]]
+    assert guard(env).ok
+    return env
+
+
+def _check12_digest(doc):
+    return doc["second_source_check"]["findings"][0]["digest"]
+
+
+def _change_check12_in_findings_and_applied(doc):
+    block = doc["second_source_check"]
+    old, fake = _check12_digest(doc), "sha256:" + "b" * 64
+    ids = block["applied"][0]["finding_digests"]
+    ids[ids.index(old)] = block["findings"][0]["digest"] = fake
+
+
+def _add_to_corrections(doc):
+    doc["corrections"][0]["finding_digests"].append("sha256:" + "a" * 64)
+
+
+def _reverse_in_corrections(doc):
+    doc["corrections"][0]["finding_digests"].reverse()
+
+
+def _drop_from_corrections(doc):
+    doc["corrections"] = []
+
+
+@pytest.mark.parametrize("order", ["check12_first", "check3_first"])
+@pytest.mark.parametrize("change,match", [
+    (_change_check12_in_findings_and_applied, "its finding digests do not match the findings and the check-3 flags"),
+    (_add_to_corrections, "its finding digests do not match the findings and the check-3 flags"),
+    (_reverse_in_corrections, "its first finding digest is not the record digest of the entry"),
+    (_drop_from_corrections, "it is not in the corrections list"),
+])
+def test_review_r1_2_the_corrections_list_must_agree_with_applied_and_the_findings(
+        tmp_path, monkeypatch, order, change, match):
+    env = _joined_env_in_order(tmp_path, monkeypatch, order)
+    original = env.report()
+    rewrite_report(env, change)
+    _refuses(env, match)
+    rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
+    result = guard(env)
+    assert result.ok, result.errors
+
+
+@pytest.mark.parametrize("old_value", ["NaN", "sNaN", "Infinity", "-1", "0", "x", None])
+def test_review_r1_5_an_old_value_that_is_not_a_finite_positive_price_is_a_guard_error(
+        tmp_path, monkeypatch, old_value):
+    env = _corrected_env(tmp_path, monkeypatch)
+
+    def change(doc):
+        doc["corrections"][0]["old_value"] = old_value
+    rewrite_report(env, change)
+    _refuses(env, "the old value is not a finite positive price")
+
+
 def test_10_2_missing_field_findings_that_name_the_open_confirmation_are_refused(tmp_path, monkeypatch):
     env = _missing_env(tmp_path, monkeypatch)
 
@@ -456,7 +527,8 @@ def _priceless_report(missing_findings: int):
                         "gross_error_limit_bps": str(acc["gross_error_limit_bps"]),
                         "scope": acc["second_source_scope"],
                         "missing_second_source_bar": acc["missing_second_source_bar"]},
-               "inputs": {s: {} for s in symbols}, "counts": counts, "findings": findings, "applied": []}}
+               "inputs": {s: {} for s in symbols}, "counts": counts, "findings": findings, "applied": []},
+           "corrections": []}
     from trada.research.guard import _schema8_report_errors
     return _schema8_report_errors(doc, p, vintage, {"source": "eodhd", "plan": vintage.plan}, hist, ())
 

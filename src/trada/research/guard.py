@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from collections.abc import Callable
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -354,7 +356,22 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
                 or a.get("field") != f.get("field")):
             errors.append(f"finding {f['digest']}: its disposition does not match an applied entry")
     committed = {entry_digest(r): r for r in resolutions}
-    check3: dict[str, tuple[str, str]] | None = None  # computed on the first joined digest
+    # The accepted corrections give the delivered values of each corrected field.
+    try:
+        delivered = _delivered_values(doc.get("corrections"))
+    except _MalformedReport as exc:
+        errors.append(str(exc))
+        return errors
+    check3: dict[str, tuple[str, str]] | None = None  # computed on the first check-3 digest
+
+    def is_check3_flag(digest: str, symbol: object, session: object) -> bool:
+        nonlocal check3
+        if check3 is None:
+            check3 = _delivered_large_move_flags(history, prereg, delivered)
+        return check3.get(digest) == (symbol, session)
+
+    errors.extend(_corrections_errors(doc["corrections"], applied_by_digest, finding_by_digest,
+                                      is_check3_flag))
     for a in applied:
         named = list(a.get("finding_digests") or ())
         own = [d for d in named if d in finding_by_digest]
@@ -370,14 +387,9 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
             errors.append(f"applied entry {a['entry_digest']}: its first finding digest is not "
                           f"the record digest of the entry")
             continue
-        # A joined digest is the check-3 flag of the same close, on the delivered closes.
+        # A joined digest is the check-3 flag of the same close, on the delivered bar.
         if other:
-            if check3 is None:
-                check3 = _delivered_large_move_flags(history, prereg, doc.get("corrections"))
-            if check3 is None:
-                errors.append("the acceptance report has a malformed corrections list")
-                return errors
-            if check3.get(other[0]) != (a.get("symbol"), a.get("session")):
+            if not is_check3_flag(other[0], a.get("symbol"), a.get("session")):
                 errors.append(f"applied entry {a['entry_digest']}: its joined digest is not the "
                               f"check-3 flag of its close")
                 continue
@@ -406,34 +418,98 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
     return errors
 
 
-def _delivered_large_move_flags(history: History, prereg: Prereg,
-                                corrections: object) -> dict[str, tuple[str, str]] | None:
-    """The check-3 close-to-close flags of the delivered bars: the snapshot bars with each
-    accepted close correction set back to its old value. Return symbol and session by
-    flag digest, or None for a malformed corrections list."""
-    from dataclasses import replace
-    from decimal import Decimal, InvalidOperation
-    from trada.data.quality import large_move_flags
-    delivered: dict[tuple[str, str], Decimal] = {}
+class _MalformedReport(ValueError):
+    """An accepted report whose content the guard cannot read."""
+
+
+_PRICE_FIELDS = ("open", "close")
+
+
+def _delivered_values(corrections: object) -> dict[tuple[str, str, str], Decimal]:
+    """The delivered value of each corrected field, keyed by symbol, day and field: the
+    old value of each accepted correction. Each old value must be a finite positive price."""
     if not isinstance(corrections, list):
-        return None
+        raise _MalformedReport("the acceptance report has a malformed corrections list")
+    delivered: dict[tuple[str, str, str], Decimal] = {}
     for c in corrections:
-        if not isinstance(c, dict):
-            return None
-        if c.get("field") != "close":
-            continue
+        if (not isinstance(c, dict) or not isinstance(c.get("symbol"), str)
+                or not isinstance(c.get("day"), str) or c.get("field") not in _PRICE_FIELDS):
+            raise _MalformedReport("the acceptance report has a malformed corrections list")
+        key = (c["symbol"], c["day"], c["field"])
         try:
-            delivered[(c.get("symbol"), c.get("day"))] = Decimal(str(c.get("old_value")))
+            value = Decimal(str(c.get("old_value")))
         except InvalidOperation:
-            return None
+            value = None
+        if value is None or not value.is_finite() or value <= 0:
+            raise _MalformedReport(f"correction {c.get('record_digest')}: the old value is not a "
+                                   f"finite positive price")
+        if key in delivered:
+            raise _MalformedReport(f"the acceptance report corrects {' '.join(key)} 2 times")
+        delivered[key] = value
+    return delivered
+
+
+def _delivered_large_move_flags(history: History, prereg: Prereg,
+                                delivered: dict[tuple[str, str, str], Decimal]) -> dict[str, tuple[str, str]]:
+    """The check-3 close-to-close flags of the delivered bars: the snapshot bars with each
+    corrected field, open or close, set back to its delivered value. A flag binds the whole
+    bar, so a bar with 2 corrections needs both values. Return symbol and session by flag
+    digest."""
+    from dataclasses import replace
+    from trada.data.quality import large_move_flags
     flags: dict[str, tuple[str, str]] = {}
     for symbol in history.symbols:
-        bars = tuple(replace(b, close=delivered[(symbol, b.day.isoformat())])
-                     if (symbol, b.day.isoformat()) in delivered else b
-                     for b in history.bars_of(symbol))
-        for issue in large_move_flags(symbol, bars, history.splits.get(symbol, ()), prereg.quality):
+        bars = []
+        for b in history.bars_of(symbol):
+            day = b.day.isoformat()
+            values = {f: delivered[(symbol, day, f)] for f in _PRICE_FIELDS if (symbol, day, f) in delivered}
+            bars.append(replace(b, **values) if values else b)
+        for issue in large_move_flags(symbol, tuple(bars), history.splits.get(symbol, ()), prereg.quality):
             flags[issue.record_digest] = (symbol, issue.day.isoformat())
     return flags
+
+
+def _corrections_errors(corrections: list, applied_by_digest: dict[str, dict],
+                        finding_by_digest: dict[str, dict],
+                        is_check3_flag: Callable[[str, object, object], bool]) -> list[str]:
+    """The corrections list agrees with the applied list and the findings (criteria 8 and
+    9), in both orders of a joined entry. Each correction names its own record digest
+    first. Each digest it names is a check-12 finding of the same field or the check-3 flag
+    of the same close, at most 1 of each. A correction that names a finding is applied with
+    the same entry digest, record digest, field, session and the same finding digests in
+    the same order. Each applied correction is in the corrections list."""
+    errors: list[str] = []
+    seen: set = set()
+    for c in corrections:
+        named = c.get("finding_digests")
+        where = f"correction {c.get('entry_digest')}"
+        if not isinstance(named, list) or not named or named[0] != c.get("record_digest"):
+            errors.append(f"{where}: its first finding digest is not the record digest of the entry")
+            continue
+        own = [d for d in named if d in finding_by_digest]
+        other = [d for d in named if d not in finding_by_digest]
+        if (len(set(named)) != len(named) or len(own) > 1 or len(other) > 1
+                or (other and c["field"] != "close")
+                or any(finding_by_digest[d].get("field") != c["field"]
+                       or finding_by_digest[d].get("symbol") != c["symbol"]
+                       or finding_by_digest[d].get("session") != c["day"] for d in own)
+                or any(not is_check3_flag(d, c["symbol"], c["day"]) for d in other)):
+            errors.append(f"{where}: its finding digests do not match the findings and the check-3 flags")
+            continue
+        a = applied_by_digest.get(c.get("entry_digest"))
+        if not own:
+            if a is not None:
+                errors.append(f"{where}: it clears no check-12 finding but is applied")
+            continue
+        seen.add(c.get("entry_digest"))
+        if (a is None or a.get("kind") != c.get("kind") or a.get("record_digest") != c.get("record_digest")
+                or a.get("field") != c["field"] or a.get("symbol") != c["symbol"]
+                or a.get("session") != c["day"] or a.get("finding_digests") != named):
+            errors.append(f"{where}: it differs from its applied entry")
+    for digest, a in applied_by_digest.items():
+        if a.get("kind") == "correct_fact" and digest not in seen:
+            errors.append(f"applied entry {digest}: it is not in the corrections list")
+    return errors
 
 
 def _bar_row(bar) -> dict:
