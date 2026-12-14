@@ -135,11 +135,11 @@ def parse_daily_file(raw: bytes, symbol: str, *,
     With a ``cutoff`` (sealing), the date of each row is read before its other cells. A
     row after the cutoff stops the parse with 1 message that holds no value and no line
     number. A row with a date that cannot be read is after the cutoff when it follows the
-    row of the cutoff session, because dates increase."""
-    try:
-        text = raw.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise SecondSourceError(f"second source {symbol}: the file is not plain text") from exc
+    row of the cutoff session, because dates increase. Each row up to the cutoff must be
+    plain ASCII; a byte that is not ASCII in a later row does not change the message."""
+    # Bytes that are not ASCII become lone surrogates, so the date of each row is read
+    # before its row is judged; such a row is refused below unless it is after the cutoff.
+    text = raw.decode("ascii", errors="surrogateescape")
     rows: dict[date, tuple[Decimal, Decimal]] = {}
     previous: date | None = None
     for number, line in enumerate(text.splitlines(), 1):
@@ -147,7 +147,7 @@ def parse_daily_file(raw: bytes, symbol: str, *,
             continue
         where = f"second source {symbol} line {number}"
         cells = line.split(",")
-        m = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", cells[0].strip())
+        m = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", cells[0].strip(), flags=re.ASCII)
         try:
             day = date(int(m.group(3)), int(m.group(1)), int(m.group(2))) if m else None
         except ValueError:
@@ -155,6 +155,8 @@ def parse_daily_file(raw: bytes, symbol: str, *,
         if cutoff is not None and (day > cutoff if day is not None else previous == cutoff):
             raise SecondSourceError(f"second source {symbol}: the file has a row after the cutoff "
                                     f"{cutoff.isoformat()}")
+        if not line.isascii():
+            raise SecondSourceError(f"second source {symbol}: the file is not plain text")
         if not m:
             raise SecondSourceError(f"{where}: the date must be MM/DD/YYYY")
         if day is None:

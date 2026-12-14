@@ -295,6 +295,8 @@ LATER_ROWS = {
     "five_columns": "02/02/2011,$123.45,125,120,124",
     "date_not_real": "02/30/2011,$123.45,125,120,124,1000",
     "date_not_mm_dd_yyyy": "2011-02-02,$123.45,125,120,124,1000",
+    "euro_price": "02/02/2011,\u20ac123.45,125,120,124,1000",
+    "euro_date": "02/02/2011\u20ac,123.45,125,120,124,1000",
 }
 
 
@@ -302,7 +304,7 @@ LATER_ROWS = {
 def test_review_2_a_row_after_the_cutoff_gives_1_message_with_no_value(tmp_path, case):
     rows = [(date(2011, 1, 31), D("120"), D("121"), D("119"), D("120.5"), D(10)),
             (date(2011, 2, 1), D("120.5"), D("122"), D("120"), D("121"), D(10))]
-    raw = kibot_bytes(rows) + (LATER_ROWS[case] + "\r\n").encode("ascii")
+    raw = kibot_bytes(rows) + (LATER_ROWS[case] + "\r\n").encode("utf-8")
     spec, acc = _spec(tmp_path, rows=rows, raw=raw)
     with pytest.raises(SecondSourceError) as caught:
         _load(spec, acc)
@@ -324,6 +326,15 @@ def test_review_2_a_bad_price_before_the_cutoff_keeps_its_line_message(tmp_path)
         _load(spec, acc)
 
 
+@pytest.mark.parametrize("row", ["01/31/2011,\u20ac120,121,119,120.5,10", "02/01/2011,120,121,119,120.5,10 \u20ac"])
+def test_review_r1_4_a_byte_that_is_not_ascii_up_to_the_cutoff_is_refused(tmp_path, row):
+    raw = _row_text("01/28/2011,120,121,119,120.5,10\r\n") + (row + "\r\n").encode("utf-8")
+    spec, acc = _spec(tmp_path, raw=raw)
+    with pytest.raises(SecondSourceError) as caught:
+        _load(spec, acc)
+    assert str(caught.value) == "second source SPY: the file is not plain text"
+
+
 def test_review_2_preview_and_snapshot_print_the_same_refusal_for_each_later_row(tmp_path, monkeypatch):
     """The reviewer's case: 1 row after the cutoff in the SPY file with a matching receipt
     and field evidence. Each kind of row gives the output of a good row."""
@@ -338,7 +349,7 @@ def test_review_2_preview_and_snapshot_print_the_same_refusal_for_each_later_row
                 url=meta["url"].replace("enddate=2011-02-01", "enddate=2011-02-02"))
     outputs = {}
     for case, row in LATER_ROWS.items():
-        csv.write_bytes(prefix + (row + "\r\n").encode("ascii"))
+        csv.write_bytes(prefix + (row + "\r\n").encode("utf-8"))
         meta["sha256"] = entry["sha256"] = sha(csv.read_bytes())
         receipt.write_text(json.dumps(meta))
         entry["receipt_sha256"] = sha(receipt.read_bytes())
