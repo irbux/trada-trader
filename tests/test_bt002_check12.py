@@ -285,6 +285,74 @@ def test_23_a_changed_row_after_the_cutoff_changes_no_finding_and_no_report(tmp_
     assert reports[0] == reports[1]
 
 
+# --- the 2026-12-14 reviewer test, finding 2: no value after the cutoff in a message -----------
+
+SEALED = "second source SPY: the file has a row after the cutoff 2011-02-01"
+LATER_ROWS = {
+    "good": "02/02/2011,123.45,125,120,124,1000",
+    "dollar_price": "02/02/2011,$123.45,125,120,124,1000",
+    "empty_price": "02/02/2011,,125,120,124,1000",
+    "five_columns": "02/02/2011,$123.45,125,120,124",
+    "date_not_real": "02/30/2011,$123.45,125,120,124,1000",
+    "date_not_mm_dd_yyyy": "2011-02-02,$123.45,125,120,124,1000",
+}
+
+
+@pytest.mark.parametrize("case", sorted(LATER_ROWS))
+def test_review_2_a_row_after_the_cutoff_gives_1_message_with_no_value(tmp_path, case):
+    rows = [(date(2011, 1, 31), D("120"), D("121"), D("119"), D("120.5"), D(10)),
+            (date(2011, 2, 1), D("120.5"), D("122"), D("120"), D("121"), D(10))]
+    raw = kibot_bytes(rows) + (LATER_ROWS[case] + "\r\n").encode("ascii")
+    spec, acc = _spec(tmp_path, rows=rows, raw=raw)
+    with pytest.raises(SecondSourceError) as caught:
+        _load(spec, acc)
+    assert str(caught.value) == SEALED
+
+
+def test_review_2_a_bad_date_that_does_not_follow_the_cutoff_session_keeps_its_line_message(tmp_path):
+    # The row follows 2011-01-31, so its date can be on or before the cutoff.
+    raw = _row_text("01/31/2011,120,121,119,120.5,10\r\n02/30/2011,120,121,119,120.5,10\r\n")
+    spec, acc = _spec(tmp_path, raw=raw)
+    with pytest.raises(SecondSourceError, match="line 2: the date is not real"):
+        _load(spec, acc)
+
+
+def test_review_2_a_bad_price_before_the_cutoff_keeps_its_line_message(tmp_path):
+    raw = _row_text("01/31/2011,$120,121,119,120.5,10\r\n")
+    spec, acc = _spec(tmp_path, raw=raw)
+    with pytest.raises(SecondSourceError, match=r"line 1: '\$120' is not a number"):
+        _load(spec, acc)
+
+
+def test_review_2_preview_and_snapshot_print_the_same_refusal_for_each_later_row(tmp_path, monkeypatch):
+    """The reviewer's case: 1 row after the cutoff in the SPY file with a matching receipt
+    and field evidence. Each kind of row gives the output of a good row."""
+    env = passing_env(tmp_path, monkeypatch)
+    spec = json.loads(Path(env.research / "field-evidence.json").read_text())["second_source"]
+    entry = spec["files"]["SPY"]
+    folder = env.research / "acceptance"
+    csv, receipt = (folder / entry[k] for k in ("copy", "receipt"))
+    prefix, meta = csv.read_bytes(), json.loads(receipt.read_bytes())
+    assert meta["last"] == "2011-02-01"
+    meta.update(rows=meta["rows"] + 1, last="2011-02-02",
+                url=meta["url"].replace("enddate=2011-02-01", "enddate=2011-02-02"))
+    outputs = {}
+    for case, row in LATER_ROWS.items():
+        csv.write_bytes(prefix + (row + "\r\n").encode("ascii"))
+        meta["sha256"] = entry["sha256"] = sha(csv.read_bytes())
+        receipt.write_text(json.dumps(meta))
+        entry["receipt_sha256"] = sha(receipt.read_bytes())
+        write_evidence(env.research, env.p, spec)
+        outputs[case] = [run() for run in (env.check, env.snapshot)]
+    for case, pair in outputs.items():
+        assert pair == outputs["good"], case
+        for rc, out, err in pair:
+            assert rc == 64
+            assert f"refused: second source: {SEALED}" in out
+            assert "123.45" not in out + err and "line" not in out + err
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+
+
 # --- test 24: the reference counts ---------------------------------------------------------
 
 def test_24_the_report_reads_the_counts_from_the_verified_file(tmp_path, monkeypatch):
