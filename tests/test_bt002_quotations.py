@@ -363,6 +363,62 @@ def test_21_an_open_correction_with_no_check_12_flag_is_refused(tmp_path, monkey
     assert "field" in out and "check 12" in out
 
 
+def _close_gap(tmp_path, monkeypatch):
+    env = _gap_env(tmp_path, monkeypatch)  # only the close has a finding
+    finding = env.findings(reason="price_gap", field="close")[0]
+    bar = env.bar(SYM, DAY)
+    new = max(min((bar.close * D("0.95")).quantize(D("0.01")), bar.high), bar.low)
+    return env, finding, new
+
+
+@pytest.mark.parametrize("case,match", [
+    ("no_header", "no record of the quoted cell"),
+    ("high_cell", "does not name the field close (it names ['high'])"),
+    ("unsupported_multiplier", "the attested share multiplier differs from the entry"),
+    ("entry_multiplier", "a correction takes no share multiplier"),
+])
+def test_criterion_5_close_correction_refusals_of_the_cell_record_and_the_attestation(
+        tmp_path, monkeypatch, case, match):
+    """The SPY cases of criterion 5 for a correction, as test 19 has them for a confirmation."""
+    from tests.support.bt002 import attestation
+    env, finding, new = _close_gap(tmp_path, monkeypatch)
+    kw = {}
+    if case == "no_header":
+        kw["cells"] = [{"kind": "none"}, None]
+    elif case == "high_cell":
+        # The High and the Close of the row hold the same number: only the cell record
+        # binds the quotation to its field.
+        kw["cells"] = [{"kind": "column_header", "label": "High"}, None]
+        kw["copy_texts"] = [f"Date | High | Close\n{DAY} | {new} | {new}\n", None]
+    elif case == "unsupported_multiplier":
+        kw["doc_over"] = {"attestation": attestation("close", multiplier="2", share_basis="pre-split shares")}
+    correct(env, finding.record_digest, SYM, DAY, "close", str(new), **kw)
+    if case == "entry_multiplier":
+        path = env.prereg_dir / "base-trend-002.resolutions.toml"
+        path.write_text(path.read_text().replace('field = "close"', 'field = "close"\nshare_multiplier = "2"'))
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert match in out, out
+        assert "field close reason price_gap" in out  # the finding stays blocking
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+
+
+def test_criterion_5_a_close_correction_with_a_bare_close_quotation_passes_preview_snapshot_and_guard(
+        tmp_path, monkeypatch):
+    env, finding, new = _close_gap(tmp_path, monkeypatch)
+    made = correct(env, finding.record_digest, SYM, DAY, "close", str(new))
+    assert all(q["quoted"] == str(new) and q["cell"] == {"kind": "column_header", "label": "Close"}
+               for q in made["doc"]["quotations"])
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    corr = env.report()["corrections"][0]
+    assert (corr["field"], corr["new_value"]) == ("close", str(new))
+    result = guard(env)
+    assert result.ok, result.errors
+
+
 def test_15_a_correction_stores_the_cent_and_a_confirmation_keeps_the_delivered_value(tmp_path, monkeypatch):
     # The delivered close and open have fractional cents (PR #11 review round 1, nit 6).
     def fractional(b):

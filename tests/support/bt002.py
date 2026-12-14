@@ -370,15 +370,16 @@ def confirm(env: Env, finding, *, value=None, copy_text=None, quoted=None, cell=
 def correct(env: Env, record_digest, symbol, day, field, new_value, *, quoted_values=None,
             hosts=("https://alpha.example/q", "https://beta.example/q"), reviewer="qa",
             author="irbux", replacement=None, doc_over=None, cells=None, entry_field=None,
-            write_replacement=True) -> dict:
-    """A schema-8 correct_fact with 2 sources and its private quotation file."""
+            write_replacement=True, copy_texts=None) -> dict:
+    """A schema-8 correct_fact with 2 sources and its private quotation file. ``copy_texts``
+    replaces the saved copy of a source."""
     bar = env.bar(symbol, day)
     label = {"open": "Open", "close": "Close"}[field]
     q = quoted_values or (str(new_value), str(new_value))
     shas = []
     for k, (host, number) in enumerate(zip(hosts, q)):
-        shas.append(issuer_copy(env.research, f"source {k} {symbol} {day.isoformat()}\n"
-                                              f"{label}: {number}\n"))
+        text = (copy_texts or [None, None])[k] or f"source {k} {symbol} {day.isoformat()}\n{label}: {number}\n"
+        shas.append(issuer_copy(env.research, text))
     doc = {"schema": "trada/quotation/1", "finding_digest": record_digest, "field": field,
            "quotations": [{"copy_sha256": s, "quoted": number,
                            "cell": (cells or [None, None])[k] or {"kind": "column_header", "label": label}}
