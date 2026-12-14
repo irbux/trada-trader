@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from trada.cli import main
@@ -65,6 +67,11 @@ def test_cli_release_with_held_lock_exits_6(state_dir):
     assert (state_dir / "KILL").exists()
 
 
-def test_test_state_dirs_are_inside_the_repository(tmp_path):
+def test_test_state_dirs_are_inside_the_session_base_folder(tmp_path, request):
+    """With no --basetemp, the base folder is inside the repository (see the hook tests in
+    test_bt002_moved_items.py); an explicit --basetemp is kept."""
     from tests.conftest import REPO_ROOT
-    assert (REPO_ROOT / ".tmp") in tmp_path.parents
+    args = request.config.invocation_params.args
+    explicit = any(a == "--basetemp" or a.startswith("--basetemp=") for a in args)
+    expected = Path(request.config.option.basetemp).resolve() if explicit else REPO_ROOT / ".tmp"
+    assert expected in tmp_path.resolve().parents
