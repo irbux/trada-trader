@@ -68,10 +68,20 @@ def test_cli_release_with_held_lock_exits_6(state_dir):
 
 
 def test_test_state_dirs_are_inside_the_session_base_folder(tmp_path, request):
-    """With no --basetemp, the base folder is inside the repository (see the hook tests in
-    test_bt002_moved_items.py); an explicit --basetemp is kept."""
+    """The effective base folder of the session, from the command line, PYTEST_ADDOPTS or
+    the default of the hook (the hook tests in test_bt002_moved_items.py cover the default)."""
+    assert Path(request.config.option.basetemp).resolve() in tmp_path.resolve().parents
+
+
+def test_a_basetemp_from_pytest_addopts_is_kept(tmp_path):
+    import os
+    import subprocess
+    import sys
     from tests.conftest import REPO_ROOT
-    args = request.config.invocation_params.args
-    explicit = any(a == "--basetemp" or a.startswith("--basetemp=") for a in args)
-    expected = Path(request.config.option.basetemp).resolve() if explicit else REPO_ROOT / ".tmp"
-    assert expected in tmp_path.resolve().parents
+    base = tmp_path / "fromenv"
+    env = {**os.environ, "PYTEST_ADDOPTS": f"--basetemp={base}"}
+    test = "tests/test_state.py::test_test_state_dirs_are_inside_the_session_base_folder"
+    run = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", test],
+                         cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert (base / "test_test_state_dirs_are_insid0").is_dir()
