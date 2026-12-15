@@ -366,7 +366,7 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
     # check-3 flags of the delivered bars.
     try:
         delivered = _delivered_values(doc.get("corrections"))
-        check3 = _delivered_large_move_flags(history, prereg, delivered) if delivered else {}
+        check3, changed = _check_delivered_bars(history, prereg, delivered) if delivered else ({}, set())
     except _MalformedReport as exc:
         errors.append(str(exc))
         return errors
@@ -376,7 +376,7 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
 
     errors.extend(_corrections_errors(doc["corrections"], applied_by_digest, finding_by_digest,
                                       is_check3_flag, committed))
-    errors.extend(_visible_check12_errors(doc, findings, {(s, d) for s, d, _ in delivered}))
+    errors.extend(_visible_check12_errors(doc, findings, changed))
     for a in applied:
         named = list(a.get("finding_digests") or ())
         own = [d for d in named if d in finding_by_digest]
@@ -459,21 +459,24 @@ def _delivered_values(corrections: object) -> dict[tuple[str, str, str], Decimal
     return delivered
 
 
-def _delivered_large_move_flags(history: History, prereg: Prereg,
-                                delivered: dict[tuple[str, str, str], Decimal]) -> dict[str, tuple[str, str]]:
-    """The check-3 close-to-close flags of the delivered bars: the snapshot bars with each
-    corrected field, open or close, set back to its delivered value. A flag binds the whole
-    bar, so a bar with 2 corrections needs both values. Return symbol and session by flag
-    digest."""
+def _check_delivered_bars(
+    history: History, prereg: Prereg, delivered: dict[tuple[str, str, str], Decimal],
+) -> tuple[dict[str, tuple[str, str]], set[tuple[str, str]]]:
+    """Restore both delivered prices before computing check-3 flags and identifying
+    changed bars. A correction can leave the bar content unchanged."""
     from dataclasses import replace
     from trada.data.quality import large_move_flags
+    changed: set[tuple[str, str]] = set()
     flags: dict[str, tuple[str, str]] = {}
     for symbol in history.symbols:
         bars = []
         for b in history.bars_of(symbol):
             day = b.day.isoformat()
             values = {f: delivered[(symbol, day, f)] for f in _PRICE_FIELDS if (symbol, day, f) in delivered}
-            bars.append(replace(b, **values) if values else b)
+            restored = replace(b, **values) if values else b
+            bars.append(restored)
+            if values and bar_content_digest([_bar_row(restored)]) != bar_content_digest([_bar_row(b)]):
+                changed.add((symbol, day))
         try:
             issues = large_move_flags(symbol, tuple(bars), history.splits.get(symbol, ()), prereg.quality)
         except ArithmeticError as exc:
@@ -481,7 +484,7 @@ def _delivered_large_move_flags(history: History, prereg: Prereg,
                                    f"{type(exc).__name__}") from exc
         for issue in issues:
             flags[issue.record_digest] = (symbol, issue.day.isoformat())
-    return flags
+    return flags, changed
 
 
 def _corrections_errors(corrections: list, applied_by_digest: dict[str, dict],

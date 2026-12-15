@@ -11,13 +11,14 @@ import json
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
+from pathlib import Path
 
 import pytest
 
 import trada_fetch
-from trada.data.bars import History, regular_bar
+from trada.data.bars import Bar, History, regular_bar
 from trada.data.events import Split
-from tests.support.bt002 import (CAL, FIXED_DAY, FIXED_SYMBOL, Bt2Source, accept, capture, commit,
+from tests.support.bt002 import (CAL, FIXED_DAY, FIXED_SYMBOL, Bt2Source, accept, bar_digest, capture, commit,
                                  confirm, correct, entry_toml, guard, issuer_copy, passing_env,
                                  quotation_file, rewrite_report, write_evidence, write_kibot)
 from tests.test_bt002_quotations import DAY, SYM, _check3_digest, _gap_env, _move_env
@@ -675,3 +676,31 @@ def test_14_item_20_route_refuses_another_replacement_than_the_2_sources_state(t
     rc, out, _ = env.check()
     assert rc == 64
     assert "the quotation does not state the replacement to the cent" in out
+
+
+def test_review_r3_same_close_requires_matching_visible_digest(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def cents(bar: Bar) -> Bar:
+        assert bar.close is not None
+        price = bar.close.quantize(D("0.01"))
+        return replace(bar, close=price, vendor_adj_close=price)
+
+    env = _gap_env(tmp_path, monkeypatch, source_changes={(SYM, DAY): cents})
+    gap, = env.findings(reason="price_gap")
+    bar = env.bar(SYM, DAY)
+    correct(env, gap.record_digest, SYM, DAY, "close", str(bar.close))
+    commit(env.repo, "correct at the delivered close")
+    accept(env)
+    original = env.report()
+    correction, = original["corrections"]
+    finding, = original["second_source_check"]["findings"]
+    applied, = original["second_source_check"]["applied"]
+    visible, = original["visible_issues"]
+    assert correction["old_value"] == correction["new_value"]
+    assert finding["record_digest"] == applied["final_bar_digest"] == bar_digest(bar)
+    assert visible["check"] == 12 and visible["record_digest"] == finding["digest"]
+    assert guard(env).ok
+    rewrite_report(env, _change_visible)
+    _refuses(env, "the visible check-12 issues of the unchanged bars differ from the raw findings")
+    rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
+    assert guard(env).ok
