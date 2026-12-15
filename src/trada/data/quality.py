@@ -787,19 +787,73 @@ def clear_second_source_findings(unresolved, cleared, history):
     return tuple(out)
 
 
-def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
+@dataclass(frozen=True, slots=True)
+class SavedCopy:
+    """A saved copy as recorded: its bytes and their UTF-8 text. No line ending is
+    translated, so a CR LF copy keeps CR LF in the text."""
+    raw: bytes
+    text: str
+
+
+def read_saved_copy(acceptance_dir: str | Path, copy_sha: str) -> SavedCopy:
+    """The 1 reader of a saved notice copy ``<copy_sha>.txt``."""
+    raw = (Path(acceptance_dir) / f"{copy_sha}.txt").read_bytes()
+    return SavedCopy(raw, raw.decode("utf-8"))
+
+
+# A copy is an exchange memo when its first text, after a byte order mark and white space,
+# is SERIES ADJUSTMENT in any letter case. The detection is wide; H2 then is exact.
+_MEMO_COPY = re.compile(r"[\ufeff\s]*SERIES ADJUSTMENT", re.IGNORECASE)
+_MEMO_HEADING = re.compile(r"SERIES ADJUSTMENT [0-9]+(?:-[0-9]+)*\r?\n")
+_UPPER_TOKEN = re.compile(r"\b[A-Z]{2,}\b")
+_MEMO_HEADING_ERROR = ("the saved copy is a SERIES ADJUSTMENT memo and the recorded heading "
+                       "is not its numbered heading")
+_MEMO_BYTES_ERROR = "the memo heading and the quotation are not the first bytes of the saved copy"
+_MEMO_DATE_ERROR = "the memo quotation does not start with 1 complete notice date"
+_MEMO_SUBJECT_ERROR = "the memo subject does not name the split of the flagged fund and no other fund"
+
+
+def is_memo_copy(text: str) -> bool:
+    return _MEMO_COPY.match(text) is not None
+
+
+def _check_memo_notice(heading: str, quoted: str, copy: SavedCopy, symbol: str) -> None:
+    """Rule H2: the numbered heading and the quotation are the first bytes of the memo.
+    The quotation is the notice date, 1 or 2 line breaks, the fund name with the symbol of
+    the flagged fund in brackets, 1 line break and the split line. The split line ends at a
+    line break or at the end of the copy."""
+    if not _MEMO_HEADING.fullmatch(heading):
+        raise CorrectionError(_MEMO_HEADING_ERROR)
+    prefix = (heading + quoted).encode("utf-8")
+    if not copy.raw.startswith(prefix):
+        raise CorrectionError(_MEMO_BYTES_ERROR)
+    token = _EFFECTIVE_DATE.match(quoted)
+    if _date_matches(heading) or token is None or len(_date_matches(token.group())) != 1:
+        raise CorrectionError(_MEMO_DATE_ERROR)
+    subject = re.fullmatch(r"(?:\r?\n){1,2}([^()\r\n]+)\(([^()\r\n]+)\)\r?\n([^()\r\n]+)",
+                           quoted[token.end():])
+    rest = copy.raw[len(prefix):]
+    if (subject is None or subject.group(2) != symbol or "split" not in _words(subject.group(3))
+            or _UPPER_TOKEN.search(subject.group(1) + "\n" + subject.group(3))
+            or not (rest == b"" or rest.startswith((b"\n", b"\r\n")))):
+        raise CorrectionError(_MEMO_SUBJECT_ERROR)
+
+
+def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str, symbol: str) -> str:
     """The split-notice passage of a schema-8 entry (draft 1.4, rule 10; item 28). The
     public entry holds no quotation: ``quotation_sha256`` binds a private file with the
     record digest of the entry and the notice quotation with the SHA-256 of its saved copy.
     The file records the heading that the copy puts directly before the quoted text.
 
+    The saved copy decides the form. An exchange memo copy must pass rule H2 for the
+    flagged ``symbol``. Each other copy uses rule H1: the heading names the notice.
+
     The heading and the quotation are checked together as 1 passage (PR #11 review round
     1, blocker 1; moved item a). A split of 1 sentence between the heading and the
     quotation cannot hide a second document or a second date: the caller requires that
-    the whole passage states exactly 1 date, the notice date. The passage must name the
-    notice, and it must name no other document (a prospectus) and no other event date (a
-    record date) on either side of the boundary. Return the passage."""
-    from pathlib import Path
+    the whole passage states exactly 1 date, the notice date. The passage must name no
+    other document (a prospectus) and no other event date (a record date) on either side
+    of the boundary. Return the passage."""
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
     if doc.get("field") != "split_notice_date":
         raise CorrectionError("the private quotation file does not name the field split_notice_date")
@@ -815,12 +869,15 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
     if not isinstance(heading, str) or not heading.strip():
         raise CorrectionError("the notice quotation has no recorded heading")
     passage = heading + quoted
-    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
-    if passage not in text:
-        raise CorrectionError("the recorded heading is not directly before the quotation in the saved copy")
+    copy = read_saved_copy(acceptance_dir, copy_sha)
+    if is_memo_copy(copy.text):
+        _check_memo_notice(heading, quoted, copy, symbol)
+    else:
+        if passage not in copy.text:
+            raise CorrectionError("the recorded heading is not directly before the quotation in the saved copy")
+        if not any(w in _NOTICE_TERMS for w in _words(heading)):
+            raise CorrectionError("the recorded heading does not name a split notice")
     words = _words(passage)
-    if not any(w in _NOTICE_TERMS for w in _words(heading)):
-        raise CorrectionError("the recorded heading does not name a split notice")
     if any(w in _OTHER_DOCUMENT_TERMS for w in words):
         raise CorrectionError("the heading and the quotation name another document than the split notice")
     if any(w in _OTHER_EVENT_TERMS for w in words):
@@ -837,19 +894,28 @@ _MONTH = "(?:" + "|".join(_MONTH_NAMES) + ")"
 _DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
 _EFFECTIVE_DATE = re.compile(rf"(?:{_MONTH}{_GAP}{_DAY},?|{_DAY}{_GAP}{_MONTH}){_GAP}[0-9]{{4}}")
 _FULL_DATE_ERROR = "the effective passage must state exactly 1 full date with a 4-digit year"
+_WEEKDAY = "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+# Rule E2: the exchange memo sentence that states the ex-date of the split. The whole
+# quotation must match it. Only the label is matched in any letter case.
+_EX_DATE_SENTENCE = re.compile(
+    rf"(?i:ex-date|ex-distribution{_GAP}date){_GAP}for{_GAP}the{_GAP}(?:stock{_GAP})?split{_GAP}"
+    rf"(?:is|will{_GAP}be){_GAP}(?:{_WEEKDAY},{_GAP})?{_EFFECTIVE_DATE.pattern}\.")
 
 
 def _notice_effective_date(res: Resolution, acceptance_dir: str | Path, copy_sha: str, notice_date: date) -> date:
-    """Read one full trading date from the quotation. The caller checks the ex-date."""
+    """Read one full effective date from the quotation: rule E1 (the start of
+    split-adjusted trading) or rule E2 (the ex-date sentence). The caller checks that it
+    equals the ex-date of the flagged split."""
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
     quoted = (doc.get("notice") or {}).get("effective_quoted")
     if not isinstance(quoted, str) or not quoted.strip():
         raise CorrectionError("the notice has no quoted first split-adjusted trading date")
-    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_bytes().decode("utf-8")
+    text = read_saved_copy(acceptance_dir, copy_sha).text
     if quoted not in text:
         raise CorrectionError("the quoted first split-adjusted trading date is absent from the saved copy")
     words = _words(quoted)
-    if not all(t in words for t in _EFFECTIVE_TERMS):
+    if (not all(t in words for t in _EFFECTIVE_TERMS)
+            and _EX_DATE_SENTENCE.fullmatch(quoted) is None):
         raise CorrectionError("the effective passage does not name the start of split-adjusted trading")
     matches = list(_EFFECTIVE_DATE.finditer(quoted))
     if len(matches) != 1:
@@ -947,12 +1013,11 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
         except CorrectionError as exc:
             errors.append(f"resolution {res.record_digest}: {exc}")
             continue
-        copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
-        text = copy.read_text("utf-8")
+        text = read_saved_copy(acceptance_dir, info["sha256"]).text
         quoted = res.quoted
         if schema8:
             try:
-                quoted = _notice_quotation(res, acceptance_dir, info["sha256"])
+                quoted = _notice_quotation(res, acceptance_dir, info["sha256"], issue.symbol)
             except CorrectionError as exc:
                 errors.append(f"resolution {res.record_digest}: {exc}")
                 continue
@@ -960,8 +1025,9 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
             errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
             continue
         if schema8:
-            # Bind the notice to the split it describes: its first split-adjusted trading
-            # date must equal the flagged ex-date (PR #11 SME round 2, blocker 1).
+            # Bind the notice to the split it describes: the effective date that
+            # effective_quoted states must equal the ex-date of the flagged split. The
+            # earlier notice date (announced_on) is judged by check 11 on the completed row.
             try:
                 effective = _notice_effective_date(res, acceptance_dir, info["sha256"], announced_on)
             except CorrectionError as exc:
