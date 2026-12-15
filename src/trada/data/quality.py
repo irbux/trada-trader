@@ -7,7 +7,9 @@ registration; this module takes them as a value and never reads a file.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from datetime import date
 from decimal import Decimal
 from typing import Mapping
@@ -817,87 +819,39 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
 _EFFECTIVE_TERMS = ("split", "adjusted", "trading")
 
 
-# A year in a passage: 4 digits, or 2 digits after an apostrophe ("'09", "’09").
-_YEAR_TOKEN = r"(?<!\d)(\d{4})(?!\d)|['‘’`´]\s?\d{2}(?!\d)"
-_DATE_GAP = r"[\s,()'‘’`´/–—-]*"
-_YEAR_BEFORE = rf"(?<![\d:])(\d{{2}}|\d{{4}}){_DATE_GAP}$"
-_YEAR_AFTER = (rf"(?:st|nd|rd|th)?{_DATE_GAP}(?:(?:of|in)\b{_DATE_GAP})?"
-               r"(\d{2}|\d{4})(?!\d)")
+_BLANK = r"[ \t\u00a0]"
+_GAP = rf"(?:{_BLANK}*\r?\n{_BLANK}*|{_BLANK}+)"
+_MONTH = "(?:" + "|".join(_MONTH_NAMES) + ")"
+_DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
+_EFFECTIVE_DATE = re.compile(rf"(?:{_MONTH}{_GAP}{_DAY},?|{_DAY}{_GAP}{_MONTH}){_GAP}[0-9]{{4}}")
+_FULL_DATE_ERROR = "the effective passage must state exactly 1 full date with a 4-digit year"
 
 
-def _check_partial_date(text: str, start: int, end: int, year: int) -> None:
-    """Check the saved copy on both sides of a quoted month and day."""
-    import re
-
-    before, after = text[:start], text[end:]
-    if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", after):
-        raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
-
-    # A year can continue the date across punctuation and even a blank line.
-    leading = re.search(_YEAR_BEFORE, before)
-    trailing = re.match(_YEAR_AFTER, after)
-    if trailing:
-        clock = re.compile(_CLOCK_RE, re.IGNORECASE).match(after, trailing.start(1))
-        if clock and int(clock[1]) < 24 and int(clock[2]) < 60 and int(clock[3] or 0) < 60:
-            trailing = None
-
-    for side, adjacent, sentence in (
-        ("before", leading, re.split(r"[.;]|\n[ \t]*\n", before)[-1]),
-        ("after", trailing, re.split(r"[.;]|\n[ \t]*\n", after, maxsplit=1)[0]),
-    ):
-        if ((adjacent and adjacent[1] != str(year))
-                or any(m[1] != str(year) for m in re.finditer(_YEAR_TOKEN, sentence))):
-            raise CorrectionError(f"the saved copy states another year {side} the first "
-                                  "split-adjusted trading date")
-
-
-def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, notice_date: date) -> date:
-    """The first split-adjusted trading date that the notice states (PR #11 SME round 2,
-    blocker 1). The private file quotes, from the same saved copy as the notice date, the
-    passage that gives this date (``effective_quoted``). The caller compares it with the
-    flagged ex-date, so a genuine notice of 1 split cannot clear another split of the same
-    fund. The passage must name a split-adjusted start of trading and state exactly 1
-    date. A month and day with no year ("July 24th") takes the year of the notice date only
-    in a passage that states no year, and must be after the notice date. Return that date."""
-    import re
-    from pathlib import Path
+def _notice_effective_date(res: Resolution, acceptance_dir: str | Path, copy_sha: str, notice_date: date) -> date:
+    """Read one full trading date from the quotation. The caller checks the ex-date."""
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
     quoted = (doc.get("notice") or {}).get("effective_quoted")
     if not isinstance(quoted, str) or not quoted.strip():
         raise CorrectionError("the notice has no quoted first split-adjusted trading date")
-    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
+    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_bytes().decode("utf-8")
     if quoted not in text:
         raise CorrectionError("the quoted first split-adjusted trading date is absent from the saved copy")
     words = _words(quoted)
     if not all(t in words for t in _EFFECTIVE_TERMS):
         raise CorrectionError("the effective passage does not name the start of split-adjusted trading")
-    full = _date_matches(quoted)
-    month = "(?:" + "|".join(_MONTH_NAMES) + ")"
-    months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
-    partial = []
-    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", quoted):
-        if any(a <= m.start() < b for a, b, _ in full):
-            continue
-        try:
-            partial.append((m.start(), m.end(), date(notice_date.year, months[m.group(1)], int(m.group(2)))))
-        except ValueError:
-            continue
-    dates = {d for _, _, d in full} | {d for _, _, d in partial}
-    if len(dates) != 1 or len(full) + len(partial) != 1:
-        raise CorrectionError("the effective passage must state exactly 1 date")
-    if full and not _quotation_date_complete(quoted, text):
+    matches = list(_EFFECTIVE_DATE.finditer(quoted))
+    if len(matches) != 1:
+        raise CorrectionError(_FULL_DATE_ERROR)
+    token = matches[0]
+    if any(c.isnumeric() for c in quoted[:token.start()] + quoted[token.end():]):
+        raise CorrectionError(_FULL_DATE_ERROR)
+    # The closed grammar is a subset of the calendar forms read by _date_matches.
+    dates = _date_matches(token.group())
+    if len(dates) != 1:
+        raise CorrectionError(_FULL_DATE_ERROR)
+    if not _quotation_date_complete(quoted, text):
         raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
-    if partial:
-        # The notice year applies only to a passage that states no year ("July 24th of 2009",
-        # "July 24th, '09").
-        if re.search(_YEAR_TOKEN, quoted):
-            raise CorrectionError("the effective passage states a year that is not part of its date")
-        start, end, _ = partial[0]
-        offset = text.find(quoted)
-        while offset >= 0:
-            _check_partial_date(text, offset + start, offset + end, notice_date.year)
-            offset = text.find(quoted, offset + 1)
-    effective = next(iter(dates))
+    effective = dates[0][2]
     if effective <= notice_date:
         raise CorrectionError("the first split-adjusted trading date is not after the notice date")
     return effective

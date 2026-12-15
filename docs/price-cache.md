@@ -237,8 +237,9 @@ check-12 confirmation file:
   name the notice, and name no other document (such as a prospectus) and no other event
   date (such as a record date). `effective_quoted` is the passage of the same saved copy
   that gives the first split-adjusted trading date. That date must equal the flagged
-  ex-date, so a notice of 1 split cannot clear another split of the same fund. A month
-  and day with no year take the year of the notice date.
+  ex-date, so a notice of 1 split cannot clear another split of the same fund. The passage
+  must give exactly 1 full date with a 4-digit year and no other numbers or times.
+  Use a full English month name, as in "July 24, 2008" or "24th July 2008".
 - A check-12 entry names the raw finding digest. A refused preview prints the raw digests
   of each check-12 finding that remains, also after a correction of the other field.
 
