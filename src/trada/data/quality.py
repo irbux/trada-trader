@@ -1712,6 +1712,86 @@ def check_fixed_close(history: History, symbol: str, session: date, value: Decim
     return None
 
 
+# --- check 13: the split ratio in prices ---------------------------------------------------
+
+CHECK_SPLIT_RATIO = 13
+SPLIT_SEVERAL = "several splits on the ex-date"
+SPLIT_NO_PRICE = "no price for the split ratio check"
+SPLIT_RATIO = "the price step differs from the split factor"
+_SPLIT_RATIO_MESSAGES = {
+    SPLIT_RATIO: ("the open of the ex-date and the close of the session before differ from the "
+                  "split factor by more than the registered return_flag"),
+    SPLIT_NO_PRICE: ("the split ratio check has no regular session before the ex-date, or no "
+                     "positive open on the ex-date, or no positive close on the session before"),
+    SPLIT_SEVERAL: "the symbol has several splits on this date; the owner must reconcile them",
+}
+
+
+def _positive_price(value: Decimal | None) -> bool:
+    return value is not None and value.is_finite() and value > ZERO
+
+
+def check_split_ratio(history: History, symbol: str, return_flag: Decimal, *,
+                      cutoff: date) -> list[QualityIssue]:
+    """Check 13: a gross price check of each split of ``symbol`` on or before the cutoff.
+    ``F x open[e] / close[d]`` must be within ``return_flag`` of 1, where e is the ex-date
+    and d the session before. It proves no factor and no notice. It reads only the raw open
+    of e and the raw close of d."""
+    from decimal import localcontext
+    from trada.data.cache import events_to_rows
+    calendar = history.calendar
+    splits = history.splits.get(symbol, ())
+    issues: list[QualityIssue] = []
+    for split in splits:
+        e = split.ex_date
+        if e > cutoff:
+            continue
+        inputs = {"event": events_to_rows((), (split,), ())[0]}
+        if sum(1 for other in splits if other.ex_date == e) > 1:
+            issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_SEVERAL, is_flag=False, inputs=inputs))
+            continue
+        d = calendar.session_before(e) if calendar.is_session_day(e) else None
+        bar_d = history.bar_on(symbol, d) if d is not None else None
+        bar_e = history.bar_on(symbol, e) if d is not None else None
+        if (bar_d is None or bar_e is None or bar_d.bar_class != "regular"
+                or bar_e.bar_class != "regular" or not _positive_price(bar_d.close)
+                or not _positive_price(bar_e.open)):
+            issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_NO_PRICE, is_flag=False, inputs=inputs))
+            continue
+        with localcontext() as ctx:
+            ctx.prec = 80
+            dev = abs(split.factor * bar_e.open / bar_d.close - ONE)
+        if dev > return_flag:
+            issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_RATIO, is_flag=False, inputs=inputs))
+    return issues
+
+
+def _original_split_row(row: Mapping[str, str]) -> dict[str, str]:
+    return {**row, "announced_on": "", "announcement_evidence_kind": "", "announcement_time": ""}
+
+
+def split_ratio_lines(issue: QualityIssue, resolutions: tuple[Resolution, ...],
+                      resolutions_file: str) -> list[str]:
+    """The refusal lines of a check-13 issue: 1 line for the split, and 1 line for each
+    committed ``supply_missing_fact`` entry that completed the notice of this split. The
+    entry is found by the check-11 digest of the original row with the symbol, and its
+    replacement digest is the digest of the completed row. No price is printed."""
+    from trada.data.cache import event_content_digest
+    lines = [f"split {issue.symbol} {issue.day.isoformat() if issue.day else '-'}: "
+             f"{_SPLIT_RATIO_MESSAGES[issue.detail]}"]
+    row = (issue.inputs or {})["event"]
+    record = _issue(11, issue.symbol, issue.day, "split not known before the open of its ex-date",
+                    is_flag=False, inputs={"event": _original_split_row(row)}).record_digest
+    completed = event_content_digest([row])
+    for res in resolutions:
+        if (res.kind == "supply_missing_fact" and res.record_digest == record
+                and res.replacement_digest == completed):
+            shas = re.findall(r"sha256:([0-9a-f]{64})", res.independent_source)
+            lines.append(f"resolution {record} in {resolutions_file}, entry_digest {entry_digest(res)}, "
+                         f"copy_sha256 {shas[0] if shas else '-'}")
+    return lines
+
+
 def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                        required_start: date, required_end: date,
                        field_definitions_ok: bool = True,
@@ -1762,6 +1842,7 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                     issues.append(_issue(11, symbol, split.ex_date,
                                          "cash-in-lieu settlement has no notice date", is_flag=False,
                                          inputs={"event": event_row}))
+            issues.extend(check_split_ratio(history, symbol, thresholds.return_flag, cutoff=required_end))
             for div in divs:
                 if div.ex_date > required_end:
                     continue

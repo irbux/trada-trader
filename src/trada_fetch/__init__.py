@@ -154,7 +154,7 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
                                     confirmed_correction_issues, check_fixed_close,
                                     duplicate_entry_errors, verify_second_source_confirmations,
                                     clear_second_source_findings, SHV_FIRST_SESSION,
-                                    CHECK_SECOND_SOURCE)
+                                    CHECK_SECOND_SOURCE, CHECK_SPLIT_RATIO, split_ratio_lines)
     from trada.prereg import load_resolutions, registration_paths
     from trada_fetch.field_evidence import (verify_field_evidence, verify_field_evidence_2,
                                             FieldEvidenceError)
@@ -388,6 +388,12 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         result["fixed_close_outcome"] = (
             "as_delivered" if delivered_bar is not None and delivered_bar.close == acceptance["fixed_close_usd"]
             else "after_correct_fact")
+    # A check-13 refusal names the split and the entry that supplied its notice (owner
+    # decision 6(b) of trada-0014).
+    resolutions_file = registration_paths(prereg_dir, prereg.id).resolutions.name
+    for issue in unresolved:
+        if issue.check == CHECK_SPLIT_RATIO:
+            result["messages"].extend(split_ratio_lines(issue, tuple(resolutions), resolutions_file))
     if not report.field_definitions_ok or unresolved:
         result["messages"].append(f"acceptance: {len(unresolved)} unresolved visible issue(s)")
         result["blocking"] = unresolved

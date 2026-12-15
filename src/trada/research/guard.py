@@ -837,7 +837,7 @@ def _visible_errors(report: _Schema3Report, issues: tuple[QualityIssue, ...]) ->
 
 def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolution, ...], research: Path, *,
                     vendor_hosts: tuple[str, ...] = (), source_url_validator: Callable[..., str] | None = None,
-                    accepted: AcceptedReport | None = None) -> list[str]:
+                    accepted: AcceptedReport | None = None, resolutions_file: str = "") -> list[str]:
     """The same bounded quality checks as acceptance, including the SHV first session,
     check 11 with the calendar close, and verified confirmations (review 8 / SME 5, 9).
     The shared source_url validator is injected by the real-backtest handler (X1). The
@@ -845,7 +845,8 @@ def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolut
     each supply and correction in the resolutions file must match one the acceptance
     report applied, and a corrected bar counts as confirmed for check 3."""
     from trada.data.quality import (run_quality_checks, verify_confirmations,
-                                    confirmed_correction_issues, SHV_FIRST_SESSION)
+                                    confirmed_correction_issues, split_ratio_lines,
+                                    CHECK_SPLIT_RATIO, SHV_FIRST_SESSION)
     errors: list[str] = []
     required_symbols = tuple(prereg.symbols)
     symbol_starts: dict[str, date] = {}
@@ -899,8 +900,13 @@ def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolut
         for digest in corrections:
             errors.append(f"correction {digest}: no committed correct_fact entry")
         unresolved = confirmed_correction_issues(report.unresolved(verified), corrected_bars)
-        if not report.field_definitions_ok or unresolved:
-            errors.append(f"data quality: {[i.detail for i in unresolved]}")
+        # A check-13 issue gives the split line and the line of its supply, if any.
+        for issue in unresolved:
+            if issue.check == CHECK_SPLIT_RATIO:
+                errors.extend(split_ratio_lines(issue, resolutions, resolutions_file))
+        others = [i for i in unresolved if i.check != CHECK_SPLIT_RATIO]
+        if not report.field_definitions_ok or others:
+            errors.append(f"data quality: {[i.detail for i in others]}")
     except Exception as exc:
         errors.append(f"the quality check failed: {exc}")
     return errors
@@ -1068,7 +1074,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
         errors.extend(_quality_errors(history, prereg, resolutions.entries, research,
                                       vendor_hosts=vendor_hosts,
                                       source_url_validator=source_url_validator,
-                                      accepted=accepted))
+                                      accepted=accepted, resolutions_file=paths.resolutions.name))
 
     # 8. The ledger chain is intact, its identity equals the vintage entry, and the
     #    newest vintage_accepted record matches the vintage snapshot, report and scope.
