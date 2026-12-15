@@ -154,14 +154,32 @@ def test_c_a_json_array_separator_ends_a_number(quoted, text, value):
 # --- item e: 1 base folder for each test session -------------------------------------------------
 
 def test_e_each_session_has_its_own_base_folder(tmp_path):
-    from tests.conftest import REPO_ROOT, session_basetemp
+    from tests.conftest import session_basetemp
     root = tmp_path / "repo"
     a = session_basetemp(root, os.getpid())
     b = session_basetemp(root, os.getpid() + 1)
     assert a != b and a.parent == b.parent == root / ".tmp" / "pytest"
-    # This session runs below its own folder, inside <repository root>/.tmp.
-    assert any(p.name == f"run-{os.getpid()}" for p in tmp_path.parents) or os.environ.get("PYTEST_XDIST_WORKER")
-    assert (REPO_ROOT / ".tmp") in tmp_path.parents
+
+
+def _configure(basetemp):
+    from types import SimpleNamespace
+    from tests.conftest import pytest_configure
+    config = SimpleNamespace(option=SimpleNamespace(basetemp=basetemp))
+    pytest_configure(config)
+    return config.option.basetemp
+
+
+def test_e_with_no_basetemp_the_session_uses_its_own_folder_in_the_repository(tmp_path, monkeypatch):
+    import tests.conftest
+    monkeypatch.setattr(tests.conftest, "REPO_ROOT", tmp_path / "repo")
+    assert _configure(None) == str(tmp_path / "repo" / ".tmp" / "pytest" / f"run-{os.getpid()}")
+
+
+def test_e_an_explicit_basetemp_is_kept(tmp_path, monkeypatch):
+    import tests.conftest
+    monkeypatch.setattr(tests.conftest, "REPO_ROOT", tmp_path / "repo")
+    assert _configure(str(tmp_path / "custom")) == str(tmp_path / "custom")
+    assert not (tmp_path / "repo").exists()
 
 
 def test_e_a_new_session_keeps_the_folder_of_a_running_session(tmp_path):

@@ -127,13 +127,19 @@ def _price(text: str, where: str) -> Decimal:
     return value
 
 
-def parse_daily_file(raw: bytes, symbol: str) -> dict[date, tuple[Decimal, Decimal]]:
+def parse_daily_file(raw: bytes, symbol: str, *,
+                     cutoff: date | None = None) -> dict[date, tuple[Decimal, Decimal]]:
     """Parse 1 Kibot daily file: 6 columns, ascending dates with no duplicate date, and
-    finite positive prices. Return the open and the close of each session."""
-    try:
-        text = raw.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise SecondSourceError(f"second source {symbol}: the file is not plain text") from exc
+    finite positive prices. Return the open and the close of each session.
+
+    With a ``cutoff`` (sealing), the date of each row is read before its other cells. A
+    row after the cutoff stops the parse with 1 message that holds no value and no line
+    number. A row with a date that cannot be read is after the cutoff when it follows the
+    row of the cutoff session, because dates increase. Each row up to the cutoff must be
+    plain ASCII; a byte that is not ASCII in a later row does not change the message."""
+    # Bytes that are not ASCII become lone surrogates, so the date of each row is read
+    # before its row is judged; such a row is refused below unless it is after the cutoff.
+    text = raw.decode("ascii", errors="surrogateescape")
     rows: dict[date, tuple[Decimal, Decimal]] = {}
     previous: date | None = None
     for number, line in enumerate(text.splitlines(), 1):
@@ -141,15 +147,22 @@ def parse_daily_file(raw: bytes, symbol: str) -> dict[date, tuple[Decimal, Decim
             continue
         where = f"second source {symbol} line {number}"
         cells = line.split(",")
-        if len(cells) != 6:
-            raise SecondSourceError(f"{where}: a row must have 6 columns")
-        m = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", cells[0].strip())
+        m = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", cells[0].strip(), flags=re.ASCII)
+        try:
+            day = date(int(m.group(3)), int(m.group(1)), int(m.group(2))) if m else None
+        except ValueError:
+            day = None
+        if cutoff is not None and (day > cutoff if day is not None else previous == cutoff):
+            raise SecondSourceError(f"second source {symbol}: the file has a row after the cutoff "
+                                    f"{cutoff.isoformat()}")
+        if not line.isascii():
+            raise SecondSourceError(f"second source {symbol}: the file is not plain text")
         if not m:
             raise SecondSourceError(f"{where}: the date must be MM/DD/YYYY")
-        try:
-            day = date(int(m.group(3)), int(m.group(1)), int(m.group(2)))
-        except ValueError as exc:
-            raise SecondSourceError(f"{where}: the date is not real") from exc
+        if day is None:
+            raise SecondSourceError(f"{where}: the date is not real")
+        if len(cells) != 6:
+            raise SecondSourceError(f"{where}: a row must have 6 columns")
         if previous is not None and day <= previous:
             raise SecondSourceError(f"{where}: dates must increase with no duplicate date")
         previous = day
@@ -212,13 +225,11 @@ def load_second_source(spec: Any, acceptance_dir: str | Path, *, registered_name
         if digest in seen_digests:
             raise SecondSourceError(f"{where}: the file has the same digest as {seen_digests[digest]}")
         seen_digests[digest] = symbol
-        rows = parse_daily_file(raw, symbol)
+        rows = parse_daily_file(raw, symbol, cutoff=cutoff)
         days = sorted(rows)
         if (receipt["rows"] != len(days) or not days or receipt["first"] != days[0].isoformat()
                 or receipt["last"] != days[-1].isoformat()):
             raise SecondSourceError(f"{where}: rows, first and last of the receipt differ from the file")
-        if cutoff is not None and days[-1] > cutoff:
-            raise SecondSourceError(f"{where}: the file has a row after the cutoff {cutoff.isoformat()}")
         rows_by_symbol[symbol] = rows
         inputs[symbol] = {"file_sha256": digest, "receipt_sha256": entry["receipt_sha256"], **record}
     return SecondSourceInput(registered_name, rows_by_symbol, inputs)

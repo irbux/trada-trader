@@ -7,7 +7,9 @@ registration; this module takes them as a value and never reads a file.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from datetime import date
 from decimal import Decimal
 from typing import Mapping
@@ -120,6 +122,18 @@ def to_cent(value: Decimal) -> Decimal:
     the active decimal context."""
     from decimal import ROUND_HALF_UP
     return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def parse_report_price(text: str) -> Decimal:
+    """Keep the delivered scale within the 28 digits used by the quality checks."""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,18})?", text):
+        raise ValueError("invalid price form")
+    price = Decimal(text)
+    if price <= ZERO:
+        raise ValueError("expected a positive price")
+    return price
+
+
 _PRICE_FIELDS = ("open", "high", "low", "close", "volume")
 _FIELD_TERMS = {"open": ("open", "opening"), "high": ("high",), "low": ("low",),
                 "close": ("close", "closing"), "volume": ("volume",)}
@@ -322,8 +336,8 @@ _MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July",
 
 def _date_matches(text: str) -> list[tuple[int, int, date]]:
     """The calendar dates a passage states with their spans, in the forms the issuer
-    documents use: ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. Invalid dates
-    are skipped."""
+    documents use: ISO, 'May 25, 2005', '25 May 2005' and '05/25/2005'. A day can carry
+    an ordinal suffix: 'July 24th, 2009' and '24th July 2009'. Invalid dates are skipped."""
     import re
     months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
     month = "(?:" + "|".join(_MONTH_NAMES) + ")"
@@ -338,10 +352,10 @@ def _date_matches(text: str) -> list[tuple[int, int, date]]:
     for m in re.finditer(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text):
         y, mo, d = m.groups()
         add(m, y, mo, d)
-    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", text):
+    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b", text):
         mo, d, y = m.groups()
         add(m, y, months[mo], d)
-    for m in re.finditer(rf"\b(\d{{1,2}})\s+({month})\s+(\d{{4}})\b", text):
+    for m in re.finditer(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({month})\s+(\d{{4}})\b", text):
         d, mo, y = m.groups()
         add(m, y, months[mo], d)
     for m in re.finditer(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
@@ -817,48 +831,39 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
 _EFFECTIVE_TERMS = ("split", "adjusted", "trading")
 
 
-def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, notice_date: date) -> date:
-    """The first split-adjusted trading date that the notice states (PR #11 SME round 2,
-    blocker 1). The private file quotes, from the same saved copy as the notice date, the
-    passage that gives this date (``effective_quoted``). The caller compares it with the
-    flagged ex-date, so a genuine notice of 1 split cannot clear another split of the same
-    fund. The passage must name a split-adjusted start of trading and state exactly 1
-    date. A month and day with no year ("July 24th") takes the year of the notice date and
-    must be after the notice date. Return that date."""
-    import re
-    from pathlib import Path
+_BLANK = r"[ \t\u00a0]"
+_GAP = rf"(?:{_BLANK}*\r?\n{_BLANK}*|{_BLANK}+)"
+_MONTH = "(?:" + "|".join(_MONTH_NAMES) + ")"
+_DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
+_EFFECTIVE_DATE = re.compile(rf"(?:{_MONTH}{_GAP}{_DAY},?|{_DAY}{_GAP}{_MONTH}){_GAP}[0-9]{{4}}")
+_FULL_DATE_ERROR = "the effective passage must state exactly 1 full date with a 4-digit year"
+
+
+def _notice_effective_date(res: Resolution, acceptance_dir: str | Path, copy_sha: str, notice_date: date) -> date:
+    """Read one full trading date from the quotation. The caller checks the ex-date."""
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
     quoted = (doc.get("notice") or {}).get("effective_quoted")
     if not isinstance(quoted, str) or not quoted.strip():
         raise CorrectionError("the notice has no quoted first split-adjusted trading date")
-    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
+    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_bytes().decode("utf-8")
     if quoted not in text:
         raise CorrectionError("the quoted first split-adjusted trading date is absent from the saved copy")
     words = _words(quoted)
     if not all(t in words for t in _EFFECTIVE_TERMS):
         raise CorrectionError("the effective passage does not name the start of split-adjusted trading")
-    full = _date_matches(quoted)
-    month = "(?:" + "|".join(_MONTH_NAMES) + ")"
-    months = {name: i for i, name in enumerate(_MONTH_NAMES, 1)}
-    partial = []
-    for m in re.finditer(rf"\b({month})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", quoted):
-        if any(a <= m.start() < b for a, b, _ in full):
-            continue
-        try:
-            partial.append(date(notice_date.year, months[m.group(1)], int(m.group(2))))
-        except ValueError:
-            continue
-    dates = {d for _, _, d in full} | set(partial)
-    if len(dates) != 1 or len(full) + len(partial) != 1:
-        raise CorrectionError("the effective passage must state exactly 1 date")
-    if full and not _quotation_date_complete(quoted, text):
+    matches = list(_EFFECTIVE_DATE.finditer(quoted))
+    if len(matches) != 1:
+        raise CorrectionError(_FULL_DATE_ERROR)
+    token = matches[0]
+    if any(c.isnumeric() for c in quoted[:token.start()] + quoted[token.end():]):
+        raise CorrectionError(_FULL_DATE_ERROR)
+    # The closed grammar is a subset of the calendar forms read by _date_matches.
+    dates = _date_matches(token.group())
+    if len(dates) != 1:
+        raise CorrectionError(_FULL_DATE_ERROR)
+    if not _quotation_date_complete(quoted, text):
         raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
-    if partial:
-        # A month and day cut from a full date ("July 24" of "July 24, 2009") is refused.
-        at = text.index(quoted) + len(quoted)
-        if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", text[at:]):
-            raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
-    effective = next(iter(dates))
+    effective = dates[0][2]
     if effective <= notice_date:
         raise CorrectionError("the first split-adjusted trading date is not after the notice date")
     return effective
@@ -1140,6 +1145,20 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
         if bar.low is None or bar.high is None or not (bar.low <= new_value <= bar.high):
             errors.append(f"resolution {rd}: the corrected value is outside the bar's low and high")
             continue
+        delivered = getattr(bar, field)
+        if not delivered.is_finite():
+            errors.append(f"resolution {rd}: the delivered price must be finite")
+            continue
+        if delivered == new_value:
+            errors.append(f"resolution {rd}: the correction changes no value. Use confirm_reported_value")
+            continue
+        try:
+            if delivered.adjusted() > 9 or delivered.as_tuple().exponent < -18:
+                raise ValueError("price outside the report precision")
+            parse_report_price(format(delivered, "f"))
+        except ValueError:
+            errors.append(f"resolution {rd}: the delivered price does not fit the report price form")
+            continue
         sources: list[dict] = []
         ok = True
         pairs = ((res.source_url, res.independent_source, res.quoted),
@@ -1216,6 +1235,16 @@ def apply_corrections(history, verified_corrections):
         bars[symbol] = tuple(rows)
     return History(calendar=history.calendar, start=history.start, bars=bars,
                    dividends=history.dividends, splits=history.splits, terminations=history.terminations)
+
+
+def large_move_flags(symbol: str, bars: tuple[Bar, ...], splits: tuple[Split, ...],
+                     thresholds: QualityThresholds) -> tuple[QualityIssue, ...]:
+    """The check-3 close-to-close flags of 1 symbol's bars, with the digests that the full
+    checks give them. The guard uses them to verify the check-3 flag that a close
+    correction joins (criterion 9)."""
+    issues: list[QualityIssue] = []
+    _check_flags(symbol, bars, (), splits, thresholds, issues)
+    return tuple(i for i in issues if i.detail.startswith("close-to-close change"))
 
 
 def confirmed_correction_issues(unresolved, corrected_bars):

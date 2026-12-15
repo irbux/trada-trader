@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from trada.cli import main
@@ -65,6 +67,24 @@ def test_cli_release_with_held_lock_exits_6(state_dir):
     assert (state_dir / "KILL").exists()
 
 
-def test_test_state_dirs_are_inside_the_repository(tmp_path):
+def test_test_state_dirs_are_inside_the_session_base_folder(tmp_path, request):
+    """The effective base folder of the session, from the command line, PYTEST_ADDOPTS or
+    the default of the hook (the hook tests in test_bt002_moved_items.py cover the default)."""
+    assert Path(request.config.option.basetemp).resolve() in tmp_path.resolve().parents
+
+
+@pytest.mark.parametrize("folder", ["fromenv", "from env with spaces"])
+def test_a_basetemp_from_pytest_addopts_is_kept(tmp_path, folder):
+    import os
+    import shlex
+    import subprocess
+    import sys
     from tests.conftest import REPO_ROOT
-    assert (REPO_ROOT / ".tmp") in tmp_path.parents
+    base = tmp_path / folder
+    env = {**os.environ, "PYTEST_ADDOPTS": shlex.join([f"--basetemp={base}"])}
+    test = "tests/test_state.py::test_test_state_dirs_are_inside_the_session_base_folder"
+    run = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", test],
+                         cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0 and "1 passed" in run.stdout, run.stdout + run.stderr
+    # The child checks its effective folder; here only that it ran below the given one.
+    assert base.is_dir() and any(base.iterdir())

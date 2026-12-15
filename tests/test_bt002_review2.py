@@ -22,6 +22,7 @@ import json
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
+from pathlib import Path
 
 import pytest
 
@@ -30,6 +31,7 @@ from trada.data.events import Split
 from tests.support.bt002 import (Bt2Source, Env, accept, bt2_repo, capture, commit, confirm, entry_toml,
                                  git, guard, issuer_copy, quotation_file, write_evidence, write_kibot)
 
+FULL_DATE_ERROR = "the effective passage must state exactly 1 full date with a 4-digit year"
 EX_2005 = date(2005, 6, 9)
 EX_2008 = date(2008, 7, 24)
 SPLITS = {("EEM", EX_2005): 3, ("IJR", EX_2005): 3, ("EFA", EX_2005): 3, ("IYR", EX_2005): 2,
@@ -47,14 +49,14 @@ SUPPLEMENT_2008 = (
     "Example Emerging Markets Fund\n"
     "The board authorized a 3 for 1 split of the shares of the Fund for holders of record on "
     "July 21, 2008, effective after the close of trading on July 23, 2008. Fund shares will begin "
-    "trading on a split-adjusted basis on July 24th.\n")
+    "trading on a split-adjusted basis on July 24, 2008.\n")
 NOTICES = {
     "release_2005": dict(copy=RELEASE_2005, heading="Example Funds Announce Share Splits\nSan Francisco, ",
                          quoted="May 25, 2005", announced_on=date(2005, 5, 25),
                          effective="Fund shares will begin trading on a split-adjusted basis on June 9, 2005."),
     "supplement_2008": dict(copy=SUPPLEMENT_2008, heading="Example Inc. Supplement dated ",
                             quoted="July 11, 2008", announced_on=date(2008, 7, 11),
-                            effective="Fund shares will begin trading on a split-adjusted basis on July 24th."),
+                            effective="Fund shares will begin trading on a split-adjusted basis on July 24, 2008."),
 }
 
 
@@ -175,12 +177,12 @@ def test_1_the_2008_supplement_is_refused_for_a_2005_split(tmp_path, monkeypatch
 @pytest.mark.parametrize("effective,match", [
     (None, "no notice quotation with its heading and its first split-adjusted trading date"),
     ("payable on June 8, 2005. Fund shares will begin trading on a split-adjusted basis on June 9, 2005.",
-     "must state exactly 1 date"),
+     FULL_DATE_ERROR),
     ("for holders of record on June 6, 2005", "does not name the start of split-adjusted trading"),
     ("Fund shares will begin trading on a split-adjusted basis on June 9, 20",
-     "not complete at its position in the saved copy"),
+     FULL_DATE_ERROR),
     ("Fund shares will begin trading on a split-adjusted basis on June 9",
-     "not complete at its position in the saved copy"),
+     FULL_DATE_ERROR),
 ])
 def test_1_the_effective_passage_refusals(tmp_path, monkeypatch, effective, match):
     env, issues, splits = _five_env(tmp_path, monkeypatch)
@@ -203,6 +205,132 @@ def test_1_the_effective_passage_refusals(tmp_path, monkeypatch, effective, matc
     rc, out, _ = env.check()
     assert rc == 64
     assert match in out, out
+
+
+# --- the 2026-12-14 reviewer test, finding 1: the year of the effective date ----------------
+
+def _eem_2008_notice(monkeypatch, stated):
+    """The 2008 supplement with its effective date written as ``stated``."""
+    n = dict(NOTICES["supplement_2008"])
+    n["copy"] = n["copy"].replace("July 24, 2008", stated)
+    n["effective"] = n["effective"].replace("July 24, 2008", stated)
+    monkeypatch.setitem(NOTICES, "supplement_2008", n)
+
+
+@pytest.mark.parametrize("stated,match", [
+    ("July 25, 2008", "not the flagged ex-date 2008-07-24"),
+    ("July 24, 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("July 24th, 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("July 24th 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("24th July 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("24 July 2009", "the first split-adjusted trading date 2009-07-24, not the flagged ex-date 2008-07-24"),
+    ("Jul 24th 2009", FULL_DATE_ERROR),
+    ("July 24th of 2009", FULL_DATE_ERROR),
+])
+def test_review_1_a_notice_with_another_year_is_refused_by_preview_snapshot_and_guard(
+        tmp_path, monkeypatch, stated, match):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    path = env.prereg_dir / "base-trend-002.resolutions.toml"
+    frozen = path.read_text()
+    right = _supplies(env, issues, splits)
+    _eem_2008_notice(monkeypatch, stated)
+    wrong = _supplies(env, issues, splits)
+    path.write_text(frozen + wrong)
+    commit(env.repo, "wrong year")
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert match in out, out
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+    # The guard: a vintage accepted with the right supply, then the wrong entry committed.
+    path.write_text(frozen + right)
+    commit(env.repo, "right supplies")
+    accept(env)
+    assert guard(env).ok
+    path.write_text(frozen + wrong)
+    commit(env.repo, "wrong year after acceptance")
+    assert not guard(env).ok
+
+
+@pytest.mark.parametrize("stated", ["July 24, 2008", "July 24th, 2008", "24th July 2008",
+                                     "July 24 2008", "24 July 2008", "July 24,\n2008"])
+def test_review_1_a_notice_with_the_split_year_clears_the_split(tmp_path, monkeypatch, stated):
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_notice(monkeypatch, stated)
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    result = guard(env)
+    assert result.ok, result.errors
+
+
+def _eem_2008_copy_and_quote(monkeypatch, copy_stated, quoted_stated):
+    """The 2008 supplement: the saved copy states the effective date as ``copy_stated``,
+    and the quotation ends with ``quoted_stated`` (with no final period)."""
+    n = dict(NOTICES["supplement_2008"])
+    n["copy"] = n["copy"].replace("July 24, 2008.", copy_stated + ".")
+    n["effective"] = n["effective"].replace("July 24, 2008.", quoted_stated)
+    assert n["effective"] in n["copy"]
+    monkeypatch.setitem(NOTICES, "supplement_2008", n)
+
+
+def _check_and_snapshot(env, issues, splits, match):
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert match in out, out
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+
+
+_START = "Fund shares will begin trading on a split-adjusted basis on "
+_CUT_DATES = (
+    "July 24th of 2009", "July 24th in 2009", "July 24th, ’09", "July 24th, '09",
+    "July 24th (2009)", "July 24th, ’08", "July 24th of 2008",
+    "July 24th of\n2009", "July 24th,\n'09", "July 24th,\n’09", "July 24th\n2009",
+    "July 24th (\n2009)", "July 24th of\n  2009", "July 24th, 09", "July 24th,\n08",
+    "July 24th.\nThe 2009 annual report follows", "July 24th of\n2008", "July 24th,\n\n[2009]",
+)
+_INVALID_DATES = (
+    "July 24th, ’09", "July 24th, '09", "July 24th, ’08", "July 24th, 09",
+    "July 24th 09", "July 24th, 08", "July 24th", "July 24th‑09", "July 24th, 10 a.m. ET",
+    "July 24th, 09:30 ET", "July 24, 2008 at 09:30 ET", "July 24,\n\n2008", "July 24, 08",
+    "Jul 24, 2008", "24th of July 2008", "JULY 24, 2008", "2008-07-24", "07/24/2008",
+    "July ２４, 2008", "24 July, 2008", "July 24, 2008 ²", "February 30, 2008",
+)
+
+
+@pytest.mark.parametrize("saved,quoted", [
+    *((_START + text + ".", _START + "July 24th") for text in _CUT_DATES),
+    *((_START + text + ".", _START + text + ".") for text in _INVALID_DATES),
+    ("2009 July 24th is the first day of split-adjusted trading.",
+     "July 24th is the first day of split-adjusted trading."),
+    ("Fund shares will begin trading on a split-adjusted basis on July 24th-09.",
+     "Fund shares will begin trading on a split-adjusted basis on July 24th-09."),
+    ("Fund shares will begin trading on a split-adjusted basis on July 24th,\n\n(2009).",
+     "Fund shares will begin trading on a split-adjusted basis on July 24th"),
+])
+def test_effective_passage_requires_one_full_date(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: str, quoted: str) -> None:
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    notice = NOTICES["supplement_2008"]
+    copy = notice["copy"].replace(notice["effective"], saved)
+    assert quoted in copy
+    monkeypatch.setitem(NOTICES, "supplement_2008", dict(notice, copy=copy, effective=quoted))
+    _check_and_snapshot(env, issues, splits, FULL_DATE_ERROR)
+
+
+@pytest.mark.parametrize("text,day", [
+    ("August 1st, 2009", date(2009, 8, 1)), ("July 2nd, 2009", date(2009, 7, 2)),
+    ("July 3rd, 2009", date(2009, 7, 3)), ("July 24th, 2009", date(2009, 7, 24)),
+    ("1st August 2009", date(2009, 8, 1)), ("22nd July 2008", date(2008, 7, 22)),
+])
+def test_review_1_an_ordinal_day_is_read_with_its_year(text, day):
+    from trada.data.quality import _stated_dates
+    assert _stated_dates(f"trading on a split-adjusted basis on {text}.") == {day}
 
 
 # --- 2. the first SHV session in the run identity --------------------------------------------
