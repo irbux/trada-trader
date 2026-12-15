@@ -76,7 +76,7 @@ time.
 docker build -t trada-trader:trada-0003 --build-arg TRADA_CODE_COMMIT="$(git rev-parse HEAD)" .
 
 # Test suite, offline
-docker run --rm --network none -v "$PWD/config:/app/config:ro" trada-trader:trada-0003 python -m pytest -rs
+docker run --rm --network none -v "$PWD/config:/app/config:ro" trada-trader:trada-0003 python -m pytest -n 6 -p no:cacheprovider -q
 
 # CLI
 mkdir -p .tmp/qa-state
