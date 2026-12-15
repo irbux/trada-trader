@@ -839,10 +839,12 @@ def _check_memo_notice(heading: str, quoted: str, copy: SavedCopy, symbol: str) 
         raise CorrectionError(_MEMO_BYTES_ERROR) from exc
     if not copy.raw.startswith(prefix):
         raise CorrectionError(_MEMO_BYTES_ERROR)
-    # The whole quotation states exactly 1 date token, at character 0.
+    # The whole quotation states exactly 1 date token, at character 0, and its only valid
+    # calendar date is that token: an impossible opening date cannot borrow a later date.
     token = _EFFECTIVE_DATE.match(quoted)
-    if (_date_matches(heading) or token is None or len(_date_matches(quoted)) != 1
-            or len(_EFFECTIVE_DATE.findall(quoted)) != 1):
+    dates = _date_matches(quoted)
+    if (_date_matches(heading) or token is None or len(dates) != 1
+            or dates[0][:2] != token.span() or len(_EFFECTIVE_DATE.findall(quoted)) != 1):
         raise CorrectionError(_MEMO_DATE_ERROR)
     subject = re.fullmatch(r"(?:\r?\n){1,2}([^()\r\n]+)\(([^()\r\n]+)\)\r?\n([^()\r\n]+)",
                            quoted[token.end():])

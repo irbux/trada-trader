@@ -820,3 +820,13 @@ def test_check_13_passes_each_case_of_the_sme_equality_grid():
                 refused += [(new, old, k, m) for i in report.issues if i.check == 13]
     assert cases == 1800
     assert refused == []
+
+
+# --- PR #14 review round 2 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("later", [" 7/21/2008", " 2008-07-21"], ids=["us-date", "iso-date"])
+def test_h2_takes_the_notice_date_only_from_the_opening_token(tmp_path, monkeypatch, later):
+    """An impossible opening date cannot borrow a valid date from the split line."""
+    quoted = QUOTED.replace("July 21, 2008", "June 31, 2008") + later
+    _refused_everywhere(tmp_path, monkeypatch, DATE_ERROR,
+                        copy=MEMO.replace(QUOTED, quoted), quoted=quoted)
