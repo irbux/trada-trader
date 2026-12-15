@@ -602,7 +602,7 @@ def test_t29_a_split_after_the_cutoff_is_skipped_before_any_lookup():
 # --- PR #14 review round 1 ----------------------------------------------------------------
 
 def _changing_copy(monkeypatch, sha, changed: bytes):
-    """After the first read of the saved copy ``sha``, its file holds ``changed``."""
+    """After the verified notice read of the saved copy ``sha``, its file holds ``changed``."""
     original = quality.read_saved_copy
 
     def read(acceptance_dir, copy_sha):
@@ -623,7 +623,7 @@ def _memo_sha():
     ({}, 0),
 ], ids=["shifted-heading", "section-2"])
 def test_each_notice_check_uses_the_one_verified_read_of_the_copy(tmp_path, monkeypatch, variant, expected):
-    """A copy that changes after the first read cannot give the heading or the effective
+    """A copy that changes after the verified notice read cannot give the heading or the effective
     date. Before the fix, a shifted heading passed as H1 on the changed copy."""
     env, issues, splits = _five_env(tmp_path, monkeypatch)
     _memo(monkeypatch, **variant)

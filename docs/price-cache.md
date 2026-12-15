@@ -250,8 +250,9 @@ Do the acceptance in this order (draft 1.5, steps 6 to 8):
 ### Base-trend-002 (schema 8): split notices
 
 A `supply_missing_fact` entry supplies the notice date (`announced_on`) of 1 split. Its
-private file quotes the saved copy of the notice. The code reads the saved copy 1 time
-as bytes, verifies its SHA-256 on those bytes, and uses that 1 read for each notice check.
+private file quotes the saved copy of the notice. The code reads the saved copy 2 times
+as bytes and verifies its SHA-256 on each read. The evidence check uses the first read.
+Each notice check uses the second read, so all notice checks see the same verified bytes.
 It does not translate line endings. A CR LF copy needs `\r\n` in each quotation.
 
 The saved copy decides the form of the heading:

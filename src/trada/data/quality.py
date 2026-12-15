@@ -796,9 +796,9 @@ class SavedCopy:
 
 
 def read_saved_copy(acceptance_dir: str | Path, copy_sha: str) -> SavedCopy:
-    """The 1 read of a saved notice copy ``<copy_sha>.txt``. The SHA-256 is verified on
-    the bytes that were read. Each notice check uses this 1 object; none reads the path
-    again."""
+    """Read a saved notice copy ``<copy_sha>.txt`` and verify its SHA-256 on the bytes
+    that were read. The evidence check reads and verifies the copy 1 time before this
+    second verified read. Each notice check uses the object of this second read."""
     from trada.canonical import sha256_hex
     raw = (Path(acceptance_dir) / f"{copy_sha}.txt").read_bytes()
     if sha256_hex(raw) != copy_sha:
