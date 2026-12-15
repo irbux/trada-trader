@@ -32,6 +32,7 @@ from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_content_digest,
                               event_content_digest, generation_digest, _parse_csv_bytes,
                               row_to_bar, rows_to_events)
 from trada.data.calendar import ExchangeCalendar
+from trada.data.quality import Resolution
 from trada.prereg import (Approval, Prereg, PreregError, RegistrationPaths, check_fold_dates,
                           check_limits_and_sizing, check_lineage, check_registration_names,
                           load_approval, load_build, load_registration, load_resolutions,
@@ -303,10 +304,13 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
     if len(digests) != len(findings) or len(set(digests)) != len(digests):
         errors.append("the second_source_check holds 2 findings with the same digest")
         return errors
+    for f in findings:
+        if not all(isinstance(f.get(k), str) for k in ("symbol", "session", "reason", "field", "record_digest")):
+            return errors + ["the second_source_check holds a malformed finding"]
     # The findings of each symbol, year and reason; each reason must equal its count.
     by_year: dict[tuple, int] = {}
     for f in findings:
-        key = (f.get("symbol"), str(f.get("session", ""))[:4], f.get("reason"))
+        key = (f["symbol"], f["session"][:4], f["reason"])
         by_year[key] = by_year.get(key, 0) + 1
     # 5 and 6. The counts reconcile with the snapshot bars of all classes.
     for symbol in required:
@@ -341,20 +345,27 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
     # 8 (criteria 8 to 10). Each disposition matches its applied entry in both directions.
     applied_by_digest: dict[str, dict] = {}
     for a in applied:
-        if (not isinstance(a, dict) or not isinstance(a.get("entry_digest"), str)
+        if (not isinstance(a, dict) or not all(isinstance(a.get(k), str) for k in (
+                "entry_digest", "symbol", "session", "field", "kind", "record_digest",
+                "replacement_digest", "final_bar_digest"))
                 or not _is_digest_list(a.get("finding_digests"))
                 or a["entry_digest"] in applied_by_digest):
             errors.append("the applied list holds a malformed or repeated entry")
             return errors
         applied_by_digest[a["entry_digest"]] = a
     finding_by_digest = {f["digest"]: f for f in findings}
+    disposition_entries: dict[str, str] = {}
     for f in findings:
         dispositions = f.get("dispositions")
         if not isinstance(dispositions, list) or len(dispositions) != 1:
             errors.append(f"finding {f['digest']}: it needs exactly 1 disposition")
             continue
         d = dispositions[0]
-        a = applied_by_digest.get(d.get("entry_digest"))
+        if not isinstance(d, dict) or not isinstance(d.get("entry_digest"), str) or not isinstance(d.get("kind"), str):
+            errors.append(f"finding {f['digest']}: malformed disposition")
+            continue
+        disposition_entries[f["digest"]] = d["entry_digest"]
+        a = applied_by_digest.get(d["entry_digest"])
         if (a is None or a.get("kind") != d.get("kind")
                 or d.get("kind") not in _PERMITTED.get(f.get("reason"), ())
                 or f["digest"] not in (a.get("finding_digests") or ())
@@ -398,8 +409,7 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
                 errors.append(f"applied entry {a['entry_digest']}: its joined digest is not the "
                               f"check-3 flag of its close")
                 continue
-        disp = finding_by_digest[own[0]].get("dispositions") or [{}]
-        if disp[0].get("entry_digest") != a["entry_digest"]:
+        if disposition_entries.get(own[0]) != a["entry_digest"]:
             errors.append(f"applied entry {a['entry_digest']}: its finding names another entry")
         # 7. Each applied entry equals 1 committed entry.
         r = committed.get(a["entry_digest"])
@@ -423,11 +433,23 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
     return errors
 
 
-class _MalformedReport(ValueError):
+class _MalformedReport(GuardError):
     """An accepted report whose content the guard cannot read."""
 
 
 _PRICE_FIELDS = ("open", "close")
+
+
+def _index_report_entries(rows: object, name: str) -> dict[str, dict[str, object]]:
+    """Validate keys before indexing the supplies or corrections from the report."""
+    if not isinstance(rows, list):
+        raise _MalformedReport(f"the acceptance report has a malformed {name} list")
+    entries: dict[str, dict[str, object]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("record_digest"), str):
+            raise _MalformedReport(f"the acceptance report has a malformed {name} list")
+        entries[row["record_digest"]] = row
+    return entries
 
 
 def _is_digest_list(value: object) -> bool:
@@ -490,7 +512,7 @@ def _check_delivered_bars(
 def _corrections_errors(corrections: list, applied_by_digest: dict[str, dict],
                         finding_by_digest: dict[str, dict],
                         is_check3_flag: Callable[[str, object, object], bool],
-                        committed: dict[str, Any]) -> list[str]:
+                        committed: dict[str, Resolution]) -> list[str]:
     """The corrections list agrees with the applied list and the findings (criteria 8 and
     9), in both orders of a joined entry. Each correction names its own record digest
     first. Each digest it names is a check-12 finding of the same field or the check-3 flag
@@ -772,10 +794,15 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                     errors.append("the acceptance report is missing")
                 else:
                     report_doc = json.loads(report_path.read_text("utf-8"))
+                    if not isinstance(report_doc, dict) or not isinstance(report_doc.get("registration"), dict):
+                        raise _MalformedReport("the acceptance report or its registration is malformed")
                     acceptance_digest = hash_canonical(report_doc)
-                    vendor_hosts = tuple(report_doc.get("vendor_hosts", ()))
-                    applied_supplies = {s["record_digest"]: s for s in report_doc.get("supplies", ())}
-                    applied_corrections = {c["record_digest"]: c for c in report_doc.get("corrections", ())}
+                    hosts = report_doc.get("vendor_hosts", [])
+                    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+                        raise _MalformedReport("the acceptance report has a malformed vendor host list")
+                    vendor_hosts = tuple(hosts)
+                    applied_supplies = _index_report_entries(report_doc.get("supplies", []), "supplies")
+                    applied_corrections = _index_report_entries(report_doc.get("corrections", []), "corrections")
                     if acceptance_digest != vintage.acceptance_report_digest:
                         errors.append("the acceptance report digest differs from the vintage entry")
                     # L-5: the accepted report must name the approved registration the

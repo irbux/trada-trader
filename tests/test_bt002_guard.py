@@ -704,3 +704,24 @@ def test_review_r3_same_close_requires_matching_visible_digest(
     _refuses(env, "the visible check-12 issues of the unchanged bars differ from the raw findings")
     rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
     assert guard(env).ok
+
+
+@pytest.mark.parametrize("field,match", [
+    ("record_digest", "malformed corrections list"),
+    ("entry_digest", "malformed disposition"),
+    ("session", "malformed finding"),
+], ids=["correction", "disposition", "session"])
+def test_review_r3_list_in_report_key_returns_guard_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, match: str) -> None:
+    env = _joined_env(tmp_path, monkeypatch)
+
+    def change(doc: dict[str, object]) -> None:
+        corrections = doc["corrections"]
+        block = doc["second_source_check"]
+        assert isinstance(corrections, list) and isinstance(block, dict)
+        finding = block["findings"][0]
+        targets = {"record_digest": corrections[0], "entry_digest": finding["dispositions"][0], "session": finding}
+        targets[field][field] = []
+
+    rewrite_report(env, change)
+    _refuses(env, match)
