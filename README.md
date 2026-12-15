@@ -13,7 +13,7 @@ Use Python 3.11 or newer and a virtualenv in the repository root:
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install -e ".[test]"
-.venv/bin/python -m pytest -rs
+.venv/bin/python -m pytest -n 6 -p no:cacheprovider -q
 ```
 
 The tests run offline and need no keys. They put their state folders below `.tmp/pytest`.
@@ -76,7 +76,7 @@ time.
 docker build -t trada-trader:trada-0003 --build-arg TRADA_CODE_COMMIT="$(git rev-parse HEAD)" .
 
 # Test suite, offline
-docker run --rm --network none -v "$PWD/config:/app/config:ro" trada-trader:trada-0003 python -m pytest -rs
+docker run --rm --network none -v "$PWD/config:/app/config:ro" trada-trader:trada-0003 python -m pytest -n 6 -p no:cacheprovider -q
 
 # CLI
 mkdir -p .tmp/qa-state

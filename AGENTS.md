@@ -19,7 +19,7 @@ These rules apply to every AI agent that works in this repository. They do not r
 
 8. Use your own virtualenv in your working copy (`python3 -m venv .venv`). Do not install packages globally.
 9. Add or update tests with every change. Tests run offline and need no keys.
-10. Before you report, run the full test suite: `pip install -e .` then `python -m pytest`
+10. Before you report, run the full test suite: `pip install -e ".[test]"` then `python -m pytest -n 6 -p no:cacheprovider -q`
 
 ## Reports
 

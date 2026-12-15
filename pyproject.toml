@@ -11,7 +11,7 @@ dynamic = ["version"]
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "pytest-xdist>=3"]
 
 [project.scripts]
 trada = "trada.cli:main"
