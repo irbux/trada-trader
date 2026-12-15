@@ -22,6 +22,7 @@ import json
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
+from pathlib import Path
 
 import pytest
 
@@ -420,3 +421,33 @@ def test_3_a_confirmation_whose_finding_disappeared_stops_preview(tmp_path, monk
     rc, out, _ = env.check()
     assert rc == 64
     assert "the committed check-12 confirmation is not applied" in out
+
+
+@pytest.mark.parametrize("saved,quoted", [
+    ("2009 July 24th is the first day of split-adjusted trading.",
+     "July 24th is the first day of split-adjusted trading."),
+    ("Fund shares will begin trading on a split-adjusted basis on July 24th-09.",
+     "Fund shares will begin trading on a split-adjusted basis on July 24th-09."),
+    ("Fund shares will begin trading on a split-adjusted basis on July 24th,\n\n(2009).",
+     "Fund shares will begin trading on a split-adjusted basis on July 24th"),
+], ids=["leading", "hyphen", "parentheses"])
+def test_review_r3_wrong_year_on_either_side_of_date(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: str, quoted: str) -> None:
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    notice = NOTICES["supplement_2008"]
+    copy = notice["copy"].replace(notice["effective"], saved)
+    assert quoted in copy
+    monkeypatch.setitem(NOTICES, "supplement_2008", dict(notice, copy=copy, effective=quoted))
+    _check_and_snapshot(env, issues, splits, "the saved copy states another year")
+
+
+def test_review_r3_yearless_date_with_opening_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _eem_2008_notice(monkeypatch, "July 24th, 09:30 ET")
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    result = guard(env)
+    assert result.ok, result.errors

@@ -819,10 +819,36 @@ _EFFECTIVE_TERMS = ("split", "adjusted", "trading")
 
 # A year in a passage: 4 digits, or 2 digits after an apostrophe ("'09", "’09").
 _YEAR_TOKEN = r"(?<!\d)(\d{4})(?!\d)|['‘’`´]\s?\d{2}(?!\d)"
-# A year that continues a month and day: an ordinal suffix, then whitespace, a comma, an
-# opening parenthesis, "of" or "in", an apostrophe, and 2 or 4 digits.
-_YEAR_CONTINUATION = (r"(?:st|nd|rd|th)?\s*(?:,|\(|of\b|in\b)?\s*['‘’`´]?\s*"
-                      r"(\d{2}|\d{4})(?!\d)")
+_DATE_GAP = r"[\s,()'‘’`´/–—-]*"
+_YEAR_BEFORE = rf"(?<![\d:])(\d{{2}}|\d{{4}}){_DATE_GAP}$"
+_YEAR_AFTER = (rf"(?:st|nd|rd|th)?{_DATE_GAP}(?:(?:of|in)\b{_DATE_GAP})?"
+               r"(\d{2}|\d{4})(?!\d)")
+
+
+def _check_partial_date(text: str, start: int, end: int, year: int) -> None:
+    """Check the saved copy on both sides of a quoted month and day."""
+    import re
+
+    before, after = text[:start], text[end:]
+    if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", after):
+        raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
+
+    # A year can continue the date across punctuation and even a blank line.
+    leading = re.search(_YEAR_BEFORE, before)
+    trailing = re.match(_YEAR_AFTER, after)
+    if trailing:
+        clock = re.compile(_CLOCK_RE, re.IGNORECASE).match(after, trailing.start(1))
+        if clock and int(clock[1]) < 24 and int(clock[2]) < 60 and int(clock[3] or 0) < 60:
+            trailing = None
+
+    for side, adjacent, sentence in (
+        ("before", leading, re.split(r"[.;]|\n[ \t]*\n", before)[-1]),
+        ("after", trailing, re.split(r"[.;]|\n[ \t]*\n", after, maxsplit=1)[0]),
+    ):
+        if ((adjacent and adjacent[1] != str(year))
+                or any(m[1] != str(year) for m in re.finditer(_YEAR_TOKEN, sentence))):
+            raise CorrectionError(f"the saved copy states another year {side} the first "
+                                  "split-adjusted trading date")
 
 
 def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, notice_date: date) -> date:
@@ -853,10 +879,10 @@ def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, not
         if any(a <= m.start() < b for a, b, _ in full):
             continue
         try:
-            partial.append((m.end(), date(notice_date.year, months[m.group(1)], int(m.group(2)))))
+            partial.append((m.start(), m.end(), date(notice_date.year, months[m.group(1)], int(m.group(2)))))
         except ValueError:
             continue
-    dates = {d for _, _, d in full} | {d for _, d in partial}
+    dates = {d for _, _, d in full} | {d for _, _, d in partial}
     if len(dates) != 1 or len(full) + len(partial) != 1:
         raise CorrectionError("the effective passage must state exactly 1 date")
     if full and not _quotation_date_complete(quoted, text):
@@ -866,26 +892,11 @@ def _notice_effective_date(res: "Resolution", acceptance_dir, copy_sha: str, not
         # "July 24th, '09").
         if re.search(_YEAR_TOKEN, quoted):
             raise CorrectionError("the effective passage states a year that is not part of its date")
-        # A month and day cut from a full date ("July 24" of "July 24, 2009") is refused.
-        at = text.index(quoted) + partial[0][0]
-        if re.match(r"(?:st|nd|rd|th)?,?\s*\d{4}\b|\d", text[at:]):
-            raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
-        # A number that continues the date across any whitespace, line breaks included, is
-        # its year ("July 24th of\n2009", "July 24th, 09"). Only the notice year in 4 digits
-        # passes; a 2-digit year, with or without an apostrophe, is ambiguous and refused.
-        cont = re.match(_YEAR_CONTINUATION, text[at:])
-        if cont and (len(cont.group(1)) != 4 or int(cont.group(1)) != notice_date.year):
-            raise CorrectionError("the saved copy states another year after the first "
-                                  "split-adjusted trading date")
-        # The rest of its sentence in the saved copy states no other year: a quotation cut
-        # before " of 2009" or ", '09" does not take the notice year. A 2-digit year is
-        # always refused. A single line break does not end the sentence; a period, a
-        # semicolon or an empty line does.
-        rest = re.match(r"(?:[^.;\n]|\n(?![ \t]*\n))*", text[at:]).group(0)
-        for y in re.finditer(_YEAR_TOKEN, rest):
-            if y.group(1) is None or int(y.group(1)) != notice_date.year:
-                raise CorrectionError("the saved copy states another year after the first "
-                                      "split-adjusted trading date")
+        start, end, _ = partial[0]
+        offset = text.find(quoted)
+        while offset >= 0:
+            _check_partial_date(text, offset + start, offset + end, notice_date.year)
+            offset = text.find(quoted, offset + 1)
     effective = next(iter(dates))
     if effective <= notice_date:
         raise CorrectionError("the first split-adjusted trading date is not after the notice date")
