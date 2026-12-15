@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from collections import Counter
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -374,7 +375,8 @@ def _schema8_report_errors(doc: dict, prereg: Prereg, vintage: Any, manifest: di
         return check3.get(digest) == (symbol, session)
 
     errors.extend(_corrections_errors(doc["corrections"], applied_by_digest, finding_by_digest,
-                                      is_check3_flag))
+                                      is_check3_flag, committed))
+    errors.extend(_visible_check12_errors(doc, findings, {(s, d) for s, d, _ in delivered}))
     for a in applied:
         named = list(a.get("finding_digests") or ())
         own = [d for d in named if d in finding_by_digest]
@@ -484,18 +486,27 @@ def _delivered_large_move_flags(history: History, prereg: Prereg,
 
 def _corrections_errors(corrections: list, applied_by_digest: dict[str, dict],
                         finding_by_digest: dict[str, dict],
-                        is_check3_flag: Callable[[str, object, object], bool]) -> list[str]:
+                        is_check3_flag: Callable[[str, object, object], bool],
+                        committed: dict[str, Any]) -> list[str]:
     """The corrections list agrees with the applied list and the findings (criteria 8 and
     9), in both orders of a joined entry. Each correction names its own record digest
     first. Each digest it names is a check-12 finding of the same field or the check-3 flag
     of the same close, at most 1 of each. A correction that names a finding is applied with
     the same entry digest, record digest, field, session and the same finding digests in
-    the same order. Each applied correction is in the corrections list."""
+    the same order. Each applied correction is in the corrections list. Each correction,
+    also one that clears only a check-3 flag and is not applied, equals a committed
+    correct_fact entry before it may clear a flag."""
     errors: list[str] = []
     seen: set = set()
     for c in corrections:
         named = c.get("finding_digests")
         where = f"correction {c.get('entry_digest')}"
+        r = committed.get(c["entry_digest"])
+        if (r is None or r.kind != "correct_fact" or r.record_digest != c.get("record_digest")
+                or r.replacement_digest != c.get("replacement_digest") or r.field != c["field"]
+                or r.symbol != c["symbol"] or r.session != c["day"]):
+            errors.append(f"{where}: it is not a committed correct_fact entry")
+            continue
         if not isinstance(named, list) or not named or named[0] != c.get("record_digest"):
             errors.append(f"{where}: its first finding digest is not the record digest of the entry")
             continue
@@ -522,6 +533,33 @@ def _corrections_errors(corrections: list, applied_by_digest: dict[str, dict],
     for digest, a in applied_by_digest.items():
         if a.get("kind") == "correct_fact" and digest not in seen:
             errors.append(f"applied entry {digest}: it is not in the corrections list")
+    return errors
+
+
+def _visible_check12_errors(doc: dict, findings: list, corrected: set[tuple[str, str]]) -> list[str]:
+    """The check-12 issues in visible_issues agree with the raw findings. On a bar that no
+    correction changed, the final rows give the raw finding again: the visible check-12
+    issues of those bars equal the raw findings one to one, with digest, symbol, session
+    and detail. On a corrected bar the final check gives a digest of the corrected row,
+    which the guard cannot recompute: there, at most 1 visible issue for each field."""
+    visible = doc.get("visible_issues")
+    if (not isinstance(visible, list) or doc.get("visible_count") != len(visible)
+            or not all(isinstance(v, dict) and type(v.get("check")) is int for v in visible)):
+        return ["the acceptance report has a malformed visible_issues list"]
+    shown = [v for v in visible if v["check"] == 12]
+    keys = ("record_digest", "symbol", "day", "detail")
+    if not all(isinstance(v.get(k), str) for v in shown for k in keys):
+        return ["the acceptance report has a malformed visible check-12 issue"]
+    raw = Counter((f.get("digest"), f.get("symbol"), f.get("session"), f"{f.get('reason')} {f.get('field')}")
+                  for f in findings if (f.get("symbol"), f.get("session")) not in corrected)
+    seen = Counter(tuple(v[k] for k in keys) for v in shown if (v["symbol"], v["day"]) not in corrected)
+    errors = []
+    if seen != raw:
+        errors.append("the visible check-12 issues of the unchanged bars differ from the raw findings")
+    fields = Counter((v["symbol"], v["day"], v["detail"].rsplit(" ", 1)[-1])
+                     for v in shown if (v["symbol"], v["day"]) in corrected)
+    if any(n > 1 for n in fields.values()):
+        errors.append("a corrected bar has 2 visible check-12 issues for 1 field")
     return errors
 
 

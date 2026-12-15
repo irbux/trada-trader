@@ -367,6 +367,87 @@ def test_review_r2_5_a_malformed_digest_or_an_oversize_old_value_is_a_guard_erro
     assert result.ok, result.errors
 
 
+# --- review round 2, points 2 and 3: visible issues and committed corrections -------------------
+
+def _change_visible(doc):
+    doc["visible_issues"][-1]["record_digest"] = "sha256:" + "e" * 64
+
+
+def _add_visible(doc):
+    from copy import deepcopy
+    doc["visible_issues"].append(deepcopy(doc["visible_issues"][0]))
+    doc["visible_count"] += 1
+    doc["visible_issues"][-1]["record_digest"] = "sha256:" + "e" * 64
+
+
+def _remove_visible(doc):
+    doc["visible_issues"] = [v for v in doc["visible_issues"] if v["check"] != 12]
+    doc["visible_count"] = len(doc["visible_issues"])
+
+
+def _change_visible_detail(doc):
+    doc["visible_issues"][0]["detail"] = "price_gap open"
+
+
+@pytest.mark.parametrize("change,match", [
+    (_change_visible, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
+    (_add_visible, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
+    (_remove_visible, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
+    (_change_visible_detail, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
+])
+def test_review_r2_2_visible_check_12_issues_of_an_unchanged_bar_equal_the_raw_findings(
+        tmp_path, monkeypatch, change, match):
+    """The reviewer's visible.py: 1 confirmation, so the bar is unchanged and the visible
+    issue, the raw finding and the applied entry name the same digest."""
+    env = _confirmed_env(tmp_path, monkeypatch)
+    original = env.report()
+    vis = [v for v in original["visible_issues"] if v["check"] == 12]
+    assert [v["record_digest"] for v in vis] == [original["second_source_check"]["findings"][0]["digest"]]
+    rewrite_report(env, change)
+    assert env.report()["second_source_check"] == original["second_source_check"]
+    _refuses(env, match)
+    rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
+    result = guard(env)
+    assert result.ok, result.errors
+
+
+def test_review_r2_2_a_corrected_bar_has_at_most_1_visible_check_12_issue_for_each_field(tmp_path, monkeypatch):
+    env = _corrected_env(tmp_path, monkeypatch)
+    original = env.report()
+    corr = original["corrections"][0]
+
+    def change(doc):
+        for k in "ef":
+            doc["visible_issues"].append({"check": 12, "symbol": corr["symbol"], "day": corr["day"],
+                                          "detail": "price_gap close", "is_flag": True,
+                                          "record_digest": "sha256:" + k * 64})
+        doc["visible_count"] = len(doc["visible_issues"])
+    rewrite_report(env, change)
+    _refuses(env, "a corrected bar has 2 visible check-12 issues for 1 field")
+
+
+def test_review_r2_3_a_correction_with_no_committed_entry_is_refused(tmp_path, monkeypatch):
+    """The reviewer's round2.py case: a correction of the next SPY session, whose check-3
+    flag is real, with an invented entry digest and no committed correct_fact entry."""
+    env = _joined_env(tmp_path, monkeypatch)
+    original = env.report()
+    res = env.result()
+    following = next(i for i in res["raw_report"].issues if i.check == 3 and i.symbol == SYM and i.day > DAY
+                     and i.detail.startswith("close-to-close"))
+    after = res["delivered"].bar_on(SYM, following.day)
+
+    def change(doc):
+        c = doc["corrections"][0]
+        doc["corrections"].append(dict(c, day=after.day.isoformat(), old_value=str(after.close),
+                                       entry_digest="sha256:" + "a" * 64, record_digest=following.record_digest,
+                                       finding_digests=[following.record_digest]))
+    rewrite_report(env, change)
+    _refuses(env, "it is not a committed correct_fact entry")
+    rewrite_report(env, lambda doc: (doc.clear(), doc.update(original)))
+    result = guard(env)
+    assert result.ok, result.errors
+
+
 def test_10_2_missing_field_findings_that_name_the_open_confirmation_are_refused(tmp_path, monkeypatch):
     env = _missing_env(tmp_path, monkeypatch)
 
