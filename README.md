@@ -13,7 +13,7 @@ Use Python 3.11 or newer and a virtualenv in the repository root:
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install -e ".[test]"
-.venv/bin/python -m pytest -rs
+.venv/bin/python -m pytest -n 6 -p no:cacheprovider -q
 ```
 
 The tests run offline and need no keys. They put their state folders below `.tmp/pytest`.
