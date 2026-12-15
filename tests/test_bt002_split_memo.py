@@ -12,6 +12,7 @@ import shutil
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
+from pathlib import Path
 
 import pytest
 
@@ -21,7 +22,7 @@ from trada.data.events import Split
 from trada.data.quality import entry_digest
 from trada.prereg import load_resolutions
 from tests.support.backtest import calendar
-from tests.support.bt002 import accept, commit, correct, guard
+from tests.support.bt002 import Bt2Source, accept, commit, correct, guard
 from tests.test_bt002_review2 import (EX_2005, EX_2008, NOTICES, SPLITS, _entry, _FiveSplitsSource,
                                       _five_env, _supplies)
 
@@ -82,6 +83,17 @@ def _refused(env, match):
     assert not (env.research / "snapshots" / "vintage-1").exists()
 
 
+def _both(env, expected):
+    """Preview and snapshot return ``expected``. A refusal writes no vintage; a pass
+    writes vintage 1. Return the 2 outputs."""
+    outs = []
+    for rc, out in _runs(env):
+        assert rc == expected, out
+        outs.append(out)
+    assert (env.research / "snapshots" / "vintage-1").exists() is (expected == 0)
+    return outs
+
+
 def _guard_without_kibot(env):
     """The guard result with the Kibot files moved away, and the result with them."""
     with_files = guard(env)
@@ -134,7 +146,7 @@ def _refused_everywhere(tmp_path, monkeypatch, match, **memo):
     assert not guard(env).ok
 
 
-_CHANGED_2009 = EFFECTIVE.replace("2008.", "2009.")
+_CHANGED_2009 = EFFECTIVE.replace("Thursday, July 24, 2008.", "Friday, July 24, 2009.")
 
 
 @pytest.mark.parametrize("memo,match", [
@@ -177,8 +189,7 @@ def test_t10_the_ex_date_sentence_forms_pass(tmp_path, monkeypatch, sentence):
     _memo(monkeypatch, copy=MEMO.replace(EFFECTIVE, sentence), effective=sentence)
     env.append(_supplies(env, issues, splits, eem_2008="memo"))
     commit(env.repo, "variant")
-    rc, out, _ = env.check()
-    assert rc == 0, out
+    _both(env, 0)
 
 
 @pytest.mark.parametrize("sentence,ok", [
@@ -237,7 +248,7 @@ _LINE_6 = QUOTED + "\nEx-Distribution Date: 7/24/2008"
     (dict(copy=MEMO.replace(HEADING, "SERIES ADJUSTMENT\n", 1), heading="SERIES ADJUSTMENT\n"),
      HEADING_ERROR),
     (dict(copy=MEMO.replace(HEADING, HEADING.lower(), 1), heading=HEADING.lower()), HEADING_ERROR),
-    (dict(quoted=_LINE_6), SUBJECT_ERROR),                                                 # T20
+    (dict(quoted=_LINE_6), DATE_ERROR),                                                    # T20
 ], ids=["t12-lines-1-to-5", "t13-notice-word", "t13-byte-order-mark", "t14-date-heading",
         "t15-two-funds", "t16-other-fund", "t16-second-symbol", "t16-date-only", "t16-cut-split-line",
         "t17-crlf-quote", "t17-crlf-copy", "t17-byte-order-mark", "t19-empty-line", "t19-no-number",
@@ -410,11 +421,10 @@ def test_t25_the_supply_line_names_the_entry_of_the_fund(tmp_path, monkeypatch):
     env.append(_supplies(env, issues, splits))
     commit(env.repo, "supplies")
     efa = _supply_line(env, issues["EFA", EX_2005])
-    rc, out, _ = env.check()
-    assert rc == 64, out
-    assert f"refused: split EFA 2005-06-09: {RATIO_LINE}\nrefused: {efa}\n" in out
-    for other in ("EEM", "IJR"):
-        assert entry_digest(_entry_of(env, issues[other, EX_2005])) not in out
+    for out in _both(env, 64):
+        assert f"refused: split EFA 2005-06-09: {RATIO_LINE}\nrefused: {efa}\n" in out
+        for other in ("EEM", "IJR"):
+            assert entry_digest(_entry_of(env, issues[other, EX_2005])) not in out
     # The 3 funds share 1 completed row and 1 replacement digest.
     assert len({_entry_of(env, issues[s, EX_2005]).replacement_digest for s in ("EEM", "IJR", "EFA")}) == 1
 
@@ -427,11 +437,8 @@ def test_t26_the_border_of_the_return_flag(tmp_path, monkeypatch, m, passes):
                                     others=() if passes else _check13("IYR", EX_2005))
     env.append(_supplies(env, issues, splits))
     commit(env.repo, "supplies")
-    rc, out, _ = env.check()
-    if passes:
-        assert rc == 0, out
-    else:
-        assert rc == 64, out
+    outs = _both(env, 0 if passes else 64)
+    for out in outs if not passes else ():
         assert f"refused: split IYR 2005-06-09: {RATIO_LINE}\nrefused: {_supply_line(env, issues['IYR', EX_2005])}\n" in out
         assert "refused: acceptance: 1 unresolved visible issue(s)" in out
 
@@ -474,10 +481,9 @@ def test_t28_several_splits_on_one_date(tmp_path, monkeypatch):
     others = [(3, "EEM", EX_2008), (6, "EEM", EX_2008), (7, "EEM", date(2008, 12, 31)),
               (7, "EEM", date(2011, 2, 1)), (13, "EEM", EX_2008), (13, "EEM", EX_2008)]
     env, _issues, _splits = _five_env(tmp_path, monkeypatch, source=_TwoSplitsSource, others=others)
-    rc, out, _ = env.check()
-    assert rc == 64, out
-    assert out.count(f"refused: split EEM 2008-07-24: {SEVERAL_LINE}\n") == 2
-    assert out.count("  EEM 2008-07-24 check 13 record") == 2
+    for out in _both(env, 64):
+        assert out.count(f"refused: split EEM 2008-07-24: {SEVERAL_LINE}\n") == 2
+        assert out.count("  EEM 2008-07-24 check 13 record") == 2
 
 
 class _OpenSource(_FiveSplitsSource):
@@ -523,12 +529,9 @@ def test_a_verified_open_correction_moves_check_13_across_the_limit(tmp_path, mo
     raw = [i.check for i in res["raw_report"].issues if i.check == 13]
     final = [i.check for i in res["report"].issues if i.check == 13]
     assert (raw, final) == (([13], []) if wrong else ([], [13]))
-    rc, out, _ = env.check()
-    if wrong:
-        assert rc == 0, out
-    else:
-        assert rc == 64, out
-        supply_line = _supply_line(env, issues["EEM", EX_2008])
+    outs = _both(env, 0 if wrong else 64)
+    supply_line = _supply_line(env, issues["EEM", EX_2008])
+    for out in outs if not wrong else ():
         assert f"refused: split EEM 2008-07-24: {RATIO_LINE}\nrefused: {supply_line}\n" in out
 
 
@@ -594,3 +597,226 @@ class _NoLookup(History):
 def test_t29_a_split_after_the_cutoff_is_skipped_before_any_lookup():
     history = _NoLookup(calendar=CAL, start=CAL.start, bars={"EEM": ()}, splits={"EEM": (SPLIT_3,)})
     assert quality.check_split_ratio(history, "EEM", TH, cutoff=DAY_D) == []
+
+
+# --- PR #14 review round 1 ----------------------------------------------------------------
+
+def _changing_copy(monkeypatch, sha, changed: bytes):
+    """After the first read of the saved copy ``sha``, its file holds ``changed``."""
+    original = quality.read_saved_copy
+
+    def read(acceptance_dir, copy_sha):
+        copy = original(acceptance_dir, copy_sha)
+        if copy_sha == sha:
+            (Path(acceptance_dir) / f"{copy_sha}.txt").write_bytes(changed)
+        return copy
+    monkeypatch.setattr(quality, "read_saved_copy", read)
+
+
+def _memo_sha():
+    from tests.support.bt002 import sha
+    return sha(MEMO.encode())
+
+
+@pytest.mark.parametrize("variant,expected", [
+    (dict(heading=_LINES_1_TO_5, quoted="\n"), 64),
+    ({}, 0),
+], ids=["shifted-heading", "section-2"])
+def test_each_notice_check_uses_the_one_verified_read_of_the_copy(tmp_path, monkeypatch, variant, expected):
+    """A copy that changes after the first read cannot give the heading or the effective
+    date. Before the fix, a shifted heading passed as H1 on the changed copy."""
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    _memo(monkeypatch, **variant)
+    env.append(_supplies(env, issues, splits, eem_2008="memo"))
+    commit(env.repo, "supplies")
+    path = env.research / "acceptance" / f"{_memo_sha()}.txt"
+    for run in (env.check, env.snapshot):
+        with monkeypatch.context() as m:
+            _changing_copy(m, _memo_sha(), b"Exchange notice\n" + MEMO.encode())
+            rc, out, _ = run()
+        path.write_bytes(MEMO.encode())
+        assert rc == expected, out
+        if expected:
+            assert HEADING_ERROR in out
+    assert (env.research / "snapshots" / "vintage-1").exists() is (expected == 0)
+
+
+def test_a_changed_copy_is_refused_by_its_hash(tmp_path):
+    (tmp_path / f"{_memo_sha()}.txt").write_bytes(b"\n" + MEMO.encode())
+    with pytest.raises(quality.CorrectionError, match="digest differs"):
+        quality.read_saved_copy(tmp_path, _memo_sha())
+
+
+class _RatioSource(_FiveSplitsSource):
+    """The IYR split of 2005-06-09 has the ratio ``new`` for ``old``. IYR prices are the
+    synthetic prices times ``new`` before the ex-date and times ``old`` from the ex-date,
+    so each price is exact. The open of the ex-date is ``close[d] x old / new x m``."""
+
+    def __init__(self, prereg, *, new, old, m):
+        super().__init__(prereg)
+        self.new, self.old, self.m = D(new), D(old), D(m)
+
+    def fetch_bars(self, symbol, start, end):
+        if symbol != "IYR":
+            return super().fetch_bars(symbol, start, end)
+        bars = []
+        for bar in Bt2Source.fetch_bars(self, symbol, start, end):
+            if bar.close is not None:
+                k = self.new if bar.day < EX_2005 else self.old
+                bar = replace(bar, open=bar.open * k, high=bar.high * k, low=bar.low * k,
+                              close=bar.close * k, vendor_adj_close=bar.vendor_adj_close * self.old)
+            if bar.day == EX_2005:
+                new = bars[-1].close * self.old * self.m / self.new
+                assert new * self.new == bars[-1].close * self.old * self.m  # exact
+                bar = replace(bar, open=new, high=max(bar.high, new), low=min(bar.low, new))
+            bars.append(bar)
+        return tuple(bars)
+
+    def fetch_events(self, symbol, start, end):
+        divs, splits = super().fetch_events(symbol, start, end)
+        return divs, tuple(replace(s, new=self.new, old=self.old) if s.symbol == "IYR" else s
+                           for s in splits)
+
+
+@pytest.mark.parametrize("new,old,m,expected", [
+    ("1", "3", "0.8", 0), ("1", "3", "1.2", 0), ("4", "3", "0.8", 0), ("4", "3", "1.2", 0),
+    ("1", "3", "0.7999", 64), ("4", "3", "1.2001", 64),
+])
+def test_check_13_passes_an_exact_border_for_any_ratio(tmp_path, monkeypatch, new, old, m, expected):
+    env, issues, splits = _five_env(tmp_path, monkeypatch,
+                                    source=lambda p: _RatioSource(p, new=new, old=old, m=m),
+                                    others=_check13("IYR", EX_2005) if expected else ())
+    env.append(_supplies(env, issues, splits))
+    commit(env.repo, "supplies")
+    for out in _both(env, expected):
+        assert (f"refused: split IYR 2005-06-09: {RATIO_LINE}" in out) is bool(expected)
+
+
+@pytest.mark.parametrize("new,old,close,open_,refused", [
+    (1, 3, "10", "23.99", True), (1, 3, "10", "24.00", False), (1, 3, "10", "24.01", False),
+    (1, 3, "10", "35.99", False), (1, 3, "10", "36.00", False), (1, 3, "10", "36.01", True),
+    (4, 3, "40", "24", False), (4, 3, "40", "23.99", True), (4, 3, "40", "36", False),
+    (1, 7, "10", "56", False), (1, 7, "10", "55.99", True),
+])
+def test_check_13_compares_exact_products(new, old, close, open_, refused):
+    split = Split("EEM", E, D(new), D(old))
+    history = _history([_regular(DAY_D, close=D(close)), _regular(E, open_=D(open_))], [split])
+    found = quality.check_split_ratio(history, "EEM", TH, cutoff=E)
+    assert [i.detail for i in found] == ([quality.SPLIT_RATIO] if refused else [])
+
+
+def test_a_quotation_that_is_not_utf_8_keeps_exit_64(tmp_path, monkeypatch):
+    """An escaped unpaired surrogate in the private JSON file is refused as a quotation."""
+    import json
+    from tests import test_bt002_review2 as review2
+    from tests.support.bt002 import sha
+
+    def ascii_quotation_file(research, doc):
+        raw = json.dumps(doc, sort_keys=True).encode("ascii")
+        digest = sha(raw)
+        (research / "acceptance" / f"{digest}.json").write_bytes(raw)
+        return digest
+    env, issues, splits = _five_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(review2, "quotation_file", ascii_quotation_file)
+    _memo(monkeypatch, quoted=QUOTED + "\ud800")
+    env.append(_supplies(env, issues, splits, eem_2008="memo"))
+    commit(env.repo, "malformed quotation")
+    for out in _both(env, 64):
+        assert BYTES_ERROR in out
+
+
+def test_t24_a_stale_entry_is_not_named_as_the_supply(tmp_path, monkeypatch):
+    """The vendor fills the notice date. The old entry for the missing date is refused,
+    and the check-13 refusal does not name it in preview, snapshot or guard."""
+    steps = {("EEM", EX_2008): D("1.5")}
+    keys = set(SPLITS) - {("EEM", EX_2008)}
+    env, issues, splits = _five_env(tmp_path, monkeypatch,
+                                    source=lambda p: _VendorNoticeSource(p, steps=steps),
+                                    notices=keys, others=_check13("EEM", EX_2008))
+    path = env.prereg_dir / RESOLUTIONS
+    frozen = path.read_text()
+    current = "".join(_entry(env, issues[k], splits[k], "release_2005") for k in sorted(keys))
+    from trada.data.cache import events_to_rows
+    original = replace(splits["EEM", EX_2008], announced_on=None, evidence_kind=None)
+    old_issue = quality._issue(11, "EEM", EX_2008, "split not known before the open of its ex-date",
+                               is_flag=False, inputs={"event": events_to_rows((), (original,), ())[0]})
+    stale = _entry(env, old_issue, original, "supplement_2008")
+    path.write_text(frozen + current + stale)
+    commit(env.repo, "stale entry")
+    split_line = f"split EEM 2008-07-24: {RATIO_LINE}"
+    stale_error = f"resolution {old_issue.record_digest}: no matching split-notice issue (check 11)"
+    for out in _both(env, 64):
+        assert f"refused: {stale_error}" in out
+        assert f"refused: {split_line}\nrefused: acceptance: 1 unresolved visible issue(s)\n" in out
+        assert f"{old_issue.record_digest} in {RESOLUTIONS}" not in out
+    path.write_text(frozen + current)
+    commit(env.repo, "current entries")
+    with monkeypatch.context() as m:
+        m.setattr(quality, "check_split_ratio", lambda *a, **k: [])
+        accept(env)
+    path.write_text(frozen + current + stale)
+    commit(env.repo, "stale entry after acceptance")
+    result = guard(env)
+    assert list(result.errors) == [
+        f"resolution {old_issue.record_digest}: supply_missing_fact was not applied at acceptance",
+        split_line]
+
+
+_REPEATED = QUOTED + " July 21, 2008"
+
+
+def test_h2_refuses_a_second_date_token_in_the_quotation(tmp_path, monkeypatch):
+    _refused_everywhere(tmp_path, monkeypatch, DATE_ERROR,
+                        copy=MEMO.replace(QUOTED, _REPEATED), quoted=_REPEATED)
+
+
+_MONDAY = EFFECTIVE.replace("Thursday", "Monday")
+
+
+def test_e2_refuses_a_weekday_that_is_not_the_weekday_of_the_date(tmp_path, monkeypatch):
+    _refused_everywhere(tmp_path, monkeypatch,
+                        "the effective passage names Monday, but 2008-07-24 is a Thursday",
+                        copy=MEMO.replace(EFFECTIVE, _MONDAY), effective=_MONDAY)
+
+
+def test_h2_refuses_a_weekday_before_the_notice_date(tmp_path, monkeypatch):
+    quoted = "Monday, " + QUOTED
+    _refused_everywhere(tmp_path, monkeypatch, DATE_ERROR,
+                        copy=MEMO.replace(QUOTED, quoted), quoted=quoted)
+
+
+def test_the_check_13_lines_need_an_event_row():
+    issue = quality.QualityIssue(13, "EEM", E, quality.SPLIT_RATIO, False, "sha256:x", {"event": "row"})
+    with pytest.raises(ValueError, match="has no event row"):
+        quality.split_ratio_lines(issue, (), RESOLUTIONS)
+
+
+_SME_RATIOS = ((1, 3), (4, 3), (1, 7), (2, 3), (1, 10), (5, 4), (3, 1), (2, 1), (3, 2))
+
+
+def test_check_13_passes_each_case_of_the_sme_equality_grid():
+    """The SME grid of PR #14 round 1: for each ratio new/old, close[d] = new x k / 2 and
+    open[e] = old x k / 2 x m, with k from 1 to 100 and m 0.8 or 1.2. Each case is an
+    exact deviation of 0.20, so check 13 refuses none of the 1800 cases. The bars are
+    regular and the second source has the same open and close."""
+    th = replace(quality.QualityThresholds(*(D(0),) * 8), return_flag=D("0.20"),
+                 split_factor_min=D("0.01"), split_factor_max=D(100), equal_closes_flag=5)
+    refused = []
+    cases = 0
+    for new, old in _SME_RATIOS:
+        for k in range(1, 101):
+            for m in (D("0.8"), D("1.2")):
+                close_d = D(new) * k / 2
+                open_e = D(old) * k / 2 * m
+                bars = (Bar(DAY_D, "regular", close_d, close_d, close_d, close_d, D(1000), close_d),
+                        Bar(E, "regular", open_e, open_e, open_e, open_e, D(1000), open_e))
+                history = _history(bars, [Split("EEM", E, D(new), D(old))])
+                second = {"EEM": {b.day: (b.open, b.close) for b in bars}}
+                report = quality.run_quality_checks(
+                    history, th, required_start=DAY_D, required_end=E, required_symbols=("EEM",),
+                    notice_check=True, second_source=second, gross_error_limit_bps=D(100))
+                cases += 1
+                assert not [i for i in report.issues if i.check == 12]
+                refused += [(new, old, k, m) for i in report.issues if i.check == 13]
+    assert cases == 1800
+    assert refused == []
