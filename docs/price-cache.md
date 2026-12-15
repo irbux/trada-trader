@@ -250,8 +250,9 @@ Do the acceptance in this order (draft 1.5, steps 6 to 8):
 ### Base-trend-002 (schema 8): split notices
 
 A `supply_missing_fact` entry supplies the notice date (`announced_on`) of 1 split. Its
-private file quotes the saved copy of the notice. The code reads the saved copy as bytes
-and does not translate line endings. A CR LF copy needs `\r\n` in each quotation.
+private file quotes the saved copy of the notice. The code reads the saved copy 1 time
+as bytes, verifies its SHA-256 on those bytes, and uses that 1 read for each notice check.
+It does not translate line endings. A CR LF copy needs `\r\n` in each quotation.
 
 The saved copy decides the form of the heading:
 
@@ -261,7 +262,8 @@ The saved copy decides the form of the heading:
   - `heading` is `SERIES ADJUSTMENT`, 1 space, the memo number (such as `1234-56`) and 1
     line break. The heading states no date.
   - The UTF-8 bytes of `heading` + `quoted` are the first bytes of the saved copy.
-  - `quoted` starts with the notice date. Then come 1 or 2 line breaks, the fund name with
+  - `quoted` starts with the notice date and states no other date, also not the same
+    date again. Then come 1 or 2 line breaks, the fund name with
     the symbol of the flagged fund in brackets, 1 line break and the split line. The split
     line holds the word `split`. The fund name and the split line hold no bracket and no
     other upper-case token, such as a second symbol.
@@ -282,7 +284,8 @@ split in 1 of 2 forms:
   `Ex-distribution date for the stock split will be Thursday, July 24, 2008.` The label is
   `Ex-date` or `Ex-distribution date` in any letter case. The rest has the exact words
   `for the [stock] split is` or `will be`, an optional weekday and the date, then a final
-  period. The sentence can wrap at 1 line break.
+  period. The sentence can wrap at 1 line break. A weekday must be the weekday of the
+  date: "Monday, July 24, 2008" is refused, because that date is a Thursday.
 
 The passage must give exactly 1 full date with a 4-digit year and no other numbers or
 times. Use a full English month name, as in "July 24, 2008" or "24th July 2008". The
@@ -294,11 +297,15 @@ the open of its ex-date.
 **Check 13: the split ratio in prices.** For each split on or before the cutoff, the code
 compares the raw open of the ex-date `e` with the raw close of the session before `d`:
 `abs(F x open[e] / close[d] - 1)` must not be above the registered `return_flag` (0.20).
-`F` is the split factor. The bars of `d` and `e` must be regular with a finite, positive
+`F` is the split factor `new / old`. The code compares exact products, with no division:
+`abs(new x open[e] - old x close[d]) > return_flag x old x close[d]` refuses. So a
+deviation of exactly 0.20 passes for each ratio, also 1-for-3 or 4-for-3. The bars of `d` and `e` must be regular with a finite, positive
 close and open. 2 splits of 1 fund on 1 date are refused. No entry clears check 13. A
-refusal prints `split <SYMBOL> <ex-date>: ...`. When an entry supplied the notice of the
-split, a second line names it: `resolution <digest> in <id>.resolutions.toml, entry_digest
-<digest>, copy_sha256 <digest>`. The guard gives the same lines.
+refusal prints `split <SYMBOL> <ex-date>: ...`. When an applied entry supplied the notice
+of the split, a second line names it: `resolution <digest> in <id>.resolutions.toml, entry_digest
+<digest>, copy_sha256 <digest>`. The guard gives the same lines and names only an entry
+that matches the accepted supply. A stale entry is refused on its own line and is never
+named as the supply.
 
 Check 13 is a gross check. It does not prove the factor: a wrong factor of 2.5 for a true
 3-for-1 split can pass. It does not prove the notice or what was known at the close of `d`.
