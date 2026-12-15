@@ -319,7 +319,7 @@ def test_l5_report_registration_must_match_the_run(tmp_path, monkeypatch, capsys
         doc = true_build(*a, **kw)
         # Name another registration's hash. The report, the vintage entry and the ledger
         # receipt are all sealed over this same doc, so only the registration check catches it.
-        doc["registration"] = {"id": doc["registration"]["id"], "sha256": "sha256:" + "0" * 64}
+        doc["registration"] = {"id": doc["registration"]["id"], "sha256": "0" * 64}
         return doc
 
     monkeypatch.setattr(acc, "build_acceptance_report", wrong_registration)

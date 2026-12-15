@@ -231,6 +231,8 @@ check-12 confirmation file:
   `heading` and a `period`. The record must occur in the saved copy and name the field.
 - A correction file holds 2 quotations and a `replacement` value in cents. Prices are
   compared to the cent with 1 rule: half-up.
+  If the replacement equals the delivered value, use `confirm_reported_value` because
+  preview and snapshot refuse an unchanged correction with exit code 64.
 - A split-notice file holds `"field": "split_notice_date"` and
   `"notice": {"copy_sha256": ..., "heading": ..., "quoted": ..., "effective_quoted": ...}`.
   The heading and the quotation are checked as 1 passage: it must state exactly 1 date,

@@ -122,6 +122,18 @@ def to_cent(value: Decimal) -> Decimal:
     the active decimal context."""
     from decimal import ROUND_HALF_UP
     return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def parse_report_price(text: str) -> Decimal:
+    """Keep the delivered scale within the 28 digits used by the quality checks."""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,18})?", text):
+        raise ValueError("invalid price form")
+    price = Decimal(text)
+    if price <= ZERO:
+        raise ValueError("expected a positive price")
+    return price
+
+
 _PRICE_FIELDS = ("open", "high", "low", "close", "volume")
 _FIELD_TERMS = {"open": ("open", "opening"), "high": ("high",), "low": ("low",),
                 "close": ("close", "closing"), "volume": ("volume",)}
@@ -1132,6 +1144,20 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
             continue
         if bar.low is None or bar.high is None or not (bar.low <= new_value <= bar.high):
             errors.append(f"resolution {rd}: the corrected value is outside the bar's low and high")
+            continue
+        delivered = getattr(bar, field)
+        if not delivered.is_finite():
+            errors.append(f"resolution {rd}: the delivered price must be finite")
+            continue
+        if delivered == new_value:
+            errors.append(f"resolution {rd}: the correction changes no value. Use confirm_reported_value")
+            continue
+        try:
+            if delivered.adjusted() > 9 or delivered.as_tuple().exponent < -18:
+                raise ValueError("price outside the report precision")
+            parse_report_price(format(delivered, "f"))
+        except ValueError:
+            errors.append(f"resolution {rd}: the delivered price does not fit the report price form")
             continue
         sources: list[dict] = []
         ok = True
