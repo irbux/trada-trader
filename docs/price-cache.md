@@ -263,8 +263,11 @@ The saved copy decides the form of the heading:
   - `heading` is `SERIES ADJUSTMENT`, 1 space, the memo number (such as `1234-56`) and 1
     line break. The heading states no date.
   - The UTF-8 bytes of `heading` + `quoted` are the first bytes of the saved copy.
-  - `quoted` starts with the notice date and states no other date, also not the same
-    date again. Then come 1 or 2 line breaks, the fund name with
+  - `quoted` starts with a valid notice date. This opening date is the only notice date.
+    H2 fails closed: after it, `quoted` holds no 4-digit year 19xx or 20xx and no digit
+    groups joined by `/`, `-` or `.` (such as `7/21`, `07.21` or `2008-07`). So it states
+    no other date, also not the same date again. "3 for 1" is allowed. The heading and H1
+    are not part of this rule. Then come 1 or 2 line breaks, the fund name with
     the symbol of the flagged fund in brackets, 1 line break and the split line. The split
     line holds the word `split`. The fund name and the split line hold no bracket and no
     other upper-case token, such as a second symbol.

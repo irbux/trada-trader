@@ -53,6 +53,7 @@ HEADING_ERROR = "the saved copy is a SERIES ADJUSTMENT memo and the recorded hea
 BYTES_ERROR = "the memo heading and the quotation are not the first bytes of the saved copy"
 DATE_ERROR = "the memo quotation does not start with 1 complete notice date"
 SUBJECT_ERROR = "the memo subject does not name the split of the flagged fund and no other fund"
+OTHER_DATE_ERROR = "the memo quotation states a year or a numeric date after its notice date"
 EFFECTIVE_ERROR = "the effective passage does not name the start of split-adjusted trading"
 ABSENT_ERROR = "the quoted first split-adjusted trading date is absent from the saved copy"
 
@@ -248,7 +249,7 @@ _LINE_6 = QUOTED + "\nEx-Distribution Date: 7/24/2008"
     (dict(copy=MEMO.replace(HEADING, "SERIES ADJUSTMENT\n", 1), heading="SERIES ADJUSTMENT\n"),
      HEADING_ERROR),
     (dict(copy=MEMO.replace(HEADING, HEADING.lower(), 1), heading=HEADING.lower()), HEADING_ERROR),
-    (dict(quoted=_LINE_6), DATE_ERROR),                                                    # T20
+    (dict(quoted=_LINE_6), OTHER_DATE_ERROR),                                              # T20
 ], ids=["t12-lines-1-to-5", "t13-notice-word", "t13-byte-order-mark", "t14-date-heading",
         "t15-two-funds", "t16-other-fund", "t16-second-symbol", "t16-date-only", "t16-cut-split-line",
         "t17-crlf-quote", "t17-crlf-copy", "t17-byte-order-mark", "t19-empty-line", "t19-no-number",
@@ -766,7 +767,7 @@ _REPEATED = QUOTED + " July 21, 2008"
 
 
 def test_h2_refuses_a_second_date_token_in_the_quotation(tmp_path, monkeypatch):
-    _refused_everywhere(tmp_path, monkeypatch, DATE_ERROR,
+    _refused_everywhere(tmp_path, monkeypatch, OTHER_DATE_ERROR,
                         copy=MEMO.replace(QUOTED, _REPEATED), quoted=_REPEATED)
 
 
@@ -838,3 +839,26 @@ def test_h2_takes_the_notice_date_only_from_the_opening_token(tmp_path, monkeypa
     quoted = QUOTED.replace("July 21, 2008", "June 31, 2008") + later
     _refused_everywhere(tmp_path, monkeypatch, DATE_ERROR,
                         copy=MEMO.replace(QUOTED, quoted), quoted=quoted)
+
+
+@pytest.mark.parametrize("later", [" 21 July 2008", " 07.21.2008", " July 21st, 2008"],
+                         ids=["day-month-year", "dotted-date", "ordinal-date"])
+def test_h2_refuses_a_year_or_a_numeric_date_after_the_notice_date(tmp_path, monkeypatch, later):
+    """H2 fails closed: after the opening notice date, the quotation states no year 19xx
+    or 20xx and no digit groups joined by "/", "-" or "."."""
+    quoted = QUOTED + later
+    _refused_everywhere(tmp_path, monkeypatch, OTHER_DATE_ERROR,
+                        copy=MEMO.replace(QUOTED, quoted), quoted=quoted)
+
+
+@pytest.mark.parametrize("text,refused", [
+    ("\n\nExample Emerging Markets Fund (EEM)\n3 for 1 Stock Split", False),
+    ("\n\nFund 2008 (EEM)\n3 for 1 Stock Split", True),
+    ("\n\nFund (EEM)\n3 for 1 Stock Split 7/21", True),
+    ("\n\nFund (EEM)\n3 for 1 Stock Split 2008-07", True),
+    ("\n\nFund (EEM)\n3 for 1 Stock Split 07.21", True),
+    ("\n\nFund (EEM)\n3 for 1 Stock Split 1999", True),
+    ("\n\nFund (EEM)\n3 for 1 Stock Split 2100", False),
+])
+def test_h2_other_date_rule(text, refused):
+    assert (quality._MEMO_OTHER_DATE.search(text) is not None) is refused

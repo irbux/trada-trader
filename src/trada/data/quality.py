@@ -820,6 +820,9 @@ _MEMO_HEADING_ERROR = ("the saved copy is a SERIES ADJUSTMENT memo and the recor
 _MEMO_BYTES_ERROR = "the memo heading and the quotation are not the first bytes of the saved copy"
 _MEMO_DATE_ERROR = "the memo quotation does not start with 1 complete notice date"
 _MEMO_SUBJECT_ERROR = "the memo subject does not name the split of the flagged fund and no other fund"
+# A 4-digit year 19xx or 20xx, or 2 digit groups joined by "/", "-" or ".".
+_MEMO_OTHER_DATE = re.compile(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])|[0-9][/.-][0-9]")
+_MEMO_OTHER_DATE_ERROR = "the memo quotation states a year or a numeric date after its notice date"
 
 
 def is_memo_copy(text: str) -> bool:
@@ -839,12 +842,17 @@ def _check_memo_notice(heading: str, quoted: str, copy: SavedCopy, symbol: str) 
         raise CorrectionError(_MEMO_BYTES_ERROR) from exc
     if not copy.raw.startswith(prefix):
         raise CorrectionError(_MEMO_BYTES_ERROR)
-    # The whole quotation states exactly 1 date token, at character 0, and its only valid
-    # calendar date is that token: an impossible opening date cannot borrow a later date.
+    # The quotation opens with 1 valid date token, the notice date.
     token = _EFFECTIVE_DATE.match(quoted)
+    if _date_matches(heading) or token is None or len(_date_matches(token.group())) != 1:
+        raise CorrectionError(_MEMO_DATE_ERROR)
+    # Fail closed: after the notice date, no year and no numeric date of any form.
+    if _MEMO_OTHER_DATE.search(quoted[token.end():]):
+        raise CorrectionError(_MEMO_OTHER_DATE_ERROR)
+    # The whole quotation states exactly 1 date token, and its only valid calendar date
+    # is that token: an impossible opening date cannot borrow a later date.
     dates = _date_matches(quoted)
-    if (_date_matches(heading) or token is None or len(dates) != 1
-            or dates[0][:2] != token.span() or len(_EFFECTIVE_DATE.findall(quoted)) != 1):
+    if len(dates) != 1 or dates[0][:2] != token.span() or len(_EFFECTIVE_DATE.findall(quoted)) != 1:
         raise CorrectionError(_MEMO_DATE_ERROR)
     subject = re.fullmatch(r"(?:\r?\n){1,2}([^()\r\n]+)\(([^()\r\n]+)\)\r?\n([^()\r\n]+)",
                            quoted[token.end():])
