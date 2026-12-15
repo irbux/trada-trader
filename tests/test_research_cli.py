@@ -230,6 +230,7 @@ def _complete_scenario(tmp_path):
                   "vintage": 1, "snapshot_digest": snap_digest,
                   "registration": {"id": p.id, "sha256": p.sha256},
                   "vendor_hosts": ["eodhd.com"],
+                  "supplies": [], "corrections": [],
                   "visible_issues": [], "visible_count": 0}
     (snap / "report.json").write_text(canonical_dumps(acceptance), encoding="utf-8")
     acc_digest = hash_canonical(acceptance)
