@@ -797,29 +797,37 @@ _SME_RATIOS = ((1, 3), (4, 3), (1, 7), (2, 3), (1, 10), (5, 4), (3, 1), (2, 1), 
 def test_check_13_passes_each_case_of_the_sme_equality_grid():
     """The SME grid of PR #14 round 1: for each ratio new/old, close[d] = new x k / 2 and
     open[e] = old x k / 2 x m, with k from 1 to 100 and m 0.8 or 1.2. Each case is an
-    exact deviation of 0.20, so check 13 refuses none of the 1800 cases. The bars are
-    regular and the second source has the same open and close."""
-    th = replace(quality.QualityThresholds(*(D(0),) * 8), return_flag=D("0.20"),
-                 split_factor_min=D("0.01"), split_factor_max=D(100), equal_closes_flag=5)
-    refused = []
+    exact deviation of 0.20, so check 13 refuses none of the 1800 cases. Each case is a
+    valid history: a notice dated before d, a split-neutral close[e] = old x k / 2, equal
+    adjusted references and a second source with the same open and close. So the whole
+    report has 0 issues."""
+    from tests.support.bt002 import PREREG
+    from trada.prereg import load_registration
+    th = load_registration(PREREG / "base-trend-002.toml").quality
+    assert th.return_flag == D("0.20")
+    failed = []
     cases = 0
     for new, old in _SME_RATIOS:
         for k in range(1, 101):
             for m in (D("0.8"), D("1.2")):
                 close_d = D(new) * k / 2
-                open_e = D(old) * k / 2 * m
-                bars = (Bar(DAY_D, "regular", close_d, close_d, close_d, close_d, D(1000), close_d),
-                        Bar(E, "regular", open_e, open_e, open_e, open_e, D(1000), open_e))
-                history = _history(bars, [Split("EEM", E, D(new), D(old))])
+                close_e = D(old) * k / 2
+                open_e = close_e * m
+                high, low = max(open_e, close_e), min(open_e, close_e)
+                bars = (Bar(DAY_D, "regular", close_d, close_d, close_d, close_d, D(1000), close_e),
+                        Bar(E, "regular", open_e, high, low, close_e, D(1000), close_e))
+                split = Split("EEM", E, D(new), D(old), announced_on=date(2008, 7, 21),
+                              evidence_kind="date_only")
+                history = _history(bars, [split])
                 second = {"EEM": {b.day: (b.open, b.close) for b in bars}}
                 report = quality.run_quality_checks(
                     history, th, required_start=DAY_D, required_end=E, required_symbols=("EEM",),
                     notice_check=True, second_source=second, gross_error_limit_bps=D(100))
                 cases += 1
-                assert not [i for i in report.issues if i.check == 12]
-                refused += [(new, old, k, m) for i in report.issues if i.check == 13]
+                if report.issues or not report.field_definitions_ok:
+                    failed.append((new, old, k, m, [(i.check, i.detail) for i in report.issues]))
     assert cases == 1800
-    assert refused == []
+    assert failed == []
 
 
 # --- PR #14 review round 2 ----------------------------------------------------------------
