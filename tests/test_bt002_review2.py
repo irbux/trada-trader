@@ -84,9 +84,12 @@ class _FiveSplitsSource(Bt2Source):
         return (), splits
 
 
-def _five_env(tmp_path, monkeypatch):
+def _five_env(tmp_path, monkeypatch, *, source=_FiveSplitsSource, notices=tuple(SPLITS), others=()):
+    """The five-split fixture. ``source`` makes the vendor source from the registration.
+    ``notices`` are the splits with no notice date (check 11). ``others`` lists the
+    (check, symbol, day) of each other issue that a variant expects; the default is none."""
     repo, research, p = bt2_repo(tmp_path, monkeypatch)
-    src = _FiveSplitsSource(p)
+    src = source(p)
     second = write_kibot(research, src, p)
     monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(research, p, second)))
     env = Env(repo, research, p, src, monkeypatch)
@@ -95,9 +98,10 @@ def _five_env(tmp_path, monkeypatch):
     res = env.result()
     issues = {(i.symbol, i.day): i for i in res["report"].issues
               if i.check == 11 and i.detail.startswith("split not known")}
-    assert set(issues) == set(SPLITS), [(i.check, i.symbol, i.day, i.detail) for i in res["report"].issues]
-    others = [i for i in res["report"].issues if i.check != 11]
-    assert not others, [(i.check, i.symbol, i.day, i.detail) for i in others]
+    assert set(issues) == set(notices), [(i.check, i.symbol, i.day, i.detail) for i in res["report"].issues]
+    found = [i for i in res["report"].issues if i.check != 11]
+    assert sorted((i.check, i.symbol, i.day) for i in found) == sorted(others), \
+        [(i.check, i.symbol, i.day, i.detail) for i in found]
     splits = {(s.symbol, s.ex_date): s for sym in res["history"].splits for s in res["history"].splits[sym]}
     return env, issues, splits
 
