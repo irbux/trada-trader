@@ -388,12 +388,13 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         result["fixed_close_outcome"] = (
             "as_delivered" if delivered_bar is not None and delivered_bar.close == acceptance["fixed_close_usd"]
             else "after_correct_fact")
-    # A check-13 refusal names the split and the entry that supplied its notice (owner
-    # decision 6(b) of trada-0014).
+    # A check-13 refusal names the split and the applied supply of its notice (owner
+    # decision 6(b) of trada-0014). A stale entry is refused above and is never named here.
     resolutions_file = registration_paths(prereg_dir, prereg.id).resolutions.name
+    applied_supplies = tuple(v[0] for v in supplies)
     for issue in unresolved:
         if issue.check == CHECK_SPLIT_RATIO:
-            result["messages"].extend(split_ratio_lines(issue, tuple(resolutions), resolutions_file))
+            result["messages"].extend(split_ratio_lines(issue, applied_supplies, resolutions_file))
     if not report.field_definitions_ok or unresolved:
         result["messages"].append(f"acceptance: {len(unresolved)} unresolved visible issue(s)")
         result["blocking"] = unresolved

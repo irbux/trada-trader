@@ -880,12 +880,15 @@ def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolut
         supplies: dict[str, _LegacySupply] = {s.record_digest: s for s in reported_supplies}
         corrections: dict[str, _LegacyCorrection] = {c.record_digest: c for c in reported_corrections}
         corrected_bars: list[tuple[str, date, str]] = []
+        applied_supplies: list[Resolution] = []
         for res in resolutions:
             if res.kind == "supply_missing_fact":
                 supply = supplies.pop(res.record_digest, None)
                 if (supply is None or supply.replacement_digest != res.replacement_digest
                         or (isinstance(supply, ReportSupply) and supply.entry_digest != entry_digest(res))):
                     errors.append(f"resolution {res.record_digest}: supply_missing_fact was not applied at acceptance")
+                else:
+                    applied_supplies.append(res)
             elif res.kind == "correct_fact":
                 correction = corrections.pop(res.record_digest, None)
                 if (correction is None or correction.replacement_digest != res.replacement_digest
@@ -900,10 +903,10 @@ def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolut
         for digest in corrections:
             errors.append(f"correction {digest}: no committed correct_fact entry")
         unresolved = confirmed_correction_issues(report.unresolved(verified), corrected_bars)
-        # A check-13 issue gives the split line and the line of its supply, if any.
+        # A check-13 issue gives the split line and the line of its accepted supply, if any.
         for issue in unresolved:
             if issue.check == CHECK_SPLIT_RATIO:
-                errors.extend(split_ratio_lines(issue, resolutions, resolutions_file))
+                errors.extend(split_ratio_lines(issue, tuple(applied_supplies), resolutions_file))
         others = [i for i in unresolved if i.check != CHECK_SPLIT_RATIO]
         if not report.field_definitions_ok or others:
             errors.append(f"data quality: {[i.detail for i in others]}")

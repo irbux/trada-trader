@@ -1366,7 +1366,7 @@ class QualityIssue:
     is_flag: bool
     record_digest: str
     # The flagged observation's inputs; a dividend confirmation binds to them (S5).
-    inputs: Mapping[str, str] | None = None
+    inputs: Mapping[str, object] | None = None
 
     def to_data(self) -> dict[str, object]:
         return {"check": self.check, "symbol": self.symbol,
@@ -1760,10 +1760,11 @@ def _positive_price(value: Decimal | None) -> bool:
 def check_split_ratio(history: History, symbol: str, return_flag: Decimal, *,
                       cutoff: date) -> list[QualityIssue]:
     """Check 13: a gross price check of each split of ``symbol`` on or before the cutoff.
-    ``F x open[e] / close[d]`` must be within ``return_flag`` of 1, where e is the ex-date
-    and d the session before. It proves no factor and no notice. It reads only the raw open
-    of e and the raw close of d."""
-    from decimal import localcontext
+    ``F x open[e] / close[d]`` must be within ``return_flag`` of 1, where e is the ex-date,
+    d the session before and F = new / old. The check compares exact products, with no
+    division: ``abs(new x open - old x close) > return_flag x old x close`` refuses. It
+    proves no factor and no notice. It reads only the raw open of e and the raw close of d."""
+    from fractions import Fraction
     from trada.data.cache import events_to_rows
     calendar = history.calendar
     splits = history.splits.get(symbol, ())
@@ -1784,32 +1785,35 @@ def check_split_ratio(history: History, symbol: str, return_flag: Decimal, *,
                 or not _positive_price(bar_e.open)):
             issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_NO_PRICE, is_flag=False, inputs=inputs))
             continue
-        with localcontext() as ctx:
-            ctx.prec = 80
-            dev = abs(split.factor * bar_e.open / bar_d.close - ONE)
-        if dev > return_flag:
+        # Exact rational values of the parsed decimal strings: no float and no rounding.
+        new, old = Fraction(split.new), Fraction(split.old)
+        open_e, close_d, limit = Fraction(bar_e.open), Fraction(bar_d.close), Fraction(return_flag)
+        if abs(new * open_e - old * close_d) > limit * old * close_d:
             issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_RATIO, is_flag=False, inputs=inputs))
     return issues
 
 
-def _original_split_row(row: Mapping[str, str]) -> dict[str, str]:
+def _original_split_row(row: Mapping[str, object]) -> dict[str, object]:
     return {**row, "announced_on": "", "announcement_evidence_kind": "", "announcement_time": ""}
 
 
-def split_ratio_lines(issue: QualityIssue, resolutions: tuple[Resolution, ...],
+def split_ratio_lines(issue: QualityIssue, supplies: tuple[Resolution, ...],
                       resolutions_file: str) -> list[str]:
     """The refusal lines of a check-13 issue: 1 line for the split, and 1 line for each
-    committed ``supply_missing_fact`` entry that completed the notice of this split. The
-    entry is found by the check-11 digest of the original row with the symbol, and its
-    replacement digest is the digest of the completed row. No price is printed."""
+    applied ``supply_missing_fact`` entry in ``supplies`` that completed the notice of this
+    split. The caller passes only applied supplies, never a stale entry. The entry is found
+    by the check-11 digest of the original row with the symbol, and its replacement digest
+    is the digest of the completed row. No price is printed."""
     from trada.data.cache import event_content_digest
     lines = [f"split {issue.symbol} {issue.day.isoformat() if issue.day else '-'}: "
              f"{_SPLIT_RATIO_MESSAGES[issue.detail]}"]
-    row = (issue.inputs or {})["event"]
+    row = (issue.inputs or {}).get("event")
+    if not isinstance(row, Mapping):
+        raise ValueError(f"check-13 issue {issue.record_digest} has no event row")
     record = _issue(11, issue.symbol, issue.day, "split not known before the open of its ex-date",
                     is_flag=False, inputs={"event": _original_split_row(row)}).record_digest
     completed = event_content_digest([row])
-    for res in resolutions:
+    for res in supplies:
         if (res.kind == "supply_missing_fact" and res.record_digest == record
                 and res.replacement_digest == completed):
             shas = re.findall(r"sha256:([0-9a-f]{64})", res.independent_source)
