@@ -362,7 +362,8 @@ class _Field:
     path: str
 
     def invalid(self) -> _MalformedReport:
-        return _MalformedReport(f"invalid acceptance report field {self.path}")
+        safe_path = ascii(self.path)[1:-1]
+        return _MalformedReport(f"invalid acceptance report field {safe_path}")
 
     def keys(self) -> frozenset[str]:
         if not isinstance(self.value, dict):
@@ -864,23 +865,39 @@ def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolut
                                                      source_url_validator=source_url_validator)
         errors.extend(conf_errors)
         from trada.data.quality import entry_digest
-        supplies = {s.record_digest: s for s in accepted.supplies} if accepted else {}
-        corrections = {c.record_digest: c for c in accepted.corrections} if accepted else {}
+        reported_supplies = accepted.supplies if accepted else ()
+        reported_corrections = accepted.corrections if accepted else ()
         if isinstance(accepted, _Schema3Report):
             errors.extend(_visible_errors(accepted, report.issues))
+            if len({s.entry_digest for s in accepted.supplies}) != len(accepted.supplies):
+                return errors + ["duplicate supply entry_digest"]
+        if len({s.record_digest for s in reported_supplies}) != len(reported_supplies):
+            return errors + ["duplicate supply record_digest"]
+        if len({c.record_digest for c in reported_corrections}) != len(reported_corrections):
+            return errors + ["duplicate correction record_digest"]
+
+        supplies: dict[str, _LegacySupply] = {s.record_digest: s for s in reported_supplies}
+        corrections: dict[str, _LegacyCorrection] = {c.record_digest: c for c in reported_corrections}
+        corrected_bars: list[tuple[str, date, str]] = []
         for res in resolutions:
             if res.kind == "supply_missing_fact":
-                supply = supplies.get(res.record_digest)
+                supply = supplies.pop(res.record_digest, None)
                 if (supply is None or supply.replacement_digest != res.replacement_digest
                         or (isinstance(supply, ReportSupply) and supply.entry_digest != entry_digest(res))):
                     errors.append(f"resolution {res.record_digest}: supply_missing_fact was not applied at acceptance")
             elif res.kind == "correct_fact":
-                correction = corrections.get(res.record_digest)
+                correction = corrections.pop(res.record_digest, None)
                 if (correction is None or correction.replacement_digest != res.replacement_digest
                         or (isinstance(correction, ReportCorrection) and
-                            (correction.entry_digest != entry_digest(res) or correction.field != res.field))):
+                            (correction.entry_digest != entry_digest(res) or correction.field != res.field
+                             or correction.symbol != res.symbol or correction.day.isoformat() != res.session))):
                     errors.append(f"resolution {res.record_digest}: correct_fact was not applied at acceptance")
-        corrected_bars = [(c.symbol, c.day, c.field) for c in corrections.values()]
+                else:
+                    corrected_bars.append((correction.symbol, correction.day, correction.field))
+        for digest in supplies:
+            errors.append(f"supply {digest}: no committed supply_missing_fact entry")
+        for digest in corrections:
+            errors.append(f"correction {digest}: no committed correct_fact entry")
         unresolved = confirmed_correction_issues(report.unresolved(verified), corrected_bars)
         if not report.field_definitions_ok or unresolved:
             errors.append(f"data quality: {[i.detail for i in unresolved]}")
