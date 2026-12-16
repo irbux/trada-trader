@@ -20,12 +20,12 @@ import json
 import re
 from dataclasses import dataclass, replace
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NewType
+from typing import Any, NewType, TypeGuard
 
 from trada.canonical import hash_canonical, sha256_hex
 from trada.config import Limits, SizingConfig
@@ -619,11 +619,12 @@ def read_bound_bars(data: object) -> tuple[BoundBar, ...]:
 def _schema8_report_errors(doc: _Schema3Report, prereg: Prereg, vintage: Vintage, manifest: Mapping[str, object],
                            history: History, resolutions: tuple[Resolution, ...],
                            bound_bars: tuple[BoundBar, ...]) -> list[str]:
-    """The guard checks for a schema-8 report (draft 1.5, guard checks 1 to 8, and the
-    criteria 7 to 10 of draft section 7). The guard does not read the second-source files
-    and does not run check 12 again: it reconciles the accepted report with the snapshot
-    and the committed resolutions. An incomplete report fails, also when its digest equals
-    the vintage entry."""
+    """Check a schema-8 acceptance report against the snapshot, resolutions, and bound bars.
+
+    The guard reads no second-source file. It repeats check 12 on the bound bars from the
+    ``vintage_accepted`` ledger record (G2 to G7) and reconciles the report with the
+    snapshot and committed resolutions. An incomplete report fails, also when its digest
+    equals the vintage entry."""
     from trada.data.quality import check_fixed_close, entry_digest
     errors: list[str] = []
     if doc.schema != "trada/acceptance/3" or doc.passing is not True:
@@ -1061,59 +1062,99 @@ def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Pat
             ok, detail = verify_records(records)
             if not ok:
                 errors.append(f"the ledger chain is broken: {detail}")
-            if not records or records[0]["type"] != "genesis":
+            first = records[0] if records else None
+            if not isinstance(first, Mapping) or first.get("type") != "genesis":
                 errors.append("the ledger has no genesis record")
             else:
-                g = records[0]["data"]
-                if g.get("registration") != prereg.id or g.get("registration_sha256") != prereg.sha256:
+                g = first.get("data")
+                if (not isinstance(g, Mapping) or g.get("registration") != prereg.id
+                        or g.get("registration_sha256") != prereg.sha256):
                     errors.append("the ledger identity does not match the registration")
         except Exception as exc:
             errors.append(f"the ledger check failed: {exc}")
     return errors, prereg
 
 
-def _check_vintage_receipt(ledger_records: list[dict[str, Any]] | None,
+def _is_positive_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _check_vintage_receipt(ledger_records: Sequence[object] | None,
                            ledger_identity: str | None, vintage: Vintage,
-                           errors: list[str]) -> Mapping[str, Any] | None:
-    """Verify the ledger identity and select the unique ``vintage_accepted`` receipt (G1)."""
+                           errors: list[str]) -> Mapping[str, object] | None:
+    """Verify the ledger identity, validate receipt and run_started records, and select the
+    unique ``vintage_accepted`` receipt (G1)."""
     if ledger_records is None:
         return None
     if ledger_identity != vintage.ledger_identity:
         errors.append("the ledger identity differs from the vintage entry")
-    accepted_numbers = [
-        r["data"]["number"] for r in ledger_records
-        if isinstance(r, dict) and r.get("type") == "vintage_accepted"
-        and isinstance(r.get("data"), dict) and type(r["data"].get("number")) is int
-    ]
+
+    accepted_numbers: list[int] = []
+    seen_numbers: set[int] = set()
+    duplicate_numbers: set[int] = set()
+    receipts: list[tuple[int, Mapping[str, object], Mapping[str, object]]] = []
+    start_records: list[tuple[int, int]] = []
+    malformed_receipt = False
+    malformed_start = False
+
+    for record in ledger_records:
+        if not isinstance(record, Mapping):
+            continue
+        rec_type = record.get("type")
+        if rec_type == "vintage_accepted":
+            seq = record.get("seq")
+            data = record.get("data")
+            if not _is_positive_int(seq) or not isinstance(data, Mapping):
+                malformed_receipt = True
+                continue
+            number = data.get("number")
+            if not _is_positive_int(number):
+                malformed_receipt = True
+                continue
+            accepted_numbers.append(number)
+            if number in seen_numbers:
+                duplicate_numbers.add(number)
+            seen_numbers.add(number)
+            if number == vintage.number:
+                receipts.append((seq, record, data))
+        elif rec_type == "run_started":
+            seq = record.get("seq")
+            data = record.get("data")
+            if not _is_positive_int(seq) or not isinstance(data, Mapping):
+                malformed_start = True
+                continue
+            identity = data.get("identity")
+            if not isinstance(identity, Mapping):
+                malformed_start = True
+                continue
+            start_vintage = identity.get("vintage")
+            if not _is_positive_int(start_vintage):
+                malformed_start = True
+                continue
+            start_records.append((start_vintage, seq))
+
+    if malformed_receipt:
+        errors.append("the ledger has a malformed vintage_accepted record")
+    if malformed_start:
+        errors.append("the ledger has a malformed run_started identity")
     if accepted_numbers and max(accepted_numbers) != vintage.number:
         errors.append("the committed newest vintage differs from the newest accepted receipt")
-    receipts = [
-        r for r in ledger_records
-        if isinstance(r, dict) and r.get("type") == "vintage_accepted"
-        and isinstance(r.get("data"), dict) and r["data"].get("number") == vintage.number
-    ]
+    if duplicate_numbers - {vintage.number}:
+        errors.append("the ledger has duplicate vintage_accepted records")
     if not receipts:
         errors.append("the ledger has no vintage_accepted record for this vintage")
         return None
     if len(receipts) > 1:
         errors.append("the ledger has more than 1 vintage_accepted record for this vintage")
         return None
-    receipt = receipts[0]
-    data = receipt["data"]
+    receipt_seq, receipt, data = receipts[0]
     if (data.get("snapshot_digest") != vintage.snapshot_digest
             or data.get("acceptance_report_digest") != vintage.acceptance_report_digest
             or data.get("scope") != vintage.scope):
         errors.append("the vintage_accepted receipt does not match the vintage snapshot, report and scope")
     # T62: each run starts after the acceptance of its OWN vintage.
-    own_starts = [
-        r["seq"] for r in ledger_records
-        if isinstance(r, dict) and r.get("type") == "run_started"
-        and isinstance(r.get("data"), dict)
-        and isinstance(r["data"].get("identity"), dict)
-        and r["data"]["identity"].get("vintage") == vintage.number
-        and type(r.get("seq")) is int
-    ]
-    if own_starts and type(receipt.get("seq")) is int and min(own_starts) <= receipt["seq"]:
+    own_starts = [seq for start_vintage, seq in start_records if start_vintage == vintage.number]
+    if own_starts and min(own_starts) <= receipt_seq:
         errors.append("a run_started precedes its own vintage_accepted record (T62)")
     return receipt
 
@@ -1182,7 +1223,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
         errors.append(str(exc))
 
     # 5a. Read and verify the ledger chain once before step 6 (G1).
-    ledger_records: list[dict[str, Any]] | None = None
+    ledger_records: Sequence[object] | None = None
     ledger_identity: str | None = None
     try:
         from trada.canonical import CanonicalError
@@ -1195,12 +1236,13 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
             errors.append(f"the ledger chain is broken: {detail}")
         if ledger_records:
             first = ledger_records[0]
-            if isinstance(first, dict):
-                ledger_identity = first.get("hash") if isinstance(first.get("hash"), str) else None
+            if isinstance(first, Mapping):
+                raw_hash = first.get("hash")
+                ledger_identity = raw_hash if isinstance(raw_hash, str) else None
                 # L-5: the ledger genesis must name the approved registration used for the run.
                 if first.get("type") == "genesis":
                     g = first.get("data")
-                    if (not isinstance(g, dict) or g.get("registration_sha256") != prereg.sha256
+                    if (not isinstance(g, Mapping) or g.get("registration_sha256") != prereg.sha256
                             or g.get("registration") != prereg.id):
                         errors.append("the ledger genesis names a different registration")
     except CanonicalError:

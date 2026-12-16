@@ -10,10 +10,31 @@ The report holds detail only for sessions up to 2011-02-01; it prints no price o
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from trada.canonical import decimal_str, hash_canonical
 from trada_fetch.source import adapter_hosts
+
+if TYPE_CHECKING:
+    from datetime import date
+    from decimal import Decimal
+    from trada.data.bars import Bar, History
+    from trada.data.quality import QualityReport
+    from trada.prereg import Resolution
+    from trada_fetch.second_source import SecondSourceInput
+
+VerifiedCorrection: TypeAlias = tuple[
+    "Resolution",
+    str,
+    "date",
+    "Bar",
+    "Decimal",
+    "Decimal",
+    tuple[dict[str, str], ...],
+    str,
+    tuple[str, ...],
+]
 
 ACCEPTANCE_SCHEMA = "trada/acceptance/2"
 # A schema-8 registration gets schema 3: no close_form, and the blocks fixed_close,
@@ -144,7 +165,12 @@ def second_source_block(prereg, *, raw_report, second_source, confirmations: tup
     }
 
 
-def bound_bars(raw_report, corrections: tuple, delivered_history, second_source) -> list[dict[str, Any]]:
+def bound_bars(
+    raw_report: QualityReport,
+    corrections: Sequence[VerifiedCorrection],
+    delivered_history: History,
+    second_source: SecondSourceInput,
+) -> list[dict[str, object]]:
     """Build the ``bound_bars`` rows for a schema-8 ``vintage_accepted`` ledger record.
 
     One row per bar with a raw check-12 finding or a correction, ordered by symbol then
@@ -153,11 +179,13 @@ def bound_bars(raw_report, corrections: tuple, delivered_history, second_source)
     from trada.data.cache import bar_content_digest, bar_to_row
     from trada.data.quality import CHECK_SECOND_SOURCE
 
-    keys = {(i.symbol, i.day) for i in raw_report.issues
-            if i.check == CHECK_SECOND_SOURCE and i.day is not None}
-    for item in corrections:
-        keys.add((item[1], item[2]))
-    rows: list[dict[str, Any]] = []
+    keys: set[tuple[str, date]] = {
+        (i.symbol, i.day) for i in raw_report.issues
+        if i.check == CHECK_SECOND_SOURCE and i.day is not None
+    }
+    for _res, symbol, day, _corrected, _old, _new, _sources, _field, _joined in corrections:
+        keys.add((symbol, day))
+    rows: list[dict[str, object]] = []
     for symbol, day in sorted(keys):
         bar = delivered_history.bar_on(symbol, day)
         if bar is None:

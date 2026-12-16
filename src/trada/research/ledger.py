@@ -34,24 +34,31 @@ class LedgerError(Exception):
     """The ledger cannot be appended to or read."""
 
 
-def verify_records(records: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+def verify_records(records: Sequence[object]) -> tuple[bool, str]:
     if not records:
         return False, "the ledger is empty (no genesis record)"
-    if not isinstance(records[0], Mapping) or records[0].get("type") != "genesis":
+    first = records[0]
+    if not isinstance(first, Mapping) or first.get("type") != "genesis":
         return False, "the first ledger record is not genesis"
     prev_hash = GENESIS_HASH
     prev_seq = 0
     for record in records:
         if not isinstance(record, Mapping) or set(record) != ENVELOPE_FIELDS:
-            seq = record.get("seq") if isinstance(record, Mapping) else None
-            return False, f"seq {seq}: wrong envelope"
-        if record["hash"] != record_hash(record):
-            return False, f"seq {record['seq']}: hash mismatch"
-        if record["prev_hash"] != prev_hash:
-            return False, f"seq {record['seq']}: broken chain"
-        if record["seq"] != prev_seq + 1:
-            return False, f"seq {record['seq']}: wrong sequence"
-        prev_hash, prev_seq = record["hash"], record["seq"]
+            raw_seq = record.get("seq") if isinstance(record, Mapping) else None
+            seq_label = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
+            return False, f"seq {seq_label}: wrong envelope"
+        seq = record["seq"]
+        rec_hash = record["hash"]
+        rec_prev = record["prev_hash"]
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            return False, "wrong sequence"
+        if not isinstance(rec_hash, str) or rec_hash != record_hash(record):
+            return False, f"seq {seq}: hash mismatch"
+        if not isinstance(rec_prev, str) or rec_prev != prev_hash:
+            return False, f"seq {seq}: broken chain"
+        if seq != prev_seq + 1:
+            return False, f"seq {seq}: wrong sequence"
+        prev_hash, prev_seq = rec_hash, seq
     return True, ""
 
 
