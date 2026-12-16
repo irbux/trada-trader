@@ -18,14 +18,114 @@ The simplified data path (owner decision 2026-12-10):
 
 from __future__ import annotations
 
+import csv
+import io
 import os
+import re
 import shutil
+from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hosts
 
 SEAL_AFTER = date(2011, 2, 1)
+_BAR_PRICE_COLUMNS: frozenset[str] = frozenset({"open", "high", "low", "close", "vendor_adj_close"})
+_CSV_UNQUOTED_END = re.compile(r"[,\r\n]")
+
+
+def _oversized_column_in_record(
+    text: str, start: int, columns: tuple[str, ...], limit: int
+) -> str | None:
+    """Return the first column name in the CSV record at ``start`` whose parsed length
+    exceeds ``limit`` under Python's default ``excel`` dialect, or ``None``."""
+    n = len(text)
+    i = start
+    col = 0
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n":
+            return None
+        field_len = 0
+        if ch == '"':
+            i += 1
+            while True:
+                quote = text.find('"', i)
+                if quote == -1:
+                    field_len += n - i
+                    if field_len > limit:
+                        return columns[col] if col < len(columns) else None
+                    return None
+                field_len += quote - i
+                if field_len > limit:
+                    return columns[col] if col < len(columns) else None
+                if quote + 1 < n and text[quote + 1] == '"':
+                    field_len += 1
+                    if field_len > limit:
+                        return columns[col] if col < len(columns) else None
+                    i = quote + 2
+                else:
+                    i = quote + 1
+                    break
+        match = _CSV_UNQUOTED_END.search(text, i)
+        end = match.start() if match is not None else n
+        field_len += end - i
+        if field_len > limit:
+            return columns[col] if col < len(columns) else None
+        i = end
+        if i >= n or text[i] in "\r\n":
+            return None
+        col += 1
+        i += 1
+    return None
+
+
+def _find_oversized_bar_price(
+    gen_dir: Path, manifest_doc: Mapping[str, object]
+) -> tuple[str, str] | None:
+    """Return ``(symbol, column)`` when the first CSV error in ``manifest_doc`` is an
+    oversized bar price column, else ``None``. Keeps ``csv.field_size_limit()`` unchanged."""
+    from trada.data.cache import BAR_COLUMNS
+
+    files = manifest_doc.get("files")
+    if not isinstance(files, list):
+        return None
+    limit = csv.field_size_limit()
+    for entry in files:
+        if not isinstance(entry, Mapping):
+            return None
+        symbol = entry.get("symbol")
+        kind = entry.get("kind")
+        if not isinstance(symbol, str) or not isinstance(kind, str):
+            return None
+        path = gen_dir / kind / f"{symbol}.csv"
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        buf = io.StringIO(text, newline="")
+        reader = csv.reader(buf)
+        try:
+            header = next(reader, None)
+        except csv.Error:
+            return None
+        if kind == "bars" and tuple(header or ()) != BAR_COLUMNS:
+            return None
+        pos = buf.tell()
+        try:
+            while True:
+                next(reader)
+                pos = buf.tell()
+        except StopIteration:
+            continue
+        except csv.Error:
+            if kind != "bars":
+                return None
+            column = _oversized_column_in_record(text, pos, BAR_COLUMNS, limit)
+            if column in _BAR_PRICE_COLUMNS:
+                return symbol, column
+            return None
+    return None
 
 
 def _prerequisites(research: Path, prereg_dir: Path, registration_id: str,
@@ -162,7 +262,6 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
     from trada_fetch.second_source import (SecondSourceError, load_second_source,
                                            second_source_hosts)
     from trada_fetch.source_url import validate_source_url
-    import csv
     import json
     schema8 = prereg.schema == "trada/prereg/8"
     try:
@@ -193,8 +292,23 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
     try:
         reader = PinnedReader(cache, source_name, gen_id)
     except csv.Error:
-        return {"ok": False, "blocking": (),
-                "messages": [f"generation {gen_id}: a cached market file cannot be read"]}
+        if not schema8:
+            raise
+        oversized = _find_oversized_bar_price(
+            cache / "v1" / source_name / "generations" / gen_id,
+            manifest_doc,
+        )
+        if oversized is None:
+            raise
+        symbol, column = oversized
+        return {
+            "ok": False,
+            "blocking": (),
+            "messages": [
+                f"generation {gen_id} {symbol} {column}: "
+                "a cached vendor price exceeds the CSV field limit"
+            ],
+        }
     gen_digest = reader.manifest["generation_digest"]
     cutoff = SEAL_AFTER
     acceptance_dir = research / "acceptance"
