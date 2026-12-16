@@ -144,6 +144,38 @@ def second_source_block(prereg, *, raw_report, second_source, confirmations: tup
     }
 
 
+def bound_bars(raw_report, corrections: tuple, delivered_history, second_source) -> list[dict[str, Any]]:
+    """Build the ``bound_bars`` rows for a schema-8 ``vintage_accepted`` ledger record.
+
+    One row per bar with a raw check-12 finding or a correction, ordered by symbol then
+    session. Second-source prices are stored with ``decimal_str`` to preserve exact scale.
+    """
+    from trada.data.cache import bar_content_digest, bar_to_row
+    from trada.data.quality import CHECK_SECOND_SOURCE
+
+    keys = {(i.symbol, i.day) for i in raw_report.issues
+            if i.check == CHECK_SECOND_SOURCE and i.day is not None}
+    for item in corrections:
+        keys.add((item[1], item[2]))
+    rows: list[dict[str, Any]] = []
+    for symbol, day in sorted(keys):
+        bar = delivered_history.bar_on(symbol, day)
+        if bar is None:
+            raise ValueError(f"bound bar {symbol} {day.isoformat()} is missing from delivered history")
+        pair = second_source.rows.get(symbol, {}).get(day)
+        second_data: dict[str, str] | None = (
+            None if pair is None
+            else {"open": decimal_str(pair[0]), "close": decimal_str(pair[1])}
+        )
+        rows.append({
+            "symbol": symbol,
+            "session": day.isoformat(),
+            "delivered_bar_digest": bar_content_digest([bar_to_row(bar)]),
+            "second_source": second_data,
+        })
+    return rows
+
+
 def build_acceptance_report(report, *, snapshot_digest: str, generation_id: str,
                             prereg, build, evidence: dict, close_form: str | None,
                             confirmations: tuple, scope: str, vintage: int,
