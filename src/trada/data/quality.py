@@ -787,19 +787,98 @@ def clear_second_source_findings(unresolved, cleared, history):
     return tuple(out)
 
 
-def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
+@dataclass(frozen=True, slots=True)
+class SavedCopy:
+    """A saved copy as recorded: its bytes and their UTF-8 text. No line ending is
+    translated, so a CR LF copy keeps CR LF in the text."""
+    raw: bytes
+    text: str
+
+
+def read_saved_copy(acceptance_dir: str | Path, copy_sha: str) -> SavedCopy:
+    """Read a saved notice copy ``<copy_sha>.txt`` and verify its SHA-256 on the bytes
+    that were read. The evidence check reads and verifies the copy 1 time before this
+    second verified read. Each notice check uses the object of this second read."""
+    from trada.canonical import sha256_hex
+    raw = (Path(acceptance_dir) / f"{copy_sha}.txt").read_bytes()
+    if sha256_hex(raw) != copy_sha:
+        raise CorrectionError("the issuer saved copy is missing or its digest differs")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CorrectionError("the issuer saved copy is not UTF-8 text") from exc
+    return SavedCopy(raw, text)
+
+
+# A copy is an exchange memo when its first text, after a byte order mark and white space,
+# is SERIES ADJUSTMENT in any letter case. The detection is wide; H2 then is exact.
+_MEMO_COPY = re.compile(r"[\ufeff\s]*SERIES ADJUSTMENT", re.IGNORECASE)
+_MEMO_HEADING = re.compile(r"SERIES ADJUSTMENT [0-9]+(?:-[0-9]+)*\r?\n")
+_UPPER_TOKEN = re.compile(r"\b[A-Z]{2,}\b")
+_MEMO_HEADING_ERROR = ("the saved copy is a SERIES ADJUSTMENT memo and the recorded heading "
+                       "is not its numbered heading")
+_MEMO_BYTES_ERROR = "the memo heading and the quotation are not the first bytes of the saved copy"
+_MEMO_DATE_ERROR = "the memo quotation does not start with 1 complete notice date"
+_MEMO_SUBJECT_ERROR = "the memo subject does not name the split of the flagged fund and no other fund"
+# A 4-digit year 19xx or 20xx, or 2 digit groups joined by "/", "-" or ".".
+_MEMO_OTHER_DATE = re.compile(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])|[0-9][/.-][0-9]")
+_MEMO_OTHER_DATE_ERROR = "the memo quotation states a year or a numeric date after its notice date"
+
+
+def is_memo_copy(text: str) -> bool:
+    return _MEMO_COPY.match(text) is not None
+
+
+def _check_memo_notice(heading: str, quoted: str, copy: SavedCopy, symbol: str) -> None:
+    """Rule H2: the numbered heading and the quotation are the first bytes of the memo.
+    The quotation is the notice date, 1 or 2 line breaks, the fund name with the symbol of
+    the flagged fund in brackets, 1 line break and the split line. The split line ends at a
+    line break or at the end of the copy."""
+    if not _MEMO_HEADING.fullmatch(heading):
+        raise CorrectionError(_MEMO_HEADING_ERROR)
+    try:
+        prefix = (heading + quoted).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CorrectionError(_MEMO_BYTES_ERROR) from exc
+    if not copy.raw.startswith(prefix):
+        raise CorrectionError(_MEMO_BYTES_ERROR)
+    # The quotation opens with 1 valid date token, the notice date.
+    token = _EFFECTIVE_DATE.match(quoted)
+    if _date_matches(heading) or token is None or len(_date_matches(token.group())) != 1:
+        raise CorrectionError(_MEMO_DATE_ERROR)
+    # Fail closed: after the notice date, no year and no numeric date of any form.
+    if _MEMO_OTHER_DATE.search(quoted[token.end():]):
+        raise CorrectionError(_MEMO_OTHER_DATE_ERROR)
+    # The whole quotation states exactly 1 date token, and its only valid calendar date
+    # is that token: an impossible opening date cannot borrow a later date.
+    dates = _date_matches(quoted)
+    if len(dates) != 1 or dates[0][:2] != token.span() or len(_EFFECTIVE_DATE.findall(quoted)) != 1:
+        raise CorrectionError(_MEMO_DATE_ERROR)
+    subject = re.fullmatch(r"(?:\r?\n){1,2}([^()\r\n]+)\(([^()\r\n]+)\)\r?\n([^()\r\n]+)",
+                           quoted[token.end():])
+    rest = copy.raw[len(prefix):]
+    if (subject is None or subject.group(2) != symbol or "split" not in _words(subject.group(3))
+            or _UPPER_TOKEN.search(subject.group(1) + "\n" + subject.group(3))
+            or not (rest == b"" or rest.startswith((b"\n", b"\r\n")))):
+        raise CorrectionError(_MEMO_SUBJECT_ERROR)
+
+
+def _notice_quotation(res: "Resolution", acceptance_dir, copy: SavedCopy, copy_sha: str,
+                      symbol: str) -> str:
     """The split-notice passage of a schema-8 entry (draft 1.4, rule 10; item 28). The
     public entry holds no quotation: ``quotation_sha256`` binds a private file with the
     record digest of the entry and the notice quotation with the SHA-256 of its saved copy.
     The file records the heading that the copy puts directly before the quoted text.
 
+    The saved copy decides the form. An exchange memo copy must pass rule H2 for the
+    flagged ``symbol``. Each other copy uses rule H1: the heading names the notice.
+
     The heading and the quotation are checked together as 1 passage (PR #11 review round
     1, blocker 1; moved item a). A split of 1 sentence between the heading and the
     quotation cannot hide a second document or a second date: the caller requires that
-    the whole passage states exactly 1 date, the notice date. The passage must name the
-    notice, and it must name no other document (a prospectus) and no other event date (a
-    record date) on either side of the boundary. Return the passage."""
-    from pathlib import Path
+    the whole passage states exactly 1 date, the notice date. The passage must name no
+    other document (a prospectus) and no other event date (a record date) on either side
+    of the boundary. Return the passage."""
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
     if doc.get("field") != "split_notice_date":
         raise CorrectionError("the private quotation file does not name the field split_notice_date")
@@ -815,12 +894,14 @@ def _notice_quotation(res: "Resolution", acceptance_dir, copy_sha: str) -> str:
     if not isinstance(heading, str) or not heading.strip():
         raise CorrectionError("the notice quotation has no recorded heading")
     passage = heading + quoted
-    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_text("utf-8")
-    if passage not in text:
-        raise CorrectionError("the recorded heading is not directly before the quotation in the saved copy")
+    if is_memo_copy(copy.text):
+        _check_memo_notice(heading, quoted, copy, symbol)
+    else:
+        if passage not in copy.text:
+            raise CorrectionError("the recorded heading is not directly before the quotation in the saved copy")
+        if not any(w in _NOTICE_TERMS for w in _words(heading)):
+            raise CorrectionError("the recorded heading does not name a split notice")
     words = _words(passage)
-    if not any(w in _NOTICE_TERMS for w in _words(heading)):
-        raise CorrectionError("the recorded heading does not name a split notice")
     if any(w in _OTHER_DOCUMENT_TERMS for w in words):
         raise CorrectionError("the heading and the quotation name another document than the split notice")
     if any(w in _OTHER_EVENT_TERMS for w in words):
@@ -837,19 +918,30 @@ _MONTH = "(?:" + "|".join(_MONTH_NAMES) + ")"
 _DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
 _EFFECTIVE_DATE = re.compile(rf"(?:{_MONTH}{_GAP}{_DAY},?|{_DAY}{_GAP}{_MONTH}){_GAP}[0-9]{{4}}")
 _FULL_DATE_ERROR = "the effective passage must state exactly 1 full date with a 4-digit year"
+_WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_WEEKDAY = "(?:" + "|".join(_WEEKDAY_NAMES) + ")"
+# Rule E2: the exchange memo sentence that states the ex-date of the split. The whole
+# quotation must match it. Only the label is matched in any letter case.
+_EX_DATE_SENTENCE = re.compile(
+    rf"(?i:ex-date|ex-distribution{_GAP}date){_GAP}for{_GAP}the{_GAP}(?:stock{_GAP})?split{_GAP}"
+    rf"(?:is|will{_GAP}be){_GAP}(?:(?P<weekday>{_WEEKDAY}),{_GAP})?{_EFFECTIVE_DATE.pattern}\.")
 
 
-def _notice_effective_date(res: Resolution, acceptance_dir: str | Path, copy_sha: str, notice_date: date) -> date:
-    """Read one full trading date from the quotation. The caller checks the ex-date."""
+def _notice_effective_date(res: Resolution, acceptance_dir: str | Path, copy: SavedCopy,
+                           notice_date: date) -> date:
+    """Read one full effective date from the quotation: rule E1 (the start of
+    split-adjusted trading) or rule E2 (the ex-date sentence). The caller checks that it
+    equals the ex-date of the flagged split."""
     doc = load_quotation_file(acceptance_dir, res.quotation_sha256, finding_digest=res.record_digest)
     quoted = (doc.get("notice") or {}).get("effective_quoted")
     if not isinstance(quoted, str) or not quoted.strip():
         raise CorrectionError("the notice has no quoted first split-adjusted trading date")
-    text = (Path(acceptance_dir) / f"{copy_sha}.txt").read_bytes().decode("utf-8")
+    text = copy.text
     if quoted not in text:
         raise CorrectionError("the quoted first split-adjusted trading date is absent from the saved copy")
     words = _words(quoted)
-    if not all(t in words for t in _EFFECTIVE_TERMS):
+    sentence = _EX_DATE_SENTENCE.fullmatch(quoted)
+    if not all(t in words for t in _EFFECTIVE_TERMS) and sentence is None:
         raise CorrectionError("the effective passage does not name the start of split-adjusted trading")
     matches = list(_EFFECTIVE_DATE.finditer(quoted))
     if len(matches) != 1:
@@ -864,6 +956,11 @@ def _notice_effective_date(res: Resolution, acceptance_dir: str | Path, copy_sha
     if not _quotation_date_complete(quoted, text):
         raise CorrectionError("the first split-adjusted trading date is not complete at its position in the saved copy")
     effective = dates[0][2]
+    weekday = sentence.group("weekday") if sentence is not None else None
+    actual = _WEEKDAY_NAMES[effective.weekday()]
+    if weekday is not None and weekday != actual:
+        raise CorrectionError(f"the effective passage names {weekday}, but {effective.isoformat()} "
+                              f"is a {actual}")
     if effective <= notice_date:
         raise CorrectionError("the first split-adjusted trading date is not after the notice date")
     return effective
@@ -947,12 +1044,16 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
         except CorrectionError as exc:
             errors.append(f"resolution {res.record_digest}: {exc}")
             continue
-        copy = Path(acceptance_dir) / f"{info['sha256']}.txt"
-        text = copy.read_text("utf-8")
+        try:
+            copy = read_saved_copy(acceptance_dir, info["sha256"])
+        except CorrectionError as exc:
+            errors.append(f"resolution {res.record_digest}: {exc}")
+            continue
+        text = copy.text
         quoted = res.quoted
         if schema8:
             try:
-                quoted = _notice_quotation(res, acceptance_dir, info["sha256"])
+                quoted = _notice_quotation(res, acceptance_dir, copy, info["sha256"], issue.symbol)
             except CorrectionError as exc:
                 errors.append(f"resolution {res.record_digest}: {exc}")
                 continue
@@ -960,10 +1061,11 @@ def verify_supplied_notices(resolutions, report, history, acceptance_dir, *, cut
             errors.append(f"resolution {res.record_digest}: the quotation is absent from the saved copy")
             continue
         if schema8:
-            # Bind the notice to the split it describes: its first split-adjusted trading
-            # date must equal the flagged ex-date (PR #11 SME round 2, blocker 1).
+            # Bind the notice to the split it describes: the effective date that
+            # effective_quoted states must equal the ex-date of the flagged split. The
+            # earlier notice date (announced_on) is judged by check 11 on the completed row.
             try:
-                effective = _notice_effective_date(res, acceptance_dir, info["sha256"], announced_on)
+                effective = _notice_effective_date(res, acceptance_dir, copy, announced_on)
             except CorrectionError as exc:
                 errors.append(f"resolution {res.record_digest}: {exc}")
                 continue
@@ -1274,7 +1376,7 @@ class QualityIssue:
     is_flag: bool
     record_digest: str
     # The flagged observation's inputs; a dividend confirmation binds to them (S5).
-    inputs: Mapping[str, str] | None = None
+    inputs: Mapping[str, object] | None = None
 
     def to_data(self) -> dict[str, object]:
         return {"check": self.check, "symbol": self.symbol,
@@ -1646,6 +1748,90 @@ def check_fixed_close(history: History, symbol: str, session: date, value: Decim
     return None
 
 
+# --- check 13: the split ratio in prices ---------------------------------------------------
+
+CHECK_SPLIT_RATIO = 13
+SPLIT_SEVERAL = "several splits on the ex-date"
+SPLIT_NO_PRICE = "no price for the split ratio check"
+SPLIT_RATIO = "the price step differs from the split factor"
+_SPLIT_RATIO_MESSAGES = {
+    SPLIT_RATIO: ("the open of the ex-date and the close of the session before differ from the "
+                  "split factor by more than the registered return_flag"),
+    SPLIT_NO_PRICE: ("the split ratio check has no regular session before the ex-date, or no "
+                     "positive open on the ex-date, or no positive close on the session before"),
+    SPLIT_SEVERAL: "the symbol has several splits on this date; the owner must reconcile them",
+}
+
+
+def _positive_price(value: Decimal | None) -> bool:
+    return value is not None and value.is_finite() and value > ZERO
+
+
+def check_split_ratio(history: History, symbol: str, return_flag: Decimal, *,
+                      cutoff: date) -> list[QualityIssue]:
+    """Check 13: a gross price check of each split of ``symbol`` on or before the cutoff.
+    ``F x open[e] / close[d]`` must be within ``return_flag`` of 1, where e is the ex-date,
+    d the session before and F = new / old. The check compares exact products, with no
+    division: ``abs(new x open - old x close) > return_flag x old x close`` refuses. It
+    proves no factor and no notice. It reads only the raw open of e and the raw close of d."""
+    from fractions import Fraction
+    from trada.data.cache import events_to_rows
+    calendar = history.calendar
+    splits = history.splits.get(symbol, ())
+    issues: list[QualityIssue] = []
+    for split in splits:
+        e = split.ex_date
+        if e > cutoff:
+            continue
+        inputs = {"event": events_to_rows((), (split,), ())[0]}
+        if sum(1 for other in splits if other.ex_date == e) > 1:
+            issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_SEVERAL, is_flag=False, inputs=inputs))
+            continue
+        d = calendar.session_before(e) if calendar.is_session_day(e) else None
+        bar_d = history.bar_on(symbol, d) if d is not None else None
+        bar_e = history.bar_on(symbol, e) if d is not None else None
+        if (bar_d is None or bar_e is None or bar_d.bar_class != "regular"
+                or bar_e.bar_class != "regular" or not _positive_price(bar_d.close)
+                or not _positive_price(bar_e.open)):
+            issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_NO_PRICE, is_flag=False, inputs=inputs))
+            continue
+        # Exact rational values of the parsed decimal strings: no float and no rounding.
+        new, old = Fraction(split.new), Fraction(split.old)
+        open_e, close_d, limit = Fraction(bar_e.open), Fraction(bar_d.close), Fraction(return_flag)
+        if abs(new * open_e - old * close_d) > limit * old * close_d:
+            issues.append(_issue(CHECK_SPLIT_RATIO, symbol, e, SPLIT_RATIO, is_flag=False, inputs=inputs))
+    return issues
+
+
+def _original_split_row(row: Mapping[str, object]) -> dict[str, object]:
+    return {**row, "announced_on": "", "announcement_evidence_kind": "", "announcement_time": ""}
+
+
+def split_ratio_lines(issue: QualityIssue, supplies: tuple[Resolution, ...],
+                      resolutions_file: str) -> list[str]:
+    """The refusal lines of a check-13 issue: 1 line for the split, and 1 line for each
+    applied ``supply_missing_fact`` entry in ``supplies`` that completed the notice of this
+    split. The caller passes only applied supplies, never a stale entry. The entry is found
+    by the check-11 digest of the original row with the symbol, and its replacement digest
+    is the digest of the completed row. No price is printed."""
+    from trada.data.cache import event_content_digest
+    lines = [f"split {issue.symbol} {issue.day.isoformat() if issue.day else '-'}: "
+             f"{_SPLIT_RATIO_MESSAGES[issue.detail]}"]
+    row = (issue.inputs or {}).get("event")
+    if not isinstance(row, Mapping):
+        raise ValueError(f"check-13 issue {issue.record_digest} has no event row")
+    record = _issue(11, issue.symbol, issue.day, "split not known before the open of its ex-date",
+                    is_flag=False, inputs={"event": _original_split_row(row)}).record_digest
+    completed = event_content_digest([row])
+    for res in supplies:
+        if (res.kind == "supply_missing_fact" and res.record_digest == record
+                and res.replacement_digest == completed):
+            shas = re.findall(r"sha256:([0-9a-f]{64})", res.independent_source)
+            lines.append(f"resolution {record} in {resolutions_file}, entry_digest {entry_digest(res)}, "
+                         f"copy_sha256 {shas[0] if shas else '-'}")
+    return lines
+
+
 def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                        required_start: date, required_end: date,
                        field_definitions_ok: bool = True,
@@ -1696,6 +1882,7 @@ def run_quality_checks(history: History, thresholds: QualityThresholds, *,
                     issues.append(_issue(11, symbol, split.ex_date,
                                          "cash-in-lieu settlement has no notice date", is_flag=False,
                                          inputs={"event": event_row}))
+            issues.extend(check_split_ratio(history, symbol, thresholds.return_flag, cutoff=required_end))
             for div in divs:
                 if div.ex_date > required_end:
                     continue

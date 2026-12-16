@@ -235,13 +235,7 @@ check-12 confirmation file:
   preview and snapshot refuse an unchanged correction with exit code 64.
 - A split-notice file holds `"field": "split_notice_date"` and
   `"notice": {"copy_sha256": ..., "heading": ..., "quoted": ..., "effective_quoted": ...}`.
-  The heading and the quotation are checked as 1 passage: it must state exactly 1 date,
-  name the notice, and name no other document (such as a prospectus) and no other event
-  date (such as a record date). `effective_quoted` is the passage of the same saved copy
-  that gives the first split-adjusted trading date. That date must equal the flagged
-  ex-date, so a notice of 1 split cannot clear another split of the same fund. The passage
-  must give exactly 1 full date with a 4-digit year and no other numbers or times.
-  Use a full English month name, as in "July 24, 2008" or "24th July 2008".
+  See "Split notices" below.
 - A check-12 entry names the raw finding digest. A refused preview prints the raw digests
   of each check-12 finding that remains, also after a correction of the other field.
 
@@ -252,6 +246,87 @@ Do the acceptance in this order (draft 1.5, steps 6 to 8):
    prints the vintage digest and the acceptance report digest.
 3. The SME names both digests in the PASS note (item 12).
 4. Only then does the owner commit `prereg/base-trend-002.vintages.toml` (commit 4).
+
+### Base-trend-002 (schema 8): split notices
+
+A `supply_missing_fact` entry supplies the notice date (`announced_on`) of 1 split. Its
+private file quotes the saved copy of the notice. The code reads the saved copy 2 times
+as bytes and verifies its SHA-256 on each read. The evidence check uses the first read.
+Each notice check uses the second read, so all notice checks see the same verified bytes.
+It does not translate line endings. A CR LF copy needs `\r\n` in each quotation.
+
+The saved copy decides the form of the heading:
+
+- **Exchange memo.** Remove a byte order mark and white space at the start of the copy.
+  If the text then starts with `SERIES ADJUSTMENT` in any letter case, the copy is a memo.
+  A memo must pass rule H2:
+  - `heading` is `SERIES ADJUSTMENT`, 1 space, the memo number (such as `1234-56`) and 1
+    line break. The heading states no date.
+  - The UTF-8 bytes of `heading` + `quoted` are the first bytes of the saved copy.
+  - `quoted` starts with a valid notice date. This opening date is the only notice date.
+    H2 fails closed: after it, `quoted` holds no 4-digit year 19xx or 20xx and no digit
+    groups joined by `/`, `-` or `.` (such as `7/21`, `07.21` or `2008-07`). So it states
+    no other date, also not the same date again. "3 for 1" is allowed. The heading and H1
+    are not part of this rule. Then come 1 or 2 line breaks, the fund name with
+    the symbol of the flagged fund in brackets, 1 line break and the split line. The split
+    line holds the word `split`. The fund name and the split line hold no bracket and no
+    other upper-case token, such as a second symbol.
+  - The split line ends at a line break or at the end of the copy. A cut line is refused.
+- **Other notices (rule H1).** The heading names the notice, with a word such as `split`,
+  `notice` or `release`. The heading is directly before the quotation in the saved copy.
+
+For both forms, the heading and the quotation are checked as 1 passage. It must state
+exactly 1 date, the notice date, and name no other document (such as a prospectus) and no
+other event date (such as a record date).
+
+`effective_quoted` is a passage of the same saved copy. It gives the effective date of the
+split in 1 of 2 forms:
+
+- **E1.** It names the start of split-adjusted trading, with the words `split`,
+  `adjusted` and `trading`.
+- **E2.** The whole passage is the exchange ex-date sentence, for example
+  `Ex-distribution date for the stock split will be Thursday, July 24, 2008.` The label is
+  `Ex-date` or `Ex-distribution date` in any letter case. The rest has the exact words
+  `for the [stock] split is` or `will be`, an optional weekday and the date, then a final
+  period. The sentence can wrap at 1 line break. A weekday must be the weekday of the
+  date: "Monday, July 24, 2008" is refused, because that date is a Thursday.
+
+The passage must give exactly 1 full date with a 4-digit year and no other numbers or
+times. Use a full English month name, as in "July 24, 2008" or "24th July 2008". The
+effective date must equal the ex-date of the flagged split. So a notice of 1 split cannot
+clear another split of the same fund. The notice date is earlier than the ex-date. Check 11
+then judges the completed split row with this notice date: the split must be known before
+the open of its ex-date.
+
+**Check 13: the split ratio in prices.** For each split on or before the cutoff, the code
+compares the raw open of the ex-date `e` with the raw close of the session before `d`:
+`abs(F x open[e] / close[d] - 1)` must not be above the registered `return_flag` (0.20).
+`F` is the split factor `new / old`. The code compares exact products, with no division:
+`abs(new x open[e] - old x close[d]) > return_flag x old x close[d]` refuses. So a
+deviation of exactly 0.20 passes for each ratio, also 1-for-3 or 4-for-3. The bars of `d` and `e` must be regular with a finite, positive
+close and open. 2 splits of 1 fund on 1 date are refused. No entry clears check 13. A
+refusal prints `split <SYMBOL> <ex-date>: ...`. When an applied entry supplied the notice
+of the split, a second line names it: `resolution <digest> in <id>.resolutions.toml, entry_digest
+<digest>, copy_sha256 <digest>`. The guard gives the same lines and names only an entry
+that matches the accepted supply. A stale entry is refused on its own line and is never
+named as the supply.
+
+Check 13 is a gross check. It does not prove the factor: a wrong factor of 2.5 for a true
+3-for-1 split can pass. It does not prove the notice or what was known at the close of `d`.
+A true split with an overnight move above 0.20 is refused.
+
+**The reviewer duties.** The code reads the form of a notice, not its meaning. Before the
+reviewer signs an entry, the reviewer must verify in the saved copy:
+
+1. The notice is about the flagged fund.
+2. The notice is about this split, with the delivered split factor.
+3. The effective date is the final regular-way ex-date of the split, as the exchange set
+   it. It is not a record date, a payment date, an option adjustment date or a
+   when-issued date.
+4. The notice date is the date the terms were published.
+
+Refuse a disputed, withdrawn, superseded or ambiguous notice or date. Refuse a conflict
+also when check 13 passes.
 
 ## Bar rows
 
