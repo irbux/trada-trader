@@ -818,6 +818,7 @@ _UPPER_TOKEN = re.compile(r"\b[A-Z]{2,}\b")
 _MEMO_HEADING_ERROR = ("the saved copy is a SERIES ADJUSTMENT memo and the recorded heading "
                        "is not its numbered heading")
 _MEMO_BYTES_ERROR = "the memo heading and the quotation are not the first bytes of the saved copy"
+_MEMO_ASCII_ERROR = "the memo quotation holds a non-ASCII character"
 _MEMO_DATE_ERROR = "the memo quotation does not start with 1 complete notice date"
 _MEMO_SUBJECT_ERROR = "the memo subject does not name the split of the flagged fund and no other fund"
 # A 4-digit year 19xx or 20xx, or 2 digit groups joined by "/", "-" or ".".
@@ -842,6 +843,8 @@ def _check_memo_notice(heading: str, quoted: str, copy: SavedCopy, symbol: str) 
         raise CorrectionError(_MEMO_BYTES_ERROR) from exc
     if not copy.raw.startswith(prefix):
         raise CorrectionError(_MEMO_BYTES_ERROR)
+    if not quoted.isascii():
+        raise CorrectionError(_MEMO_ASCII_ERROR)
     # The quotation opens with 1 valid date token, the notice date.
     token = _EFFECTIVE_DATE.match(quoted)
     if _date_matches(heading) or token is None or len(_date_matches(token.group())) != 1:

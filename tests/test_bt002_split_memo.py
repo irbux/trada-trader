@@ -51,6 +51,7 @@ NO_PRICE_LINE = ("the split ratio check has no regular session before the ex-dat
 SEVERAL_LINE = "the symbol has several splits on this date; the owner must reconcile them"
 HEADING_ERROR = "the saved copy is a SERIES ADJUSTMENT memo and the recorded heading is not its numbered heading"
 BYTES_ERROR = "the memo heading and the quotation are not the first bytes of the saved copy"
+ASCII_ERROR = "the memo quotation holds a non-ASCII character"
 DATE_ERROR = "the memo quotation does not start with 1 complete notice date"
 SUBJECT_ERROR = "the memo subject does not name the split of the flagged fund and no other fund"
 OTHER_DATE_ERROR = "the memo quotation states a year or a numeric date after its notice date"
@@ -862,3 +863,15 @@ def test_h2_refuses_a_year_or_a_numeric_date_after_the_notice_date(tmp_path, mon
 ])
 def test_h2_other_date_rule(text, refused):
     assert (quality._MEMO_OTHER_DATE.search(text) is not None) is refused
+
+
+@pytest.mark.parametrize("quoted", [
+    QUOTED + " ０７.２１.２００８",
+    QUOTED.replace("Emerging", "Emérging"),
+    QUOTED.replace("Stock Split", "Stock\u00a0Split"),
+], ids=["fullwidth-date", "non-ascii-fund-name", "nbsp-in-split-line"])
+def test_h2_refuses_non_ascii_characters_in_the_memo_quotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quoted: str,
+) -> None:
+    _refused_everywhere(tmp_path, monkeypatch, ASCII_ERROR,
+                        copy=MEMO.replace(QUOTED, quoted), quoted=quoted)
