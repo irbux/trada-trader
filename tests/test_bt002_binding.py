@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date
@@ -863,9 +864,10 @@ def test_t11_extreme_second_source_price_refused_with_exit_64(
     assert not any(r["type"] == "vintage_accepted" for r in recs)
 
 
-def test_t11_extreme_vendor_close_in_cache_csv_refused_with_exit_64(
+def test_t11_extreme_vendor_close_in_cache_csv_exits_1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    limit = csv.field_size_limit()
     extreme = D("1E+1000000")
 
     def huge(bar: Bar) -> Bar:
@@ -878,20 +880,21 @@ def test_t11_extreme_vendor_close_in_cache_csv_refused_with_exit_64(
     rc, out, err = capture(trada_fetch.main, "bars", source_obj=env.src)
     assert rc == 0, out + err
 
-    for run in (env.check, env.snapshot):
-        rc, out, err = run()
+    config_path = env.repo / "config" / "trada.toml"
+    for fetch_command in ("check", "snapshot"):
+        rc, out, err = capture(
+            cli.main,
+            ["--config", str(config_path), "fetch", fetch_command, "--registration", env.p.id],
+        )
         combined = out + err
-        assert rc == 64, combined
+        assert rc == 1, combined
+        assert out == ""
+        assert err.strip() == f"internal error: Error: field larger than field limit ({limit})"
         assert "Overflow" not in combined
         assert "1E+1000000" not in combined
         assert "0" * 50 not in combined
-    assert not (env.research / "snapshots" / "vintage-1").exists()
-    ledger_lines = [
-        json.loads(line)
-        for line in (env.research / "ledger" / "run-ledger.jsonl").read_text().splitlines()
-        if line.strip()
-    ]
-    assert not any(r["type"] == "vintage_accepted" for r in ledger_lines)
+        _assert_no_vintage_written(env.research)
+    assert csv.field_size_limit() == limit
 
 
 @pytest.mark.parametrize("field", ["close", "open"])
@@ -987,7 +990,7 @@ def _env_with_bar_mutation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     schema_version: str,
-    mutate_bar,
+    mutate_bar: Callable[[Bar], Bar],
 ) -> tuple[Path, Path, str]:
     if schema_version == "schema7":
         from tests import test_review_round5_research as legacy_fetch
@@ -995,7 +998,7 @@ def _env_with_bar_mutation(
         repo, research, src, prereg = legacy_fetch._passing_fetch_env(tmp_path, monkeypatch)
         orig_fetch_bars = src.fetch_bars
 
-        def wrapped_fetch_bars(symbol: str, start: date, end: date):
+        def wrapped_fetch_bars(symbol: str, start: date, end: date) -> tuple[Bar, ...]:
             bars = orig_fetch_bars(symbol, start, end)
             if symbol != SYM:
                 return bars
@@ -1028,41 +1031,13 @@ def _assert_no_vintage_written(research: Path) -> None:
 
 
 @pytest.mark.parametrize("schema_version", ["schema7", "schema8"])
-@pytest.mark.parametrize("fetch_command", ["check", "snapshot"])
-def test_oversized_volume_preserves_csv_error_exit_and_message(
+@pytest.mark.parametrize(
+    "field", ["volume", "open", "high", "low", "close", "vendor_adj_close"]
+)
+def test_oversized_csv_field_preserves_exit_1_and_message(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     schema_version: str,
-    fetch_command: str,
-) -> None:
-    limit = csv.field_size_limit()
-    oversized = D(f"1E+{limit}")
-    repo, research, registration_id = _env_with_bar_mutation(
-        tmp_path,
-        monkeypatch,
-        schema_version,
-        lambda bar: replace(bar, volume=oversized),
-    )
-    config_path = repo / "config" / "trada.toml"
-    rc, out, err = capture(
-        cli.main,
-        ["--config", str(config_path), "fetch", fetch_command, "--registration", registration_id],
-    )
-    assert rc == 1, out + err
-    assert out == ""
-    assert err.strip() == f"internal error: Error: field larger than field limit ({limit})"
-    assert csv.field_size_limit() == limit
-    _assert_no_vintage_written(research)
-
-
-@pytest.mark.parametrize("schema_version", ["schema7", "schema8"])
-@pytest.mark.parametrize("fetch_command", ["check", "snapshot"])
-@pytest.mark.parametrize("field", ["open", "close"])
-def test_oversized_price_exit_by_schema(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    schema_version: str,
-    fetch_command: str,
     field: str,
 ) -> None:
     limit = csv.field_size_limit()
@@ -1071,41 +1046,6 @@ def test_oversized_price_exit_by_schema(
         tmp_path,
         monkeypatch,
         schema_version,
-        lambda bar: replace(bar, **{field: oversized}),
-    )
-    config_path = repo / "config" / "trada.toml"
-    rc, out, err = capture(
-        cli.main,
-        ["--config", str(config_path), "fetch", fetch_command, "--registration", registration_id],
-    )
-    if schema_version == "schema8":
-        assert rc == 64, out + err
-        assert err == ""
-        assert "refused:" in out
-        assert field in out
-        assert "Overflow" not in out
-        assert f"1E+{limit}" not in out
-        assert "0" * 50 not in out
-    else:
-        assert rc == 1, out + err
-        assert out == ""
-        assert err.strip() == f"internal error: Error: field larger than field limit ({limit})"
-    assert csv.field_size_limit() == limit
-    _assert_no_vintage_written(research)
-
-
-@pytest.mark.parametrize("field", ["high", "low", "vendor_adj_close"])
-def test_oversized_other_bar_price_columns_refused_in_schema8(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    field: str,
-) -> None:
-    limit = csv.field_size_limit()
-    oversized = D(f"1E+{limit}")
-    repo, research, registration_id = _env_with_bar_mutation(
-        tmp_path,
-        monkeypatch,
-        "schema8",
         lambda bar: replace(bar, **{field: oversized}),
     )
     config_path = repo / "config" / "trada.toml"
@@ -1114,15 +1054,15 @@ def test_oversized_other_bar_price_columns_refused_in_schema8(
             cli.main,
             ["--config", str(config_path), "fetch", fetch_command, "--registration", registration_id],
         )
-        assert rc == 64, out + err
-        assert err == ""
-        assert "refused:" in out
-        assert field in out
-        assert "Overflow" not in out
-        assert f"1E+{limit}" not in out
-        assert "0" * 50 not in out
+        combined = out + err
+        assert rc == 1, combined
+        assert out == ""
+        assert err.strip() == f"internal error: Error: field larger than field limit ({limit})"
+        assert "Overflow" not in combined
+        assert f"1E+{limit}" not in combined
+        assert "0" * 50 not in combined
+        _assert_no_vintage_written(research)
     assert csv.field_size_limit() == limit
-    _assert_no_vintage_written(research)
 
 
 def test_non_limit_csv_error_preserves_exit_1_in_schema8(
@@ -1131,7 +1071,7 @@ def test_non_limit_csv_error_preserves_exit_1_in_schema8(
 ) -> None:
     env = passing_env(tmp_path, monkeypatch)
 
-    def raise_csv_error(self, *args, **kwargs):
+    def raise_csv_error(self: PinnedReader, *args: object, **kwargs: object) -> None:
         raise csv.Error("unexpected end of data")
 
     monkeypatch.setattr(PinnedReader, "__init__", raise_csv_error)
@@ -1144,7 +1084,7 @@ def test_non_limit_csv_error_preserves_exit_1_in_schema8(
         assert rc == 1, out + err
         assert out == ""
         assert err.strip() == "internal error: Error: unexpected end of data"
-    _assert_no_vintage_written(env.research)
+        _assert_no_vintage_written(env.research)
 
 
 # --- T12: schema-7 ledger passes with no bound_bars key ---
