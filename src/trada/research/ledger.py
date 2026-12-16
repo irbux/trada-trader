@@ -12,9 +12,10 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 from trada.canonical import canonical_dumps, hash_canonical, to_jsonable
 from trada.clock import Clock, format_ts, parse_ts
@@ -31,6 +32,27 @@ ENVELOPE_FIELDS = frozenset({"v", "seq", "ts", "type", "data", "prev_hash", "has
 
 class LedgerError(Exception):
     """The ledger cannot be appended to or read."""
+
+
+def verify_records(records: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+    if not records:
+        return False, "the ledger is empty (no genesis record)"
+    if not isinstance(records[0], Mapping) or records[0].get("type") != "genesis":
+        return False, "the first ledger record is not genesis"
+    prev_hash = GENESIS_HASH
+    prev_seq = 0
+    for record in records:
+        if not isinstance(record, Mapping) or set(record) != ENVELOPE_FIELDS:
+            seq = record.get("seq") if isinstance(record, Mapping) else None
+            return False, f"seq {seq}: wrong envelope"
+        if record["hash"] != record_hash(record):
+            return False, f"seq {record['seq']}: hash mismatch"
+        if record["prev_hash"] != prev_hash:
+            return False, f"seq {record['seq']}: broken chain"
+        if record["seq"] != prev_seq + 1:
+            return False, f"seq {record['seq']}: wrong sequence"
+        prev_hash, prev_seq = record["hash"], record["seq"]
+    return True, ""
 
 
 class Ledger:
@@ -99,24 +121,7 @@ class Ledger:
         return record
 
     def verify(self) -> tuple[bool, str]:
-        records = self.records()
-        if not records:
-            return False, "the ledger is empty (no genesis record)"
-        if records[0]["type"] != "genesis":
-            return False, "the first ledger record is not genesis"
-        prev_hash = GENESIS_HASH
-        prev_seq = 0
-        for record in records:
-            if set(record) != ENVELOPE_FIELDS:
-                return False, f"seq {record.get('seq')}: wrong envelope"
-            if record["hash"] != record_hash(record):
-                return False, f"seq {record['seq']}: hash mismatch"
-            if record["prev_hash"] != prev_hash:
-                return False, f"seq {record['seq']}: broken chain"
-            if record["seq"] != prev_seq + 1:
-                return False, f"seq {record['seq']}: wrong sequence"
-            prev_hash, prev_seq = record["hash"], record["seq"]
-        return True, ""
+        return verify_records(self.records())
 
     def verify_reports(self, reports_dir: str | Path) -> tuple[bool, str]:
         """Compare the reports on disk with the run_completed records (R17, T56).

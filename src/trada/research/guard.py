@@ -242,7 +242,27 @@ class _MalformedReport(GuardError):
 
 _PRICE_FIELDS = ("open", "close")
 _REASONS = ("price_gap", "missing_kibot_bar", "vendor_bar_without_price")
+_BOUND_BAR_KEYS = frozenset({"symbol", "session", "delivered_bar_digest", "second_source"})
+_SECOND_SOURCE_KEYS = frozenset({"open", "close"})
+_RECEIPT_SCHEMA8_KEYS = frozenset({
+    "number", "snapshot_digest", "acceptance_report_digest", "scope", "bound_bars",
+})
 Digest = NewType("Digest", str)
+
+
+@dataclass(frozen=True, slots=True)
+class BoundBar:
+    symbol: str
+    session: date
+    delivered_bar_digest: Digest
+    second_source: tuple[Decimal, Decimal] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DeliveredCheck:
+    check3_by_digest: Mapping[Digest, tuple[str, date]]
+    check3_by_session: Mapping[tuple[str, date], Digest]
+    raw_gap_by_field: Mapping[tuple[str, date, str], Digest]
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,10 +380,11 @@ class _Field:
     """A JSON value and its location. Only the parser has access to raw values."""
     value: object
     path: str
+    label: str = "acceptance report"
 
     def invalid(self) -> _MalformedReport:
         safe_path = ascii(self.path)[1:-1]
-        return _MalformedReport(f"invalid acceptance report field {safe_path}")
+        return _MalformedReport(f"invalid {self.label} field {safe_path}")
 
     def keys(self) -> frozenset[str]:
         if not isinstance(self.value, dict):
@@ -373,7 +394,7 @@ class _Field:
     def __getitem__(self, name: str) -> _Field:
         if not isinstance(self.value, dict):
             raise self.invalid()
-        child = _Field(self.value.get(name), f"{self.path}.{name}")
+        child = _Field(self.value.get(name), f"{self.path}.{name}", self.label)
         if name not in self.value:
             raise child.invalid()
         return child
@@ -381,7 +402,7 @@ class _Field:
     def items(self) -> tuple[_Field, ...]:
         if not isinstance(self.value, list):
             raise self.invalid()
-        return tuple(_Field(v, f"{self.path}[{i}]") for i, v in enumerate(self.value))
+        return tuple(_Field(v, f"{self.path}[{i}]", self.label) for i, v in enumerate(self.value))
 
     def text(self, choices: tuple[str, ...] = ()) -> str:
         if not isinstance(self.value, str) or (choices and self.value not in choices):
@@ -562,8 +583,42 @@ def read_accepted_report(path: Path, *, schema8: bool) -> AcceptedReport:
         raise _MalformedReport("cannot read report.json") from exc
 
 
+def read_bound_bars(data: object) -> tuple[BoundBar, ...]:
+    """Parse ``bound_bars`` from a schema-8 ``vintage_accepted`` ledger record (G1)."""
+    root = _Field(data, "vintage_accepted.data", label="ledger")
+    keys = root.keys()
+    if "bound_bars" not in keys:
+        raise root["bound_bars"].invalid()
+    if keys != _RECEIPT_SCHEMA8_KEYS:
+        raise root.invalid()
+    rows: list[BoundBar] = []
+    previous: tuple[str, date] | None = None
+    for item in root["bound_bars"].items():
+        if item.keys() != _BOUND_BAR_KEYS:
+            raise item.invalid()
+        symbol = item["symbol"].text()
+        if not symbol:
+            raise item["symbol"].invalid()
+        session = item["session"].day()
+        delivered_digest = item["delivered_bar_digest"].digest()
+        ss_field = item["second_source"]
+        if ss_field.value is None:
+            second: tuple[Decimal, Decimal] | None = None
+        else:
+            if ss_field.keys() != _SECOND_SOURCE_KEYS:
+                raise ss_field.invalid()
+            second = (ss_field["open"].price(), ss_field["close"].price())
+        key = (symbol, session)
+        if previous is not None and key <= previous:
+            raise item.invalid()
+        previous = key
+        rows.append(BoundBar(symbol, session, delivered_digest, second))
+    return tuple(rows)
+
+
 def _schema8_report_errors(doc: _Schema3Report, prereg: Prereg, vintage: Vintage, manifest: Mapping[str, object],
-                           history: History, resolutions: tuple[Resolution, ...]) -> list[str]:
+                           history: History, resolutions: tuple[Resolution, ...],
+                           bound_bars: tuple[BoundBar, ...]) -> list[str]:
     """The guard checks for a schema-8 report (draft 1.5, guard checks 1 to 8, and the
     criteria 7 to 10 of draft section 7). The guard does not read the second-source files
     and does not run check 12 again: it reconciles the accepted report with the snapshot
@@ -591,6 +646,14 @@ def _schema8_report_errors(doc: _Schema3Report, prereg: Prereg, vintage: Vintage
                                 date.fromisoformat(acc["fixed_close_session"]), acc["fixed_close_usd"])
     if failure:
         errors.append(failure)
+    fixed_session = date.fromisoformat(acc["fixed_close_session"])
+    has_fixed_close_correction = any(
+        c.symbol == acc["fixed_close_symbol"] and c.day == fixed_session and c.field == "close"
+        for c in doc.corrections
+    )
+    expected_outcome = "after_correct_fact" if has_fixed_close_correction else "as_delivered"
+    if fc.outcome != expected_outcome:
+        errors.append("the acceptance report fixed_close.outcome does not match the corrections")
     rule = _Rule(acc["second_source"], tuple(acc["second_source_fields"]), str(acc["gross_error_limit_bps"]),
                  acc["second_source_scope"], acc["missing_second_source_bar"])
     if doc.rule != rule:
@@ -657,13 +720,13 @@ def _schema8_report_errors(doc: _Schema3Report, prereg: Prereg, vintage: Vintage
                 or a.field != f.field):
             errors.append(f"finding {f.digest}: its disposition does not match an applied entry")
     committed = {entry_digest(r): r for r in resolutions}
-    check3 = _check_delivered_bars(history, prereg, doc, errors)
+    delivered = _check_delivered_bars(history, prereg, doc, bound_bars, errors)
 
     def is_check3_flag(digest: Digest, symbol: str, session: date) -> bool:
-        return check3.get(digest) == (symbol, session)
+        return delivered.check3_by_digest.get(digest) == (symbol, session)
 
     errors.extend(_corrections_errors(doc.corrections, applied_by_digest, finding_by_digest,
-                                      is_check3_flag, committed))
+                                      delivered, committed))
     for a in applied:
         named = a.finding_digests
         own = [d for d in named if d in finding_by_digest]
@@ -707,9 +770,10 @@ def _schema8_report_errors(doc: _Schema3Report, prereg: Prereg, vintage: Vintage
 
 
 def _check_delivered_bars(history: History, prereg: Prereg, report: _Schema3Report,
-                          errors: list[str]) -> dict[str, tuple[str, date]]:
-    """Restore both delivered fields before checking the raw findings and joined flags."""
-    from trada.data.quality import large_move_flags
+                          bound_bars: tuple[BoundBar, ...],
+                          errors: list[str]) -> _DeliveredCheck:
+    """Restore all delivered fields together and check G2, G3, G4, and delivered check-3 flags."""
+    from trada.data.quality import REASON_PRICE_GAP, large_move_flags, second_source_bar_findings
 
     restored: dict[tuple[str, date], Bar] = {}
     seen: set[tuple[str, date, str]] = set()
@@ -731,37 +795,68 @@ def _check_delivered_bars(history: History, prereg: Prereg, report: _Schema3Repo
         restored[key] = (replace(previous, open=c.old_value) if c.field == "open"
                          else replace(previous, close=c.old_value))
 
-    for i, f in enumerate(report.findings):
-        raw = restored.get((f.symbol, f.session)) or history.bar_on(f.symbol, f.session)
-        if raw is None or bar_content_digest([bar_to_row(raw)]) != f.record_digest:
-            errors.append(f"findings[{i}].record_digest differs from the delivered bar")
+    bound_keys = {(row.symbol, row.session) for row in bound_bars}
+    report_keys = {(f.symbol, f.session) for f in report.findings} | {(c.symbol, c.day) for c in report.corrections}
+    if bound_keys != report_keys:
+        errors.append("the bound_bars set differs from the report findings and corrections")
 
-    flags: dict[str, tuple[str, date]] = {}
-    if not restored:
-        return flags
-    for symbol in history.symbols:
-        bars = tuple(restored.get((symbol, b.day), b) for b in history.bars_of(symbol))
+    limit_bps = prereg.acceptance["gross_error_limit_bps"]
+    computed_raw: Counter[tuple[str, str, date | None, str, str, str]] = Counter()
+    raw_gap_by_field: dict[tuple[str, date, str], Digest] = {}
+    for i, row in enumerate(bound_bars):
+        key = (row.symbol, row.session)
+        raw = restored.get(key) or history.bar_on(*key)
+        if raw is None or bar_content_digest([bar_to_row(raw)]) != row.delivered_bar_digest:
+            errors.append(f"bound_bars[{i}].delivered_bar_digest differs from the delivered bar")
+            if raw is None:
+                continue
         try:
-            issues = large_move_flags(symbol, bars, history.splits.get(symbol, ()), prereg.quality)
-        except ArithmeticError as exc:
+            bar_issues = second_source_bar_findings(row.symbol, raw, row.second_source, limit_bps)
+        except (ValueError, ArithmeticError) as exc:
             raise _MalformedReport("the delivered prices cannot be checked") from exc
-        for issue in issues:
-            if issue.day is not None:
-                flags[issue.record_digest] = (symbol, issue.day)
-    return flags
+        for issue in bar_issues:
+            inputs = issue.inputs or {}
+            field = str(inputs["field"])
+            reason = str(inputs["reason"])
+            bar_digest_val = str(inputs["bar_digest"])
+            computed_raw[(issue.record_digest, issue.symbol, issue.day, field, reason, bar_digest_val)] += 1
+            if reason == REASON_PRICE_GAP and issue.day is not None:
+                raw_gap_by_field[(issue.symbol, issue.day, field)] = Digest(issue.record_digest)
+    reported_raw = Counter(
+        (str(f.digest), f.symbol, f.session, f.field, f.reason, str(f.record_digest))
+        for f in report.findings
+    )
+    if computed_raw != reported_raw:
+        errors.append("the raw check-12 findings differ from the bound bars")
+
+    check3_by_digest: dict[Digest, tuple[str, date]] = {}
+    check3_by_session: dict[tuple[str, date], Digest] = {}
+    if restored:
+        for symbol in history.symbols:
+            bars = tuple(restored.get((symbol, b.day), b) for b in history.bars_of(symbol))
+            try:
+                issues = large_move_flags(symbol, bars, history.splits.get(symbol, ()), prereg.quality)
+            except ArithmeticError as exc:
+                raise _MalformedReport("the delivered prices cannot be checked") from exc
+            for issue in issues:
+                if issue.day is not None:
+                    digest = Digest(issue.record_digest)
+                    check3_by_digest[digest] = (symbol, issue.day)
+                    check3_by_session[(symbol, issue.day)] = digest
+    return _DeliveredCheck(check3_by_digest, check3_by_session, raw_gap_by_field)
 
 
 def _corrections_errors(corrections: tuple[ReportCorrection, ...], applied_by_digest: dict[Digest, ReportApplied],
                         finding_by_digest: dict[Digest, ReportFinding],
-                        is_check3_flag: Callable[[Digest, str, date], bool],
+                        delivered: _DeliveredCheck,
                         committed: dict[str, Resolution]) -> list[str]:
     """The corrections list agrees with the applied list and the findings (criteria 8 and
-    9), in both orders of a joined entry. Each correction names its own record digest
-    first. Each digest it names is a check-12 finding of the same field or the check-3 flag
-    of the same close, at most 1 of each. A correction that names a finding is applied with
-    the same entry digest, record digest, field, session and the same finding digests in
-    the same order. Each applied correction is in the corrections list. Each correction,
-    also one that clears only a check-3 flag and is not applied, equals a committed
+    9, and G7 complete join), in both orders of a joined entry. Each correction names its
+    own record digest first and its finding digests equal the expected set from G4 and
+    the delivered check-3 flags. A correction that names a finding is applied with the
+    same entry digest, record digest, field, session and the same finding digests in the
+    same order. Each applied correction is in the corrections list. Each correction, also
+    one that clears only a check-3 flag and is not applied, equals a committed
     correct_fact entry before it may clear a flag."""
     errors: list[str] = []
     seen: set[Digest] = set()
@@ -777,14 +872,23 @@ def _corrections_errors(corrections: tuple[ReportCorrection, ...], applied_by_di
         if named[0] != c.record_digest:
             errors.append(f"{where}: its first finding digest is not the record digest of the entry")
             continue
+        expected: set[Digest] = set()
+        gap = delivered.raw_gap_by_field.get((c.symbol, c.day, c.field))
+        if gap is not None:
+            expected.add(gap)
+        if c.field == "close":
+            flag3 = delivered.check3_by_session.get((c.symbol, c.day))
+            if flag3 is not None:
+                expected.add(flag3)
         own = [d for d in named if d in finding_by_digest]
         other = [d for d in named if d not in finding_by_digest]
-        if (len(own) > 1 or len(other) > 1
+        if (set(named) != expected
+                or len(own) > 1 or len(other) > 1
                 or (other and c.field != "close")
                 or any(finding_by_digest[d].field != c.field
                        or finding_by_digest[d].symbol != c.symbol
                        or finding_by_digest[d].session != c.day for d in own)
-                or any(not is_check3_flag(d, c.symbol, c.day) for d in other)):
+                or any(delivered.check3_by_digest.get(d) != (c.symbol, c.day) for d in other)):
             errors.append(f"{where}: its finding digests do not match the findings and the check-3 flags")
             continue
         a = applied_by_digest.get(c.entry_digest)
@@ -803,41 +907,42 @@ def _corrections_errors(corrections: tuple[ReportCorrection, ...], applied_by_di
     return errors
 
 
-def _visible_errors(report: _Schema3Report, issues: tuple[QualityIssue, ...]) -> list[str]:
-    """Compare snapshot flags and unchanged findings one to one, including duplicates."""
-    corrected = {(c.symbol, c.day) for c in report.corrections}
-    expected = Counter((i.check, i.record_digest, i.symbol, i.day, i.detail) for i in issues if i.check == 3)
-    expected.update((12, f.digest, f.symbol, f.session, f"{f.reason} {f.field}")
-                    for f in report.findings if (f.symbol, f.session) not in corrected)
-    raw = {f.digest for f in report.findings}
-    fields: set[tuple[str, date | None, str]] = set()
-    shown: Counter[tuple[int, str, str, date | None, str]] = Counter()
-    errors = []
-    for v in report.visible_issues:
-        if v.check not in (3, 12):
+def _visible_errors(report: _Schema3Report, issues: tuple[QualityIssue, ...], history: History,
+                    bound_bars: tuple[BoundBar, ...], limit_bps: Decimal) -> list[str]:
+    """Compare visible check-3 and check-12 issues one to one on the snapshot bars (G5)."""
+    from trada.data.quality import second_source_bar_findings
+
+    expected: Counter[tuple[int, str, str, date | None, str, bool]] = Counter(
+        (i.check, i.record_digest, i.symbol, i.day, i.detail, i.is_flag)
+        for i in issues if i.check == 3
+    )
+    for row in bound_bars:
+        bar = history.bar_on(row.symbol, row.session)
+        if bar is None:
             continue
-        if v.check == 12 and (v.symbol, v.day) in corrected:
-            # The second-source price of a corrected bar is unavailable to the guard.
-            field = v.detail.rsplit(" ", 1)[-1]
-            key = (v.symbol, v.day, field)
-            if field not in _PRICE_FIELDS or v.record_digest in raw:
-                errors.append("invalid visible check-12 issue on a corrected bar")
-            if key in fields:
-                errors.append("a corrected bar has 2 visible check-12 issues for 1 field")
-            fields.add(key)
-        else:
-            shown[v.check, v.record_digest, v.symbol, v.day, v.detail] += 1
+        try:
+            bar_issues = second_source_bar_findings(row.symbol, bar, row.second_source, limit_bps)
+        except (ValueError, ArithmeticError) as exc:
+            raise _MalformedReport("the snapshot prices cannot be checked") from exc
+        for i in bar_issues:
+            expected[(12, i.record_digest, i.symbol, i.day, i.detail, i.is_flag)] += 1
+    shown: Counter[tuple[int, str, str, date | None, str, bool]] = Counter(
+        (v.check, str(v.record_digest), v.symbol, v.day, v.detail, v.is_flag)
+        for v in report.visible_issues if v.check in (3, 12)
+    )
     differences = {key[0] for key in shown.keys() | expected.keys() if shown[key] != expected[key]}
+    errors: list[str] = []
     if 3 in differences:
         errors.append("the visible check-3 issues differ from the snapshot")
     if 12 in differences:
-        errors.append("the visible check-12 issues of the unchanged bars differ from the raw findings")
+        errors.append("the visible check-12 issues differ from the snapshot")
     return errors
 
 
 def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolution, ...], research: Path, *,
                     vendor_hosts: tuple[str, ...] = (), source_url_validator: Callable[..., str] | None = None,
-                    accepted: AcceptedReport | None = None, resolutions_file: str = "") -> list[str]:
+                    accepted: AcceptedReport | None = None, resolutions_file: str = "",
+                    bound_bars: tuple[BoundBar, ...] | None = None) -> list[str]:
     """The same bounded quality checks as acceptance, including the SHV first session,
     check 11 with the calendar close, and verified confirmations (review 8 / SME 5, 9).
     The shared source_url validator is injected by the real-backtest handler (X1). The
@@ -869,7 +974,9 @@ def _quality_errors(history: History, prereg: Prereg, resolutions: tuple[Resolut
         reported_supplies = accepted.supplies if accepted else ()
         reported_corrections = accepted.corrections if accepted else ()
         if isinstance(accepted, _Schema3Report):
-            errors.extend(_visible_errors(accepted, report.issues))
+            if bound_bars is not None:
+                errors.extend(_visible_errors(accepted, report.issues, history, bound_bars,
+                                              prereg.acceptance["gross_error_limit_bps"]))
             if len({s.entry_digest for s in accepted.supplies}) != len(accepted.supplies):
                 return errors + ["duplicate supply entry_digest"]
         if len({s.record_digest for s in reported_supplies}) != len(reported_supplies):
@@ -947,13 +1054,13 @@ def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Pat
     errors.extend(build_errors)
     if need_ledger:
         try:
-            from trada.research.ledger import Ledger
+            from trada.research.ledger import Ledger, verify_records
             from trada.clock import SystemClock
             ledger = Ledger(research, SystemClock())
-            ok, detail = ledger.verify()
+            records = ledger.records()
+            ok, detail = verify_records(records)
             if not ok:
                 errors.append(f"the ledger chain is broken: {detail}")
-            records = ledger.records()
             if not records or records[0]["type"] != "genesis":
                 errors.append("the ledger has no genesis record")
             else:
@@ -963,6 +1070,52 @@ def check_fetch_authorization(*, prereg_dir: str | Path, research_dir: str | Pat
         except Exception as exc:
             errors.append(f"the ledger check failed: {exc}")
     return errors, prereg
+
+
+def _check_vintage_receipt(ledger_records: list[dict[str, Any]] | None,
+                           ledger_identity: str | None, vintage: Vintage,
+                           errors: list[str]) -> Mapping[str, Any] | None:
+    """Verify the ledger identity and select the unique ``vintage_accepted`` receipt (G1)."""
+    if ledger_records is None:
+        return None
+    if ledger_identity != vintage.ledger_identity:
+        errors.append("the ledger identity differs from the vintage entry")
+    accepted_numbers = [
+        r["data"]["number"] for r in ledger_records
+        if isinstance(r, dict) and r.get("type") == "vintage_accepted"
+        and isinstance(r.get("data"), dict) and type(r["data"].get("number")) is int
+    ]
+    if accepted_numbers and max(accepted_numbers) != vintage.number:
+        errors.append("the committed newest vintage differs from the newest accepted receipt")
+    receipts = [
+        r for r in ledger_records
+        if isinstance(r, dict) and r.get("type") == "vintage_accepted"
+        and isinstance(r.get("data"), dict) and r["data"].get("number") == vintage.number
+    ]
+    if not receipts:
+        errors.append("the ledger has no vintage_accepted record for this vintage")
+        return None
+    if len(receipts) > 1:
+        errors.append("the ledger has more than 1 vintage_accepted record for this vintage")
+        return None
+    receipt = receipts[0]
+    data = receipt["data"]
+    if (data.get("snapshot_digest") != vintage.snapshot_digest
+            or data.get("acceptance_report_digest") != vintage.acceptance_report_digest
+            or data.get("scope") != vintage.scope):
+        errors.append("the vintage_accepted receipt does not match the vintage snapshot, report and scope")
+    # T62: each run starts after the acceptance of its OWN vintage.
+    own_starts = [
+        r["seq"] for r in ledger_records
+        if isinstance(r, dict) and r.get("type") == "run_started"
+        and isinstance(r.get("data"), dict)
+        and isinstance(r["data"].get("identity"), dict)
+        and r["data"]["identity"].get("vintage") == vintage.number
+        and type(r.get("seq")) is int
+    ]
+    if own_starts and type(receipt.get("seq")) is int and min(own_starts) <= receipt["seq"]:
+        errors.append("a run_started precedes its own vintage_accepted record (T62)")
+    return receipt
 
 
 def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
@@ -1028,6 +1181,35 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     except Exception as exc:
         errors.append(str(exc))
 
+    # 5a. Read and verify the ledger chain once before step 6 (G1).
+    ledger_records: list[dict[str, Any]] | None = None
+    ledger_identity: str | None = None
+    try:
+        from trada.canonical import CanonicalError
+        from trada.research.ledger import Ledger, verify_records
+        from trada.clock import SystemClock
+        ledger = Ledger(research, SystemClock())
+        ledger_records = ledger.records()
+        ok, detail = verify_records(ledger_records)
+        if not ok:
+            errors.append(f"the ledger chain is broken: {detail}")
+        if ledger_records:
+            first = ledger_records[0]
+            if isinstance(first, dict):
+                ledger_identity = first.get("hash") if isinstance(first.get("hash"), str) else None
+                # L-5: the ledger genesis must name the approved registration used for the run.
+                if first.get("type") == "genesis":
+                    g = first.get("data")
+                    if (not isinstance(g, dict) or g.get("registration_sha256") != prereg.sha256
+                            or g.get("registration") != prereg.id):
+                        errors.append("the ledger genesis names a different registration")
+    except CanonicalError:
+        errors.append("the ledger chain is broken: invalid ledger value")
+    except (OSError, ValueError, RecursionError):
+        errors.append("ledger check failed: cannot read the run ledger")
+    except Exception as exc:
+        errors.append(f"ledger check failed: {type(exc).__name__}")
+
     # 6. The newest committed vintage entry equals the snapshot, its report and the
     #    ledger vintage_accepted record. The guard reads each file one time (item 5).
     vintage = None
@@ -1037,6 +1219,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
     history = None
     vendor_hosts: tuple[str, ...] = ()
     accepted: AcceptedReport | None = None
+    bound: tuple[BoundBar, ...] | None = None
     try:
         vintages = load_vintages(paths.vintages)
         check_registration_names(prereg, vintages=vintages)
@@ -1045,6 +1228,7 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
         if vintage is None:
             errors.append("no accepted vintage")
         else:
+            receipt = _check_vintage_receipt(ledger_records, ledger_identity, vintage, errors)
             if vintage.scope != "train-1":
                 errors.append("the guard authorizes only a train-1 vintage in PR B")
             snapshot_dir = research / "snapshots" / f"vintage-{vintage.number}"
@@ -1066,9 +1250,10 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
                     # run uses, not another registration's vintage.
                     if accepted.registration_sha256 != prereg.sha256 or accepted.registration_id != prereg.id:
                         errors.append("the acceptance report names a different registration")
-                    if isinstance(accepted, _Schema3Report):
-                        errors.extend(_schema8_report_errors(accepted, prereg, vintage, _manifest,
-                                                             history, resolutions.entries))
+                    if isinstance(accepted, _Schema3Report) and receipt is not None:
+                        bound = read_bound_bars(receipt.get("data"))
+                        errors.extend(_schema8_report_errors(
+                            accepted, prereg, vintage, _manifest, history, resolutions.entries, bound))
     except (GuardError, FileNotFoundError, OSError, PreregError) as exc:
         errors.append(f"vintage check failed: {exc}")
 
@@ -1077,48 +1262,8 @@ def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
         errors.extend(_quality_errors(history, prereg, resolutions.entries, research,
                                       vendor_hosts=vendor_hosts,
                                       source_url_validator=source_url_validator,
-                                      accepted=accepted, resolutions_file=paths.resolutions.name))
-
-    # 8. The ledger chain is intact, its identity equals the vintage entry, and the
-    #    newest vintage_accepted record matches the vintage snapshot, report and scope.
-    try:
-        from trada.research.ledger import Ledger
-        from trada.clock import SystemClock
-        ledger = Ledger(research, SystemClock())
-        ok, detail = ledger.verify()
-        if not ok:
-            errors.append(f"the ledger chain is broken: {detail}")
-        if vintage is not None and ledger.identity() != vintage.ledger_identity:
-            errors.append("the ledger identity differs from the vintage entry")
-        records = ledger.records()
-        # L-5: the ledger genesis must name the approved registration used for the run.
-        if records and records[0]["type"] == "genesis":
-            g = records[0]["data"]
-            if g.get("registration_sha256") != prereg.sha256 or g.get("registration") != prereg.id:
-                errors.append("the ledger genesis names a different registration")
-        if vintage is not None:
-            accepted_numbers = [r["data"].get("number") for r in records
-                                if r["type"] == "vintage_accepted"]
-            if accepted_numbers and max(accepted_numbers) != vintage.number:
-                errors.append("the committed newest vintage differs from the newest accepted receipt")
-            receipt = next((r for r in records
-                            if r["type"] == "vintage_accepted"
-                            and r["data"].get("number") == vintage.number), None)
-            if receipt is None:
-                errors.append("the ledger has no vintage_accepted record for this vintage")
-            else:
-                data = receipt["data"]
-                if (data.get("snapshot_digest") != vintage.snapshot_digest
-                        or data.get("acceptance_report_digest") != vintage.acceptance_report_digest
-                        or data.get("scope") != vintage.scope):
-                    errors.append("the vintage_accepted receipt does not match the vintage snapshot, report and scope")
-                # T62: each run starts after the acceptance of its OWN vintage.
-                own_starts = [r["seq"] for r in records if r["type"] == "run_started"
-                              and r["data"].get("identity", {}).get("vintage") == vintage.number]
-                if own_starts and min(own_starts) <= receipt["seq"]:
-                    errors.append("a run_started precedes its own vintage_accepted record (T62)")
-    except Exception as exc:
-        errors.append(f"ledger check failed: {exc}")
+                                      accepted=accepted, resolutions_file=paths.resolutions.name,
+                                      bound_bars=bound))
 
     return GuardResult(not errors, tuple(errors), vintage, snapshot_dir, prereg, files,
                        acceptance_digest, resolutions_sha256, evidence_sha256, vintages_sha256,
