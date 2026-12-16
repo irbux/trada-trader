@@ -927,6 +927,61 @@ def test_t11_extreme_vendor_price_after_read_refused_with_exit_64(
     assert not any(r["type"] == "vintage_accepted" for r in ledger_lines)
 
 
+@pytest.mark.parametrize("schema_version", ["schema7", "schema8"])
+@pytest.mark.parametrize("fetch_command", ["check", "snapshot"])
+def test_cache_digest_mismatch_preserves_exit_code_and_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    schema_version: str,
+    fetch_command: str,
+) -> None:
+    if schema_version == "schema7":
+        from tests import test_review_round5_research as legacy_fetch
+
+        repo, research, src, prereg = legacy_fetch._passing_fetch_env(tmp_path, monkeypatch)
+        rc_bars, out_bars, err_bars = capture(
+            trada_fetch.main, "bars", source_obj=src, registration=prereg.id
+        )
+        assert rc_bars == 0, out_bars + err_bars
+        cache_dir = Path(os.environ["TRADA_CACHE_DIR"])
+        source_name = prereg.data_source
+        registration_id = prereg.id
+    else:
+        env = passing_env(tmp_path, monkeypatch)
+        repo = env.repo
+        research = env.research
+        cache_dir = env.cache
+        source_name = env.src.name
+        registration_id = env.p.id
+
+    config_path = repo / "config" / "trada.toml"
+    rc_ok, out_ok, err_ok = capture(
+        cli.main,
+        ["--config", str(config_path), "fetch", "check", "--registration", registration_id],
+    )
+    assert rc_ok == 0, out_ok + err_ok
+
+    gen_id = (cache_dir / "v1" / source_name / "CURRENT").read_text(encoding="utf-8").strip()
+    bar_file = cache_dir / "v1" / source_name / "generations" / gen_id / "bars" / "SPY.csv"
+    bar_file.chmod(0o644)
+    bar_file.write_bytes(bar_file.read_bytes() + b"\n")
+
+    rc, out, err = capture(
+        cli.main,
+        ["--config", str(config_path), "fetch", fetch_command, "--registration", registration_id],
+    )
+    assert rc == 1, out + err
+    assert out == ""
+    assert err.strip() == "internal error: CacheError: SPY bars: file digest does not match"
+    assert not (research / "snapshots" / "vintage-1").exists()
+    ledger_lines = [
+        json.loads(line)
+        for line in (research / "ledger" / "run-ledger.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert not any(r["type"] == "vintage_accepted" for r in ledger_lines)
+
+
 # --- T12: schema-7 ledger passes with no bound_bars key ---
 
 def test_t12_schema7_ledger_passes_without_bound_bars(
