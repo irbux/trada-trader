@@ -874,12 +874,30 @@ def test_guard_accepts_passing_report(tmp_path: Path, monkeypatch: pytest.Monkey
     assert result.ok, result.errors
 
 
-def test_delivered_price_outside_report_precision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("with_correction", [False, True])
+def test_delivered_price_outside_report_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_correction: bool
+) -> None:
+    from trada.data.quality import REASON_PRICE_GAP, second_source_finding
+
     def precise(bar: Bar) -> Bar:
         assert bar.close is not None
         return replace(bar, close=bar.close.quantize(D("1e-19")))
 
-    env = _gap_env(tmp_path, monkeypatch, source_changes={(SYM, DAY): precise})
+    env = passing_env(tmp_path, monkeypatch, fetch=False, source_kwargs={"changes": {(SYM, DAY): precise}})
+    bar = env.src.fetch_bars(SYM, DAY, DAY)[0]
+    assert bar.open is not None and bar.close is not None
+    kibot_open = bar.open.quantize(D("0.01"))
+    kibot_close = (bar.close * D("0.95")).quantize(D("0.01"))
+    second = write_kibot(env.research, env.src, env.p, changes={SYM: {DAY: (kibot_open, kibot_close)}})
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(env.research, env.p, second)))
+    if with_correction:
+        gap = second_source_finding(SYM, bar, "close", REASON_PRICE_GAP, str(kibot_close))
+        new = bar.close.quantize(D(".01")) - D(".01")
+        correct(env, gap.record_digest, SYM, DAY, "close", str(new), bar=bar)
+        commit(env.repo, "correct a price with 19 decimal places")
+    rc_bars, out_bars, err_bars = capture(trada_fetch.main, "bars", source_obj=env.src)
+    assert rc_bars == 0, out_bars + err_bars
     for run in (env.check, env.snapshot):
         rc, out, _ = run()
         assert rc == 64 and "delivered price" in out, out

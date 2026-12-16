@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import builtins
+import io
 import json
 import logging
+import os
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date
@@ -20,10 +22,12 @@ from trada.config import SizingConfig, load_limits
 from trada.data.bars import Bar, regular_bar
 from trada.data.cache import PinnedReader
 from trada.data.quality import (
+    REASON_PRICE_GAP,
     check_second_source,
     large_move_flags,
     parse_report_price,
     second_source_bar_findings,
+    second_source_finding,
 )
 from trada.journal import GENESIS_HASH, record_hash
 from trada.research.guard import authorize_real_run
@@ -223,16 +227,52 @@ def test_t1_genuine_fixtures_bind_bars_without_opening_second_source(
         assert env.report()["second_source_check"]["applied"] == []
 
     second_dir = (env.research / "acceptance" / "second-source").resolve()
-    real_open = builtins.open
+    real_builtins_open = builtins.open
+    real_io_open = io.open
+    real_path_open = Path.open
+    real_path_read_bytes = Path.read_bytes
 
-    def guarded_open(file, *args, **kwargs):
-        if isinstance(file, (str, Path)):
+    def _forbid_second_source(file: object) -> None:
+        if isinstance(file, (str, os.PathLike)):
             resolved = Path(file).resolve()
             if second_dir == resolved or second_dir in resolved.parents:
                 raise AssertionError(f"guard opened second-source file {resolved}")
-        return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", guarded_open)
+    def guarded_builtins_open(file, *args, **kwargs):
+        _forbid_second_source(file)
+        return real_builtins_open(file, *args, **kwargs)
+
+    def guarded_io_open(file, *args, **kwargs):
+        _forbid_second_source(file)
+        return real_io_open(file, *args, **kwargs)
+
+    def guarded_path_open(self: Path, *args, **kwargs):
+        _forbid_second_source(self)
+        return real_path_open(self, *args, **kwargs)
+
+    def guarded_path_read_bytes(self: Path) -> bytes:
+        _forbid_second_source(self)
+        return real_path_read_bytes(self)
+
+    monkeypatch.setattr(builtins, "open", guarded_builtins_open)
+    monkeypatch.setattr(io, "open", guarded_io_open)
+    monkeypatch.setattr(Path, "open", guarded_path_open)
+    monkeypatch.setattr(Path, "read_bytes", guarded_path_read_bytes)
+
+    probe = second_dir / f"{SYM}.csv"
+    assert probe.is_file()
+    with pytest.raises(AssertionError, match="guard opened second-source file"):
+        probe.read_bytes()
+    with pytest.raises(AssertionError, match="guard opened second-source file"):
+        with probe.open("rb"):
+            pass
+    with pytest.raises(AssertionError, match="guard opened second-source file"):
+        with io.open(probe, "rb"):
+            pass
+    with pytest.raises(AssertionError, match="guard opened second-source file"):
+        with open(probe, "rb"):
+            pass
+
     result = guard(env)
     assert result.ok, result.errors
 
@@ -627,6 +667,134 @@ def test_t9_malformed_bound_bars_returns_guard_error_without_raising_or_leaking_
         assert secret not in joined, (secret, joined)
 
 
+def _run_backtest(env, monkeypatch: pytest.MonkeyPatch, state_dir: Path) -> tuple[int, str, str]:
+    monkeypatch.setenv("TRADA_CODE_COMMIT", "0000000")
+    state_dir.mkdir(exist_ok=True)
+    return capture(
+        cli.main,
+        [
+            "--config", str(env.repo / "config" / "trada.toml"),
+            "--state-dir", str(state_dir),
+            "backtest",
+            "--prereg", str(env.prereg_dir / "base-trend-002.toml"),
+            "--window", "train-1",
+            "--variant", "1",
+        ],
+    )
+
+
+def _ledger_records(env) -> list[dict]:
+    ledger = env.research / "ledger" / "run-ledger.jsonl"
+    return [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("case", [
+    "text_number",
+    "missing_number",
+    "duplicate_number",
+    "bool_number",
+])
+def test_malformed_vintage_accepted_receipt_refuses_before_run_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    env = passing_env(tmp_path, monkeypatch)
+    accept(env)
+
+    def mutate(recs: list[dict]) -> None:
+        last_va = [r for r in recs if r["type"] == "vintage_accepted"][-1]
+        if case == "bool_number":
+            last_va["data"]["number"] = True
+            return
+        extra = deepcopy(last_va)
+        extra["seq"] = recs[-1]["seq"] + 1
+        if case == "text_number":
+            extra["data"]["number"] = "2"
+        elif case == "missing_number":
+            extra["data"].pop("number")
+        elif case == "duplicate_number":
+            pass
+        recs.append(extra)
+
+    _rewrite_ledger_records(env, mutate)
+    rc, out, err = _run_backtest(env, monkeypatch, tmp_path / "state")
+    assert rc == 64, out + err
+    recs = _ledger_records(env)
+    assert not any(r["type"] == "run_started" for r in recs)
+    assert not any(r["type"] == "run_completed" for r in recs)
+    failed = [r for r in recs if r["type"] == "run_failed"]
+    assert failed and failed[-1]["data"].get("refused") is True
+    error_text = failed[-1]["data"]["error"]
+    assert "vintage_accepted" in error_text
+    assert "True" not in error_text
+
+
+def test_two_vintage_ledger_with_malformed_newer_receipt_refuses_before_run_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = passing_env(tmp_path, monkeypatch)
+    accept(env)
+
+    def shifted_open(bar: Bar) -> Bar:
+        assert bar.open is not None and bar.high is not None and bar.low is not None
+        new_open = (bar.open + D("0.50")).quantize(D("0.01"))
+        return replace(bar, open=new_open, high=max(bar.high, new_open), low=min(bar.low, new_open))
+
+    env.src.changes = {(SYM, DAY): shifted_open}
+    second = write_kibot(env.research, env.src, env.p)
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(env.research, env.p, second)))
+    rc_bars, out_bars, err_bars = capture(trada_fetch.main, "bars", source_obj=env.src)
+    assert rc_bars == 0, out_bars + err_bars
+    rc_snap, out_snap, err_snap = env.snapshot()
+    assert rc_snap == 0, out_snap + err_snap
+    assert not guard(env).ok
+
+    def corrupt_newer(recs: list[dict]) -> None:
+        va = [r for r in recs if r["type"] == "vintage_accepted"]
+        assert len(va) == 2 and va[-1]["data"]["number"] == 2
+        va[-1]["data"]["number"] = "2"
+
+    _rewrite_ledger_records(env, corrupt_newer)
+    rc, out, err = _run_backtest(env, monkeypatch, tmp_path / "state")
+    assert rc == 64, out + err
+    recs = _ledger_records(env)
+    assert not any(r["type"] == "run_started" for r in recs)
+    assert not any(r["type"] == "run_completed" for r in recs)
+    failed = [r for r in recs if r["type"] == "run_failed"]
+    assert failed and failed[-1]["data"].get("refused") is True
+    assert "malformed vintage_accepted" in failed[-1]["data"]["error"]
+
+
+@pytest.mark.parametrize("bad_identity", [None, []])
+def test_malformed_run_started_identity_refuses_before_run_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_identity: object
+) -> None:
+    env = passing_env(tmp_path, monkeypatch)
+    accept(env)
+
+    def add_bad_start(recs: list[dict]) -> None:
+        last = recs[-1]
+        recs.append({
+            "v": last["v"],
+            "seq": last["seq"] + 1,
+            "ts": last["ts"],
+            "type": "run_started",
+            "data": {"identity": bad_identity, "variant": 1, "window": "train-1", "pair": [1, 0]},
+            "prev_hash": "",
+            "hash": "",
+        })
+
+    _rewrite_ledger_records(env, add_bad_start)
+    starts_before = sum(1 for r in _ledger_records(env) if r["type"] == "run_started")
+    rc, out, err = _run_backtest(env, monkeypatch, tmp_path / "state")
+    assert rc == 64, out + err
+    recs = _ledger_records(env)
+    assert sum(1 for r in recs if r["type"] == "run_started") == starts_before
+    assert not any(r["type"] == "run_completed" for r in recs)
+    failed = [r for r in recs if r["type"] == "run_failed"]
+    assert failed and failed[-1]["data"].get("refused") is True
+    assert "malformed run_started" in failed[-1]["data"]["error"]
+
+
 # --- T10: one ledger read during authorize_real_run ---
 
 def test_t10_guard_reads_ledger_exactly_once(
@@ -653,8 +821,10 @@ def test_t10_guard_reads_ledger_exactly_once(
 def test_t11_extreme_second_source_price_refused_with_exit_64(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_price: str
 ) -> None:
-    env = _gap_env(tmp_path, monkeypatch)
-    confirm(env, env.findings(reason="price_gap")[0])
+    env = passing_env(tmp_path, monkeypatch)
+    bar = env.bar(SYM, DAY)
+    finding = second_source_finding(SYM, bar, "close", REASON_PRICE_GAP, str(D(bad_price)))
+    confirm(env, finding)
     commit(env.repo, "valid confirmation")
 
     spec = json.loads((env.research / "field-evidence.json").read_text())["second_source"]
@@ -684,6 +854,7 @@ def test_t11_extreme_second_source_price_refused_with_exit_64(
         rc, out, err = run()
         combined = out + err
         assert rc == 64, combined
+        assert "plain decimal form" in combined, combined
         assert "Overflow" not in combined
         assert bad_price not in combined
     assert not (env.research / "snapshots" / "vintage-1").exists()
