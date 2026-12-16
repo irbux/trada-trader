@@ -465,3 +465,21 @@ def _rewrite_ledger(ledger: Path, old: str, new: str) -> None:
         prev = rec["hash"]
         out.append(canonical_dumps(rec))
     ledger.write_text("\n".join(out) + "\n")
+
+
+def rewrite_bound_bars(env: Env, change) -> None:
+    """Change ``bound_bars`` in the newest ``vintage_accepted`` record and recompute the chain."""
+    from trada.journal import GENESIS_HASH, record_hash
+    ledger = env.research / "ledger" / "run-ledger.jsonl"
+    lines = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()]
+    target = max(i for i, rec in enumerate(lines) if rec["type"] == "vintage_accepted")
+    change(lines[target]["data"]["bound_bars"])
+    prev = GENESIS_HASH
+    out = []
+    for rec in lines:
+        rec["prev_hash"] = prev
+        body = {k: v for k, v in rec.items() if k != "hash"}
+        rec["hash"] = record_hash(body)
+        prev = rec["hash"]
+        out.append(canonical_dumps(rec))
+    ledger.write_text("\n".join(out) + "\n")

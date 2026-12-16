@@ -322,8 +322,9 @@ def test_review_2_a_bad_date_that_does_not_follow_the_cutoff_session_keeps_its_l
 def test_review_2_a_bad_price_before_the_cutoff_keeps_its_line_message(tmp_path):
     raw = _row_text("01/31/2011,$120,121,119,120.5,10\r\n")
     spec, acc = _spec(tmp_path, raw=raw)
-    with pytest.raises(SecondSourceError, match=r"line 1: '\$120' is not a number"):
+    with pytest.raises(SecondSourceError, match=r"line 1: a price must be finite and positive") as caught:
         _load(spec, acc)
+    assert "$120" not in str(caught.value)
 
 
 @pytest.mark.parametrize("row", ["01/31/2011,\u20ac120,121,119,120.5,10", "02/01/2011,120,121,119,120.5,10 \u20ac"])
