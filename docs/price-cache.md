@@ -263,6 +263,7 @@ The saved copy decides the form of the heading:
   - `heading` is `SERIES ADJUSTMENT`, 1 space, the memo number (such as `1234-56`) and 1
     line break. The heading states no date.
   - The UTF-8 bytes of `heading` + `quoted` are the first bytes of the saved copy.
+  - H2 refuses `quoted` when it holds any non-ASCII character.
   - `quoted` starts with a valid notice date. This opening date is the only notice date.
     H2 fails closed: after it, `quoted` holds no 4-digit year 19xx or 20xx and no digit
     groups joined by `/`, `-` or `.` (such as `7/21`, `07.21` or `2008-07`). So it states
