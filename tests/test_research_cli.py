@@ -16,7 +16,7 @@ import pytest
 
 from trada.cli import main
 from trada.clock import FixedClock
-from trada.research.ledger import Ledger, init_ledger
+from trada.research.ledger import Ledger, LedgerError, init_ledger
 from tests.support.backtest import D, calendar
 
 REPO = Path(__file__).resolve().parent.parent
@@ -92,6 +92,19 @@ def test_t56_ledger_chain(tmp_path):
     ledger.path.write_text("\n".join(lines) + "\n")
     ok2, _ = ledger.verify()
     assert not ok2
+
+
+def test_ledger_append_refuses_missing_final_newline(tmp_path):
+    clock = FixedClock(NOW)
+    init_ledger(tmp_path, clock, "base-trend-001", "sha256:reg")
+    ledger = Ledger(tmp_path, clock)
+    unterminated = ledger.path.read_bytes().removesuffix(b"\n")
+    ledger.path.write_bytes(unterminated)
+    assert ledger.verify()[0]
+
+    with pytest.raises(LedgerError):
+        ledger.append("fetch", {})
+    assert ledger.path.read_bytes() == unterminated
 
 
 def test_t56_init_refuses_second_time(tmp_path):
