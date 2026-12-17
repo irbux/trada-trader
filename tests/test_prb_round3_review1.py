@@ -331,7 +331,11 @@ def test_staged_snapshot_recovers_an_orphan_directory(tmp_path, monkeypatch, cap
     f = orphan / "partial.txt"
     f.write_text("interrupted")
     f.chmod(0o444)
-    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 64
+    out = capsys.readouterr().out
+    assert "--recover-unfinished" in out
+    assert f.read_text() == "interrupted"
+    assert trada_fetch.main("snapshot", source_obj=src, recover_unfinished=0) == 0
     assert (orphan / "manifest.json").is_file()
     accepted = [r for r in Ledger(research, FixedClock(NOW)).records() if r["type"] == "vintage_accepted"]
     assert accepted and accepted[-1]["data"]["number"] == 1
