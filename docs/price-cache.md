@@ -57,17 +57,20 @@ training acceptance decision nor any training result.
    `vintage_accepted` record, and print the `vintages.toml` entry. It checks its running
    build and settings against the build authorization. A failed check writes nothing.
    Before and under the exclusive allocation lock on `TRADA_RESEARCH_DIR`,
-   `trada fetch snapshot` checks that `ledger/.lock` is not a symbolic link and checks
-   all `vintage_accepted` receipt numbers. It refuses a linked ledger lock or malformed,
-   duplicate, missing or gapped numbers with exit 64. For `prereg/<id>.vintages.toml`, a
-   missing file, a zero-byte file and a valid file with no entries each mean no committed
-   vintage. An invalid or unreadable `vintages.toml` file, or an entry with no ledger
-   receipt, refuses with exit 64. A refusal before publication creates no files and no
-   folders. `trada fetch snapshot` publishes with an atomic no-replace rename and never
-   removes or replaces an existing vintage folder. When `snapshots/vintage-<next>`
-   exists, the command refuses with exit 64 and changes no data. Follow "Manual snapshot
-   recovery runbook" below. On a staging error or target collision, the command removes
-   only its own temporary staging folder.
+   `trada fetch snapshot` walks the whole research folder without following links and
+   checks all `vintage_accepted` receipt numbers. It refuses with exit 64 if any
+   symbolic link exists in the research folder, if the scan cannot complete, or if
+   receipt numbers are malformed, duplicate, missing or gapped. For
+   `prereg/<id>.vintages.toml`, a missing file, a zero-byte file and a valid file with
+   no entries each mean no committed vintage. An invalid or unreadable `vintages.toml`
+   file, or an entry with no ledger receipt, refuses with exit 64. A refusal before
+   publication creates no files and no folders. `trada fetch snapshot` creates its
+   temporary staging root exclusively, publishes with an atomic no-replace rename, and
+   never removes or replaces an existing vintage folder. When
+   `snapshots/vintage-<next>` exists, the command refuses with exit 64 and changes no
+   data. Follow "Manual snapshot recovery runbook" below. On a staging error or target
+   collision, the command removes only a staging folder created by the current
+   operation.
 
 Prerequisites for every fetch command: the approval (commit 2), the reviewed build
 (commit 3), and a ledger whose genesis matches the registration. The registration,
@@ -173,53 +176,80 @@ author = "<author name>"
 
 ### Manual snapshot recovery runbook
 
-Follow these steps when `trada fetch snapshot` refuses because `snapshots/vintage-<n>` already exists. Stop immediately on any command error, nonzero exit, incomplete scan or disagreement.
+Follow these steps when `trada fetch snapshot` refuses because the target snapshot folder already exists. The refusal does not print the target number. Stop immediately on any command error, nonzero exit, incomplete scan or disagreement.
 
 1. Stop all other writers. Confirm that no other `fetch`, research command, backup restore or scheduled job is running. Stop if any writer is active or uncertain.
-2. Take the exclusive allocation lock on `TRADA_RESEARCH_DIR` and open a locked shell. Stop if the command returns a nonzero exit (the lock is busy) or fails. Run steps 3 to 6 inside this shell, then exit it in step 7.
+2. Take the exclusive allocation lock on `TRADA_RESEARCH_DIR` and open a locked shell. Stop if this command exits nonzero (the lock is busy) or fails. Run steps 3 to 6 inside this shell, then exit it in step 7. The shell flags and `|| exit 1` end the shell on any failed command, release the lock and stop the procedure.
 
 ```sh
-flock -n "$TRADA_RESEARCH_DIR" bash
+flock -n "$TRADA_RESEARCH_DIR" bash -o errexit -o nounset -o pipefail
 ```
 
-3. Find the target number `<n>` from `$TRADA_RESEARCH_DIR/ledger/run-ledger.jsonl`. Verify the ledger chain and list the contiguous `vintage_accepted` receipts `1..k`. Set `<n>` to `k + 1`. For the first vintage (zero `vintage_accepted` receipts), `<n>` is `1`. Confirm that `<n>` matches the refused folder `snapshots/vintage-<n>` and that this path is a real directory, not a symbolic link. Stop on any command error, nonzero exit or disagreement.
+3. Find the target number `<n>` inside the lock. Run `trada research verify` first to verify the ledger chain and reports. Then print the `vintage_accepted` receipt numbers from `$TRADA_RESEARCH_DIR/ledger/run-ledger.jsonl`. Confirm that the printed numbers are contiguous `1..k` and set `<n>` to `k + 1`. For zero `vintage_accepted` receipts, set `<n>` to `1`. Confirm that `snapshots/vintage-<n>` is a real directory and not a symbolic link.
 
 ```sh
-test -d "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>" && \
-  test ! -L "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>"
+trada research verify || exit 1
+python3 -c '
+import json, os, pathlib
+p = pathlib.Path(os.environ["TRADA_RESEARCH_DIR"]) / "ledger" / "run-ledger.jsonl"
+for line in p.read_text(encoding="utf-8").splitlines():
+    if not line.strip():
+        continue
+    rec = json.loads(line)
+    if rec.get("type") == "vintage_accepted":
+        print(repr(rec.get("data", {}).get("number")))
+' || exit 1
+test -d "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>" || exit 1
+test ! -L "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>" || exit 1
 ```
 
-4. Check the committed vintage list on `origin/main`. Run `git fetch origin` first and stop if it fails. Check whether `prereg/<id>.vintages.toml` exists in `origin/main` with `git ls-tree`. Stop if `git ls-tree` exits nonzero. If `git ls-tree` prints nothing, the file is confirmed absent in `origin/main` (no committed vintage). Otherwise read the file with `git show` and stop if that read fails. Stop if `origin/main` or any `vintage_accepted` receipt in `ledger/run-ledger.jsonl` names `<n>`: that folder is a committed vintage. Never move a folder named by either source.
+4. Check the committed vintage list on `origin/main`. Run these commands from any folder of the checkout. Fetch `main` explicitly, pin `MAIN`, and check `prereg/<id>.vintages.toml` in that commit. If `git ls-tree` exits 0 and prints nothing, `origin/main` has no vintage list. Otherwise read the file with `git show`. Stop if `origin/main` or any `vintage_accepted` receipt in `ledger/run-ledger.jsonl` names `<n>`. Never move a folder named by either source.
 
 ```sh
-git fetch origin
-git ls-tree origin/main -- "prereg/<id>.vintages.toml"
-# Run only when git ls-tree printed an entry:
-git show "origin/main:prereg/<id>.vintages.toml"
+git fetch origin refs/heads/main:refs/remotes/origin/main || exit 1
+MAIN=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}') || exit 1
+git ls-tree --full-tree "$MAIN" -- "prereg/<id>.vintages.toml" || exit 1
+# Only if the command above listed the file
+git show "$MAIN:prereg/<id>.vintages.toml" || exit 1
 ```
 
-5. Check for symbolic links and hard links. Run all four commands below. Each command must exit 0 and print nothing. Stop on any output, command error, nonzero exit or incomplete scan.
+5. Scan for symbolic links and hard links. Check the whole research folder for any symbolic link with `find "$TRADA_RESEARCH_DIR" -type l`. Scan all of `snapshots/` for regular files with a link count above 1. Each scan must exit 0 and print nothing. Any output or nonzero exit stops the shell.
 
 ```sh
-find "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>" -type l
-find "$TRADA_RESEARCH_DIR/snapshots" -path "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>" -prune -o -type l -ls
-find "$TRADA_RESEARCH_DIR/ledger" -maxdepth 1 -name .lock -type l
-find "$TRADA_RESEARCH_DIR/snapshots" -type f -links +1
+test ! -L "${TRADA_RESEARCH_DIR%/}" || exit 1
+SYMLINKS=$(find "$TRADA_RESEARCH_DIR" -type l) || exit 1
+test -z "$SYMLINKS" || exit 1
+HARDLINKS=$(find "$TRADA_RESEARCH_DIR/snapshots" -type f -links +1) || exit 1
+test -z "$HARDLINKS" || exit 1
 ```
 
-   The first two commands check for symbolic links in the target folder or elsewhere under `snapshots/`. The third command checks `ledger/.lock`. The fourth command scans all of `snapshots/` for regular files with a link count above 1.
-6. Move the target folder to a new archive path with a UTC timestamp to the second. Never delete the folder. Stop if the destination already exists, if `mv -T -n` fails, or if any command or verification check exits nonzero.
+6. Move the target folder to a new archive path under `$TRADA_RESEARCH_DIR/abandoned-snapshots`. Require `abandoned-snapshots` to be a real directory directly in `TRADA_RESEARCH_DIR` on the same file system, not a link. Never delete the folder. Read the UTC timestamp and the source inode into variables and confirm both are non-empty before the move. Move with `mv -T -n` and verify the moved inode after the move.
 
 ```sh
-mkdir -p "$TRADA_RESEARCH_DIR/abandoned-snapshots"
+ARCHIVE="$TRADA_RESEARCH_DIR/abandoned-snapshots"
+test ! -L "$ARCHIVE" || exit 1
+mkdir -p "$ARCHIVE" || exit 1
+test -d "$ARCHIVE" || exit 1
+test ! -L "$ARCHIVE" || exit 1
 SRC="$TRADA_RESEARCH_DIR/snapshots/vintage-<n>"
-DST="$TRADA_RESEARCH_DIR/abandoned-snapshots/vintage-<n>-$(date -u +%Y-%m-%dT%H%M%SZ)"
-test ! -e "$DST" && test ! -L "$DST"
-INODE_BEFORE="$(stat -c %i "$SRC")"
-mv -T -n "$SRC" "$DST"
-test ! -e "$SRC" && test ! -L "$SRC"
-INODE_AFTER="$(stat -c %i "$DST")"
-test "$INODE_BEFORE" = "$INODE_AFTER"
+SRC_DEV=$(stat -c %d "$SRC") || exit 1
+test -n "$SRC_DEV" || exit 1
+ARCHIVE_DEV=$(stat -c %d "$ARCHIVE") || exit 1
+test -n "$ARCHIVE_DEV" || exit 1
+test "$SRC_DEV" = "$ARCHIVE_DEV" || exit 1
+TS=$(date -u +%Y-%m-%dT%H%M%SZ) || exit 1
+test -n "$TS" || exit 1
+DST="$ARCHIVE/vintage-<n>-$TS"
+test ! -e "$DST" || exit 1
+test ! -L "$DST" || exit 1
+INODE_BEFORE=$(stat -c %i "$SRC") || exit 1
+test -n "$INODE_BEFORE" || exit 1
+mv -T -n "$SRC" "$DST" || exit 1
+test ! -e "$SRC" || exit 1
+test ! -L "$SRC" || exit 1
+INODE_AFTER=$(stat -c %i "$DST") || exit 1
+test -n "$INODE_AFTER" || exit 1
+test "$INODE_BEFORE" = "$INODE_AFTER" || exit 1
 ```
 
 7. Exit the locked shell with `exit` to release the allocation lock. Stop if any earlier step failed or exited nonzero. Then run `trada fetch snapshot` again.

@@ -515,6 +515,8 @@ _EXISTING_TARGET_REFUSAL = (
     "the target snapshot folder already exists; "
     "follow the manual recovery runbook in docs/price-cache.md"
 )
+_SYMLINK_REFUSAL = "the research directory must not contain symbolic links"
+_SCAN_ERROR_REFUSAL = "cannot scan the research directory for symbolic links"
 
 
 def _rename_noreplace(src: Path, dst: Path) -> None:
@@ -618,26 +620,56 @@ def decide_snapshot_recovery(
     return PublishSnapshot(number=number)
 
 
+def _check_research_no_symlinks(research: Path) -> RefuseSnapshot | None:
+    """Walk the research folder without following links and refuse any link or scan error."""
+    scan_failed = False
+
+    def on_error(err: OSError) -> None:
+        nonlocal scan_failed
+        scan_failed = True
+        raise err
+
+    try:
+        root_st = os.lstat(research)
+        if stat.S_ISLNK(root_st.st_mode):
+            return RefuseSnapshot(_SYMLINK_REFUSAL)
+        if not stat.S_ISDIR(root_st.st_mode):
+            return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+        for root, dirnames, filenames in os.walk(
+            research,
+            followlinks=False,
+            onerror=on_error,
+        ):
+            if scan_failed:
+                return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+            root_path = Path(root)
+            if stat.S_ISLNK(os.lstat(root_path).st_mode):
+                return RefuseSnapshot(_SYMLINK_REFUSAL)
+            for name in (*dirnames, *filenames):
+                if stat.S_ISLNK(os.lstat(root_path / name).st_mode):
+                    return RefuseSnapshot(_SYMLINK_REFUSAL)
+    except OSError:
+        return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+    if scan_failed:
+        return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+    return None
+
+
 def _evaluate_snapshot_decision(
+    research: Path,
     prereg: Prereg,
     vintages_path: Path,
     ledger: Ledger,
     snapshots_dir: Path,
 ) -> SnapshotRecoveryDecision:
-    """Verify ledger and local vintages file, then compute the snapshot publication decision."""
+    """Verify research link rule, ledger and local vintages file, then decide publication."""
     from trada.canonical import CanonicalError
     from trada.prereg import PreregError, check_registration_names, load_vintages
     from trada.research.ledger import verify_records
 
-    lock_path = ledger.dir / ".lock"
-    try:
-        lock_is_symlink = stat.S_ISLNK(os.lstat(lock_path).st_mode)
-    except FileNotFoundError:
-        lock_is_symlink = False
-    except OSError:
-        return RefuseSnapshot("cannot inspect the ledger lock path")
-    if lock_is_symlink:
-        return RefuseSnapshot("the ledger lock path must not be a symbolic link")
+    symlink_refusal = _check_research_no_symlinks(research)
+    if symlink_refusal is not None:
+        return symlink_refusal
 
     try:
         records = ledger.records()
@@ -705,6 +737,7 @@ def _fetch_snapshot(
     cutoff_text = cutoff.isoformat()
     snapshots_dir = research / "snapshots"
     pre_decision = _evaluate_snapshot_decision(
+        research,
         prereg,
         paths.vintages,
         ledger,
@@ -713,12 +746,20 @@ def _fetch_snapshot(
     if isinstance(pre_decision, RefuseSnapshot):
         print(f"refused: {pre_decision.reason}")
         return 64
-    fd = os.open(research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and research.is_symlink():
+            print(f"refused: {_SYMLINK_REFUSAL}")
+        else:
+            print(f"refused: {_SCAN_ERROR_REFUSAL}")
+        return 64
     locked = False
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         locked = True
         decision = _evaluate_snapshot_decision(
+            research,
             prereg,
             paths.vintages,
             ledger,
@@ -736,10 +777,11 @@ def _fetch_snapshot(
         predecessor = number - 1
         snap = snapshots_dir / f"vintage-{number}"
         staging = snapshots_dir / f".staging-{uuid.uuid4().hex}"
+        os.mkdir(staging)
         files: list[dict] = []
         try:
-            (staging / "bars").mkdir(parents=True)
-            (staging / "events").mkdir(parents=True)
+            os.mkdir(staging / "bars")
+            os.mkdir(staging / "events")
             for symbol in reader.symbols():
                 hist = res["history"]
                 bars = tuple(b for b in hist.bars_of(symbol) if b.day <= cutoff)

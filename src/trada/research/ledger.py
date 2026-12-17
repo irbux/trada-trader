@@ -69,19 +69,44 @@ class Ledger:
         self.path = self.dir / LEDGER_NAME
         self.clock = clock
 
+    def _open_ledger_dir_fd(self) -> int:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            return os.open(self.dir, flags)
+        except FileNotFoundError:
+            self.dir.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.mkdir(self.dir)
+            except FileExistsError:
+                pass
+            try:
+                return os.open(self.dir, flags)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR) and self.dir.is_symlink():
+                    raise LedgerError("the ledger directory must not be a symbolic link") from exc
+                raise
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR) and self.dir.is_symlink():
+                raise LedgerError("the ledger directory must not be a symbolic link") from exc
+            raise
+
     @contextmanager
     def _lock(self) -> Iterator[None]:
-        self.dir.mkdir(parents=True, exist_ok=True)
+        dir_fd = self._open_ledger_dir_fd()
         try:
-            fd = os.open(
-                self.dir / ".lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-                0o644,
-            )
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise LedgerError("the ledger lock path must not be a symbolic link") from exc
-            raise
+            try:
+                fd = os.open(
+                    ".lock",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                    0o644,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise LedgerError("the ledger lock path must not be a symbolic link") from exc
+                raise
+        finally:
+            os.close(dir_fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -127,7 +152,21 @@ class Ledger:
                   "type": record_type, "data": payload, "prev_hash": prev_hash}
         record["hash"] = record_hash(record)
         line = (canonical_dumps(record) + "\n").encode("utf-8")
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        dir_fd = self._open_ledger_dir_fd()
+        try:
+            try:
+                fd = os.open(
+                    LEDGER_NAME,
+                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                    0o644,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise LedgerError("the ledger file must not be a symbolic link") from exc
+                raise
+        finally:
+            os.close(dir_fd)
         try:
             view = memoryview(line)
             while view:
