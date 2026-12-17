@@ -18,8 +18,10 @@ The simplified data path (owner decision 2026-12-10):
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
+import stat
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -31,6 +33,7 @@ from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hos
 if TYPE_CHECKING:
     from trada.prereg import Prereg
     from trada.research.ledger import Ledger
+    from trada_fetch.source import Source
 
 SEAL_AFTER = date(2011, 2, 1)
 
@@ -506,6 +509,43 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path)
 
 
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_EXISTING_TARGET_REFUSAL = (
+    "the target snapshot folder already exists; "
+    "follow the manual recovery runbook in docs/price-cache.md"
+)
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Atomically rename ``src`` to ``dst`` without replacing an existing target."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc = renameat2(
+        _AT_FDCWD,
+        os.fsencode(src),
+        _AT_FDCWD,
+        os.fsencode(dst),
+        _RENAME_NOREPLACE,
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+
 @dataclass(frozen=True, slots=True)
 class PublishSnapshot:
     number: int
@@ -574,10 +614,7 @@ def decide_snapshot_recovery(
 
     snap = snapshots_dir / f"vintage-{number}"
     if snap.exists() or snap.is_symlink():
-        return RefuseSnapshot(
-            "the target snapshot folder already exists; "
-            "follow the manual recovery runbook in docs/price-cache.md"
-        )
+        return RefuseSnapshot(_EXISTING_TARGET_REFUSAL)
     return PublishSnapshot(number=number)
 
 
@@ -591,6 +628,16 @@ def _evaluate_snapshot_decision(
     from trada.canonical import CanonicalError
     from trada.prereg import PreregError, check_registration_names, load_vintages
     from trada.research.ledger import verify_records
+
+    lock_path = ledger.dir / ".lock"
+    try:
+        lock_is_symlink = stat.S_ISLNK(os.lstat(lock_path).st_mode)
+    except FileNotFoundError:
+        lock_is_symlink = False
+    except OSError:
+        return RefuseSnapshot("cannot inspect the ledger lock path")
+    if lock_is_symlink:
+        return RefuseSnapshot("the ledger lock path must not be a symbolic link")
 
     try:
         records = ledger.records()
@@ -626,7 +673,7 @@ def _fetch_snapshot(
     prereg_dir: Path,
     cache: Path,
     research: Path,
-    source_obj=None,
+    source_obj: Source | None = None,
 ) -> int:
     """The owner's acceptance act (A.11 step 7, item 4). It runs every check on exactly
     the bounded train-1 rows in this same process and writes the snapshot, the report
@@ -666,11 +713,11 @@ def _fetch_snapshot(
     if isinstance(pre_decision, RefuseSnapshot):
         print(f"refused: {pre_decision.reason}")
         return 64
-    snapshots_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = snapshots_dir / ".allocate.lock"
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    locked = False
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
         decision = _evaluate_snapshot_decision(
             prereg,
             paths.vintages,
@@ -685,13 +732,14 @@ def _fetch_snapshot(
                 pass
             case _:
                 assert_never(decision)
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
         predecessor = number - 1
         snap = snapshots_dir / f"vintage-{number}"
         staging = snapshots_dir / f".staging-{uuid.uuid4().hex}"
-        (staging / "bars").mkdir(parents=True)
-        (staging / "events").mkdir(parents=True)
         files: list[dict] = []
         try:
+            (staging / "bars").mkdir(parents=True)
+            (staging / "events").mkdir(parents=True)
             for symbol in reader.symbols():
                 hist = res["history"]
                 bars = tuple(b for b in hist.bars_of(symbol) if b.day <= cutoff)
@@ -745,13 +793,21 @@ def _fetch_snapshot(
             for path in staging.rglob("*"):
                 if path.is_file():
                     path.chmod(0o444)
-            os.rename(staging, snap)
+            try:
+                _rename_noreplace(staging, snap)
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                    _remove_tree(staging)
+                    print(f"refused: {_EXISTING_TARGET_REFUSAL}")
+                    return 64
+                raise
         except BaseException:
             _remove_tree(staging)
             raise
         ledger.append("vintage_accepted", receipt_data)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
     print(f"fetch snapshot: vintage-{number} accepted (scope {scope}, read-only, rows <= {cutoff_text})")
     print(f"the owner commits this entry as prereg/{paths.vintages.name} (commit 4):")
@@ -793,6 +849,9 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
     if missing:
         for item in missing:
             print(f"refused: {item}")
+        return 64
+    if prereg is None:
+        print("refused: the registration could not be loaded")
         return 64
     # Use the approved registration object the authorization step returned; never reopen
     # the file, so a concurrent replacement cannot change the bytes fetch uses (X4).

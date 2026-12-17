@@ -9,6 +9,7 @@ before the command prints.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -71,7 +72,16 @@ class Ledger:
     @contextmanager
     def _lock(self) -> Iterator[None]:
         self.dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.dir / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fd = os.open(
+                self.dir / ".lock",
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o644,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise LedgerError("the ledger lock path must not be a symbolic link") from exc
+            raise
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
