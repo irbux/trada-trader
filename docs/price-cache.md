@@ -57,10 +57,12 @@ training acceptance decision nor any training result.
    `vintage_accepted` record, and print the `vintages.toml` entry. It checks its running
    build and settings against the build authorization. A failed check writes nothing.
    Before and under the exclusive allocation lock on `TRADA_RESEARCH_DIR`,
-   `trada fetch snapshot` walks the whole research folder without following links and
+   `trada fetch snapshot` walks the whole research folder without following links,
+   checks that `ledger/run-ledger.jsonl` and `ledger/.lock` have link count 1, and
    checks all `vintage_accepted` receipt numbers. It refuses with exit 64 if any
-   symbolic link exists in the research folder, if the scan cannot complete, or if
-   receipt numbers are malformed, duplicate, missing or gapped. For
+   symbolic link exists in the research folder, if the ledger file or lock has hard
+   links, if the scan cannot complete, or if receipt numbers are malformed, duplicate,
+   missing or gapped. For
    `prereg/<id>.vintages.toml`, a missing file, a zero-byte file and a valid file with
    no entries each mean no committed vintage. An invalid or unreadable `vintages.toml`
    file, or an entry with no ledger receipt, refuses with exit 64. A refusal before
@@ -178,6 +180,11 @@ author = "<author name>"
 
 Follow these steps when `trada fetch snapshot` refuses because the target snapshot folder already exists. The refusal does not print the target number. Stop immediately on any command error, nonzero exit, incomplete scan or disagreement.
 
+Operational limits for restores:
+
+- Never perform a restore while `trada fetch snapshot` or any research command runs.
+- After every restore, verify that `ledger/` is readable and writable by the owner (for example mode `0700`) before the next command.
+
 1. Stop all other writers. Confirm that no other `fetch`, research command, backup restore or scheduled job is running. Stop if any writer is active or uncertain.
 2. Take the exclusive allocation lock on `TRADA_RESEARCH_DIR` and open a locked shell. Stop if this command exits nonzero (the lock is busy) or fails. Run steps 3 to 6 inside this shell, then exit it in step 7. The shell flags and `|| exit 1` end the shell on any failed command, release the lock and stop the procedure.
 
@@ -203,14 +210,44 @@ test -d "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>" || exit 1
 test ! -L "$TRADA_RESEARCH_DIR/snapshots/vintage-<n>" || exit 1
 ```
 
-4. Check the committed vintage list on `origin/main`. Run these commands from any folder of the checkout. Fetch `main` explicitly, pin `MAIN`, and check `prereg/<id>.vintages.toml` in that commit. If `git ls-tree` exits 0 and prints nothing, `origin/main` has no vintage list. Otherwise read the file with `git show`. Stop if `origin/main` or any `vintage_accepted` receipt in `ledger/run-ledger.jsonl` names `<n>`. Never move a folder named by either source.
+4. Check every committed vintage list on `origin/main` and verify the target registration. Run these commands from any folder of the checkout. Fetch `main` explicitly, pin `MAIN`, list every `prereg/*.vintages.toml` in that commit, and read each file with `git show`. Stop if any list in `origin/main` or any `vintage_accepted` receipt in `ledger/run-ledger.jsonl` names `<n>`. Then compare the registration id in `snapshots/vintage-<n>/report.json` with the registration of the ledger genesis record. Stop if they differ or if either cannot be read. Never move a folder named by any committed list or receipt, or owned by another registration.
 
 ```sh
 git fetch origin refs/heads/main:refs/remotes/origin/main || exit 1
 MAIN=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}') || exit 1
-git ls-tree --full-tree "$MAIN" -- "prereg/<id>.vintages.toml" || exit 1
-# Only if the command above listed the file
-git show "$MAIN:prereg/<id>.vintages.toml" || exit 1
+PREREG_ENTRIES=$(git ls-tree --full-tree --name-only "$MAIN" -- prereg/) || exit 1
+while IFS= read -r path; do
+    case "$path" in
+        prereg/*.vintages.toml)
+            printf '=== %s ===\n' "$path" || exit 1
+            git show "$MAIN:$path" || exit 1
+            ;;
+    esac
+done <<< "$PREREG_ENTRIES" || exit 1
+python3 -c '
+import json, os, pathlib, sys
+research = pathlib.Path(os.environ["TRADA_RESEARCH_DIR"])
+ledger_path = research / "ledger" / "run-ledger.jsonl"
+report_path = research / "snapshots" / "vintage-<n>" / "report.json"
+lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+if not lines:
+    sys.exit("ledger has no genesis record")
+genesis = json.loads(lines[0])
+if not isinstance(genesis, dict) or genesis.get("type") != "genesis":
+    sys.exit("first ledger record is not genesis")
+genesis_data = genesis.get("data")
+genesis_reg = genesis_data.get("registration") if isinstance(genesis_data, dict) else None
+report = json.loads(report_path.read_text(encoding="utf-8"))
+report_reg_obj = report.get("registration") if isinstance(report, dict) else None
+report_reg = report_reg_obj.get("id") if isinstance(report_reg_obj, dict) else None
+if not isinstance(genesis_reg, str) or not genesis_reg:
+    sys.exit("cannot read ledger genesis registration")
+if not isinstance(report_reg, str) or not report_reg:
+    sys.exit("cannot read target report.json registration")
+if report_reg != genesis_reg:
+    sys.exit(f"registration mismatch: report={report_reg!r} genesis={genesis_reg!r}")
+print(f"registration matches: {genesis_reg}")
+' || exit 1
 ```
 
 5. Scan for symbolic links and hard links. Check the whole research folder for any symbolic link with `find "$TRADA_RESEARCH_DIR" -type l`. Scan all of `snapshots/` for regular files with a link count above 1. Each scan must exit 0 and print nothing. Any output or nonzero exit stops the shell.

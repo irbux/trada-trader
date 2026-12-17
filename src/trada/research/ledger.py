@@ -107,11 +107,16 @@ class Ledger:
                 raise
         finally:
             os.close(dir_fd)
+        locked = False
         try:
+            if os.fstat(fd).st_nlink > 1:
+                raise LedgerError("the ledger lock file must not have hard links")
             fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     def records(self) -> list[dict[str, Any]]:
@@ -168,6 +173,8 @@ class Ledger:
         finally:
             os.close(dir_fd)
         try:
+            if os.fstat(fd).st_nlink > 1:
+                raise LedgerError("the ledger file must not have hard links")
             view = memoryview(line)
             while view:
                 view = view[os.write(fd, view):]

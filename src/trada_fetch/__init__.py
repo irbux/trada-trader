@@ -517,6 +517,8 @@ _EXISTING_TARGET_REFUSAL = (
 )
 _SYMLINK_REFUSAL = "the research directory must not contain symbolic links"
 _SCAN_ERROR_REFUSAL = "cannot scan the research directory for symbolic links"
+_HARDLINK_REFUSAL = "the ledger file and lock must not have hard links"
+_LEDGER_INSPECT_REFUSAL = "cannot inspect the ledger file or lock"
 
 
 def _rename_noreplace(src: Path, dst: Path) -> None:
@@ -622,36 +624,45 @@ def decide_snapshot_recovery(
 
 def _check_research_no_symlinks(research: Path) -> RefuseSnapshot | None:
     """Walk the research folder without following links and refuse any link or scan error."""
-    scan_failed = False
-
-    def on_error(err: OSError) -> None:
-        nonlocal scan_failed
-        scan_failed = True
-        raise err
-
     try:
         root_st = os.lstat(research)
         if stat.S_ISLNK(root_st.st_mode):
             return RefuseSnapshot(_SYMLINK_REFUSAL)
         if not stat.S_ISDIR(root_st.st_mode):
             return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
-        for root, dirnames, filenames in os.walk(
-            research,
-            followlinks=False,
-            onerror=on_error,
-        ):
-            if scan_failed:
-                return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
-            root_path = Path(root)
-            if stat.S_ISLNK(os.lstat(root_path).st_mode):
+        pending: list[Path] = [research]
+        while pending:
+            current = pending.pop()
+            current_st = os.lstat(current)
+            if stat.S_ISLNK(current_st.st_mode):
                 return RefuseSnapshot(_SYMLINK_REFUSAL)
-            for name in (*dirnames, *filenames):
-                if stat.S_ISLNK(os.lstat(root_path / name).st_mode):
-                    return RefuseSnapshot(_SYMLINK_REFUSAL)
+            if not stat.S_ISDIR(current_st.st_mode):
+                return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(entry_st.st_mode):
+                        return RefuseSnapshot(_SYMLINK_REFUSAL)
+                    if stat.S_ISDIR(entry_st.st_mode):
+                        pending.append(Path(entry.path))
     except OSError:
         return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
-    if scan_failed:
-        return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+    return None
+
+
+def _check_ledger_no_hardlinks(ledger: Ledger) -> RefuseSnapshot | None:
+    """Refuse a ledger file or ledger lock file with a hard-link count above 1."""
+    for path in (ledger.path, ledger.dir / ".lock"):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return RefuseSnapshot(_LEDGER_INSPECT_REFUSAL)
+        if stat.S_ISLNK(st.st_mode):
+            return RefuseSnapshot(_SYMLINK_REFUSAL)
+        if st.st_nlink > 1:
+            return RefuseSnapshot(_HARDLINK_REFUSAL)
     return None
 
 
@@ -670,6 +681,10 @@ def _evaluate_snapshot_decision(
     symlink_refusal = _check_research_no_symlinks(research)
     if symlink_refusal is not None:
         return symlink_refusal
+
+    hardlink_refusal = _check_ledger_no_hardlinks(ledger)
+    if hardlink_refusal is not None:
+        return hardlink_refusal
 
     try:
         records = ledger.records()
