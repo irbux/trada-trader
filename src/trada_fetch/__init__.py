@@ -18,18 +18,28 @@ The simplified data path (owner decision 2026-12-10):
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
+import stat
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, assert_never
 
 from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hosts
+
+if TYPE_CHECKING:
+    from trada.prereg import Prereg
+    from trada.research.ledger import Ledger
+    from trada_fetch.source import Source
 
 SEAL_AFTER = date(2011, 2, 1)
 
 
 def _prerequisites(research: Path, prereg_dir: Path, registration_id: str,
-                   config_path: str | None = None) -> tuple[list[str], object]:
+                   config_path: str | None = None) -> tuple[list[str], Prereg | None]:
     """A.11 step 5: the approval (commit 2), the reviewed build (commit 3) and a ledger
     whose genesis matches the registration. Not a vintage. The registration, evidence
     and initial resolutions hashes must equal the approval, and the running build and
@@ -62,7 +72,7 @@ def _dirs() -> tuple[Path, Path, Path]:
     return research, prereg, cache
 
 
-def _ledger(research: Path):
+def _ledger(research: Path) -> Ledger:
     from trada.clock import SystemClock
     from trada.research.ledger import Ledger
     return Ledger(research, SystemClock())
@@ -472,19 +482,252 @@ def _fetch_check(prereg, prereg_dir: Path, cache: Path, research: Path, source_o
 
 
 def _remove_tree(path: Path) -> None:
-    """Remove a tree that may hold read-only files (orphan snapshot recovery)."""
-    for p in path.rglob("*"):
-        if p.is_file():
-            p.chmod(0o644)
-    shutil.rmtree(path, ignore_errors=True)
+    """Remove a directory tree without changing permissions on any file."""
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    if not path.is_dir():
+        path.unlink()
+        return
+    root_mode = path.lstat().st_mode
+    if (root_mode & 0o700) != 0o700:
+        path.chmod((root_mode & 0o7777) | 0o700)
+    for root, dirnames, _ in os.walk(path, topdown=True, followlinks=False):
+        root_path = Path(root)
+        real_dirs: list[str] = []
+        for name in dirnames:
+            child = root_path / name
+            if child.is_symlink():
+                continue
+            mode = child.lstat().st_mode
+            if (mode & 0o700) != 0o700:
+                child.chmod((mode & 0o7777) | 0o700)
+            real_dirs.append(name)
+        dirnames[:] = real_dirs
+    shutil.rmtree(path)
 
 
-def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, source_obj=None) -> int:
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_EXISTING_TARGET_REFUSAL = (
+    "the target snapshot folder already exists; "
+    "follow the manual recovery runbook in docs/price-cache.md"
+)
+_SYMLINK_REFUSAL = "the research directory must not contain symbolic links"
+_SCAN_ERROR_REFUSAL = "cannot scan the research directory for symbolic links"
+_HARDLINK_REFUSAL = "the ledger file and lock must not have hard links"
+_LEDGER_INSPECT_REFUSAL = "cannot inspect the ledger file or lock"
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Atomically rename ``src`` to ``dst`` without replacing an existing target."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc = renameat2(
+        _AT_FDCWD,
+        os.fsencode(src),
+        _AT_FDCWD,
+        os.fsencode(dst),
+        _RENAME_NOREPLACE,
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+
+@dataclass(frozen=True, slots=True)
+class PublishSnapshot:
+    number: int
+
+
+@dataclass(frozen=True, slots=True)
+class RefuseSnapshot:
+    reason: str
+
+
+SnapshotRecoveryDecision = PublishSnapshot | RefuseSnapshot
+
+
+def _run_started_vintages(ledger_records: Sequence[object]) -> frozenset[int]:
+    referenced: set[int] = set()
+    for record in ledger_records:
+        if not isinstance(record, Mapping) or record.get("type") != "run_started":
+            continue
+        data = record.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        identity = data.get("identity")
+        if not isinstance(identity, Mapping):
+            continue
+        vintage = identity.get("vintage")
+        if isinstance(vintage, int) and not isinstance(vintage, bool) and vintage > 0:
+            referenced.add(vintage)
+    return frozenset(referenced)
+
+
+def decide_snapshot_recovery(
+    ledger_records: Sequence[object],
+    snapshots_dir: Path,
+    *,
+    committed_vintages: Collection[int] = (),
+) -> SnapshotRecoveryDecision:
+    """Validate receipt numbers and decide the next vintage to publish, or refuse."""
+    from trada.research.guard import check_vintage_accepted_receipts
+
+    checked = check_vintage_accepted_receipts(ledger_records)
+    if checked.non_mapping:
+        return RefuseSnapshot("the ledger has a malformed record")
+    if checked.malformed:
+        return RefuseSnapshot("the ledger has a malformed vintage_accepted record")
+    if checked.duplicate_numbers:
+        return RefuseSnapshot("the ledger has duplicate vintage_accepted records")
+    if checked.numbers and max(checked.numbers) != len(checked.numbers):
+        return RefuseSnapshot("the ledger has a gap in vintage_accepted receipt numbers")
+
+    committed: set[int] = set()
+    for num in committed_vintages:
+        if not isinstance(num, int) or isinstance(num, bool) or num <= 0:
+            return RefuseSnapshot("the committed vintages file has an invalid vintage number")
+        if num in committed:
+            return RefuseSnapshot("the committed vintages file has duplicate vintage numbers")
+        committed.add(num)
+    if committed and max(committed) != len(committed):
+        return RefuseSnapshot("the committed vintages file has a gap in vintage numbers")
+
+    if not committed.issubset(checked.numbers):
+        return RefuseSnapshot("a committed vintage has no vintage_accepted receipt in the ledger")
+
+    number = len(checked.numbers) + 1
+    if number in _run_started_vintages(ledger_records):
+        return RefuseSnapshot("the target snapshot vintage is already referenced")
+
+    snap = snapshots_dir / f"vintage-{number}"
+    if snap.exists() or snap.is_symlink():
+        return RefuseSnapshot(_EXISTING_TARGET_REFUSAL)
+    return PublishSnapshot(number=number)
+
+
+def _check_research_no_symlinks(research: Path) -> RefuseSnapshot | None:
+    """Walk the research folder without following links and refuse any link or scan error."""
+    try:
+        root_st = os.lstat(research)
+        if stat.S_ISLNK(root_st.st_mode):
+            return RefuseSnapshot(_SYMLINK_REFUSAL)
+        if not stat.S_ISDIR(root_st.st_mode):
+            return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+        pending: list[Path] = [research]
+        while pending:
+            current = pending.pop()
+            current_st = os.lstat(current)
+            if stat.S_ISLNK(current_st.st_mode):
+                return RefuseSnapshot(_SYMLINK_REFUSAL)
+            if not stat.S_ISDIR(current_st.st_mode):
+                return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(entry_st.st_mode):
+                        return RefuseSnapshot(_SYMLINK_REFUSAL)
+                    if stat.S_ISDIR(entry_st.st_mode):
+                        pending.append(Path(entry.path))
+    except OSError:
+        return RefuseSnapshot(_SCAN_ERROR_REFUSAL)
+    return None
+
+
+def _check_ledger_no_hardlinks(ledger: Ledger) -> RefuseSnapshot | None:
+    """Refuse a ledger file or ledger lock file with a hard-link count above 1."""
+    for path in (ledger.path, ledger.dir / ".lock"):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return RefuseSnapshot(_LEDGER_INSPECT_REFUSAL)
+        if stat.S_ISLNK(st.st_mode):
+            return RefuseSnapshot(_SYMLINK_REFUSAL)
+        if st.st_nlink > 1:
+            return RefuseSnapshot(_HARDLINK_REFUSAL)
+    return None
+
+
+def _evaluate_snapshot_decision(
+    research: Path,
+    prereg: Prereg,
+    vintages_path: Path,
+    ledger: Ledger,
+    snapshots_dir: Path,
+) -> SnapshotRecoveryDecision:
+    """Verify research link rule, ledger and local vintages file, then decide publication."""
+    from trada.canonical import CanonicalError
+    from trada.prereg import PreregError, check_registration_names, load_vintages
+    from trada.research.ledger import verify_records
+
+    symlink_refusal = _check_research_no_symlinks(research)
+    if symlink_refusal is not None:
+        return symlink_refusal
+
+    hardlink_refusal = _check_ledger_no_hardlinks(ledger)
+    if hardlink_refusal is not None:
+        return hardlink_refusal
+
+    try:
+        records = ledger.records()
+        chain_ok, chain_detail = verify_records(records)
+    except (CanonicalError, OSError, ValueError, RecursionError):
+        return RefuseSnapshot("cannot read or verify the run ledger")
+    if not chain_ok:
+        return RefuseSnapshot(f"the ledger chain is broken: {chain_detail}")
+
+    committed_numbers: frozenset[int]
+    if vintages_path.exists() or vintages_path.is_symlink():
+        try:
+            if vintages_path.read_bytes() == b"":
+                committed_numbers = frozenset()
+            else:
+                vintages = load_vintages(vintages_path)
+                check_registration_names(prereg, vintages=vintages)
+                committed_numbers = frozenset(entry.number for entry in vintages.entries)
+        except (PreregError, OSError, ValueError, RecursionError):
+            return RefuseSnapshot("the committed vintages file is invalid or unreadable")
+    else:
+        committed_numbers = frozenset()
+
+    return decide_snapshot_recovery(
+        records,
+        snapshots_dir,
+        committed_vintages=committed_numbers,
+    )
+
+
+def _fetch_snapshot(
+    prereg: Prereg,
+    prereg_dir: Path,
+    cache: Path,
+    research: Path,
+    source_obj: Source | None = None,
+) -> int:
     """The owner's acceptance act (A.11 step 7, item 4). It runs every check on exactly
     the bounded train-1 rows in this same process and writes the snapshot, the report
     beside it and the ledger ``vintage_accepted`` record only when every check passes.
-    It stages privately and publishes with one atomic rename so an interrupted attempt
-    can be retried. It prints the exact ``vintages.toml`` entry the owner commits."""
+    It stages privately and publishes with one atomic rename; if the target folder already
+    exists, it refuses without removing existing data. It prints the exact
+    ``vintages.toml`` entry the owner commits."""
     from trada.canonical import canonical_dumps, hash_canonical
     from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_to_row, events_to_rows,
                                   _csv_bytes, _file_entry, generation_digest, CACHE_SCHEMA)
@@ -508,28 +751,52 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, sourc
     scope = "train-1"
     cutoff_text = cutoff.isoformat()
     snapshots_dir = research / "snapshots"
-    snapshots_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = snapshots_dir / ".allocate.lock"
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    pre_decision = _evaluate_snapshot_decision(
+        research,
+        prereg,
+        paths.vintages,
+        ledger,
+        snapshots_dir,
+    )
+    if isinstance(pre_decision, RefuseSnapshot):
+        print(f"refused: {pre_decision.reason}")
+        return 64
+    try:
+        fd = os.open(research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and research.is_symlink():
+            print(f"refused: {_SYMLINK_REFUSAL}")
+        else:
+            print(f"refused: {_SCAN_ERROR_REFUSAL}")
+        return 64
+    locked = False
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        records = ledger.records()
-        accepted = [r["data"]["number"] for r in records if r["type"] == "vintage_accepted"]
-        number = (max(accepted) + 1) if accepted else 1
+        locked = True
+        decision = _evaluate_snapshot_decision(
+            research,
+            prereg,
+            paths.vintages,
+            ledger,
+            snapshots_dir,
+        )
+        match decision:
+            case RefuseSnapshot(reason=reason):
+                print(f"refused: {reason}")
+                return 64
+            case PublishSnapshot(number=number):
+                pass
+            case _:
+                assert_never(decision)
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
         predecessor = number - 1
         snap = snapshots_dir / f"vintage-{number}"
-        has_receipt = any(r["type"] == "vintage_accepted" and r["data"].get("number") == number
-                          for r in records)
-        if snap.exists():
-            if has_receipt:
-                print(f"refused: snapshot vintage-{number} already exists")
-                return 64
-            _remove_tree(snap)  # an interrupted publication left no receipt: recover
         staging = snapshots_dir / f".staging-{uuid.uuid4().hex}"
-        (staging / "bars").mkdir(parents=True)
-        (staging / "events").mkdir(parents=True)
+        os.mkdir(staging)
         files: list[dict] = []
         try:
+            os.mkdir(staging / "bars")
+            os.mkdir(staging / "events")
             for symbol in reader.symbols():
                 hist = res["history"]
                 bars = tuple(b for b in hist.bars_of(symbol) if b.day <= cutoff)
@@ -583,13 +850,21 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, sourc
             for path in staging.rglob("*"):
                 if path.is_file():
                     path.chmod(0o444)
-            os.rename(staging, snap)
+            try:
+                _rename_noreplace(staging, snap)
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                    _remove_tree(staging)
+                    print(f"refused: {_EXISTING_TARGET_REFUSAL}")
+                    return 64
+                raise
         except BaseException:
             _remove_tree(staging)
             raise
         ledger.append("vintage_accepted", receipt_data)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
     print(f"fetch snapshot: vintage-{number} accepted (scope {scope}, read-only, rows <= {cutoff_text})")
     print(f"the owner commits this entry as prereg/{paths.vintages.name} (commit 4):")
@@ -631,6 +906,9 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
     if missing:
         for item in missing:
             print(f"refused: {item}")
+        return 64
+    if prereg is None:
+        print("refused: the registration could not be loaded")
         return 64
     # Use the approved registration object the authorization step returned; never reopen
     # the file, so a concurrent replacement cannot change the bytes fetch uses (X4).

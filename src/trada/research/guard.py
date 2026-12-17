@@ -1079,6 +1079,60 @@ def _is_positive_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+@dataclass(frozen=True, slots=True)
+class VintageReceiptRecord:
+    seq: int
+    number: int
+    record: Mapping[str, object]
+    data: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class VintageReceiptsCheck:
+    receipts: tuple[VintageReceiptRecord, ...]
+    numbers: frozenset[int]
+    duplicate_numbers: frozenset[int]
+    malformed: bool
+    non_mapping: bool
+
+
+def check_vintage_accepted_receipts(ledger_records: Sequence[object]) -> VintageReceiptsCheck:
+    """Validate ``vintage_accepted`` receipt numbers across ledger records (G1)."""
+    receipts: list[VintageReceiptRecord] = []
+    seen_numbers: set[int] = set()
+    duplicate_numbers: set[int] = set()
+    malformed = False
+    non_mapping = False
+
+    for record in ledger_records:
+        if not isinstance(record, Mapping):
+            non_mapping = True
+            continue
+        if record.get("type") != "vintage_accepted":
+            continue
+        seq = record.get("seq")
+        data = record.get("data")
+        if not _is_positive_int(seq) or not isinstance(data, Mapping):
+            malformed = True
+            continue
+        number = data.get("number")
+        if not _is_positive_int(number):
+            malformed = True
+            continue
+        if number in seen_numbers:
+            duplicate_numbers.add(number)
+        seen_numbers.add(number)
+        receipts.append(VintageReceiptRecord(seq=seq, number=number, record=record, data=data))
+
+    return VintageReceiptsCheck(
+        receipts=tuple(receipts),
+        numbers=frozenset(seen_numbers),
+        duplicate_numbers=frozenset(duplicate_numbers),
+        malformed=malformed,
+        non_mapping=non_mapping,
+    )
+
+
 def _check_vintage_receipt(ledger_records: Sequence[object] | None,
                            ledger_identity: str | None, vintage: Vintage,
                            errors: list[str]) -> Mapping[str, object] | None:
@@ -1089,57 +1143,36 @@ def _check_vintage_receipt(ledger_records: Sequence[object] | None,
     if ledger_identity != vintage.ledger_identity:
         errors.append("the ledger identity differs from the vintage entry")
 
-    accepted_numbers: list[int] = []
-    seen_numbers: set[int] = set()
-    duplicate_numbers: set[int] = set()
-    receipts: list[tuple[int, Mapping[str, object], Mapping[str, object]]] = []
+    checked = check_vintage_accepted_receipts(ledger_records)
+    receipts = [r for r in checked.receipts if r.number == vintage.number]
     start_records: list[tuple[int, int]] = []
-    malformed_receipt = False
     malformed_start = False
 
     for record in ledger_records:
-        if not isinstance(record, Mapping):
+        if not isinstance(record, Mapping) or record.get("type") != "run_started":
             continue
-        rec_type = record.get("type")
-        if rec_type == "vintage_accepted":
-            seq = record.get("seq")
-            data = record.get("data")
-            if not _is_positive_int(seq) or not isinstance(data, Mapping):
-                malformed_receipt = True
-                continue
-            number = data.get("number")
-            if not _is_positive_int(number):
-                malformed_receipt = True
-                continue
-            accepted_numbers.append(number)
-            if number in seen_numbers:
-                duplicate_numbers.add(number)
-            seen_numbers.add(number)
-            if number == vintage.number:
-                receipts.append((seq, record, data))
-        elif rec_type == "run_started":
-            seq = record.get("seq")
-            data = record.get("data")
-            if not _is_positive_int(seq) or not isinstance(data, Mapping):
-                malformed_start = True
-                continue
-            identity = data.get("identity")
-            if not isinstance(identity, Mapping):
-                malformed_start = True
-                continue
-            start_vintage = identity.get("vintage")
-            if not _is_positive_int(start_vintage):
-                malformed_start = True
-                continue
-            start_records.append((start_vintage, seq))
+        seq = record.get("seq")
+        data = record.get("data")
+        if not _is_positive_int(seq) or not isinstance(data, Mapping):
+            malformed_start = True
+            continue
+        identity = data.get("identity")
+        if not isinstance(identity, Mapping):
+            malformed_start = True
+            continue
+        start_vintage = identity.get("vintage")
+        if not _is_positive_int(start_vintage):
+            malformed_start = True
+            continue
+        start_records.append((start_vintage, seq))
 
-    if malformed_receipt:
+    if checked.malformed:
         errors.append("the ledger has a malformed vintage_accepted record")
     if malformed_start:
         errors.append("the ledger has a malformed run_started identity")
-    if accepted_numbers and max(accepted_numbers) != vintage.number:
+    if checked.numbers and max(checked.numbers) != vintage.number:
         errors.append("the committed newest vintage differs from the newest accepted receipt")
-    if duplicate_numbers - {vintage.number}:
+    if checked.duplicate_numbers - {vintage.number}:
         errors.append("the ledger has duplicate vintage_accepted records")
     if not receipts:
         errors.append("the ledger has no vintage_accepted record for this vintage")
@@ -1147,16 +1180,16 @@ def _check_vintage_receipt(ledger_records: Sequence[object] | None,
     if len(receipts) > 1:
         errors.append("the ledger has more than 1 vintage_accepted record for this vintage")
         return None
-    receipt_seq, receipt, data = receipts[0]
-    if (data.get("snapshot_digest") != vintage.snapshot_digest
-            or data.get("acceptance_report_digest") != vintage.acceptance_report_digest
-            or data.get("scope") != vintage.scope):
+    matched = receipts[0]
+    if (matched.data.get("snapshot_digest") != vintage.snapshot_digest
+            or matched.data.get("acceptance_report_digest") != vintage.acceptance_report_digest
+            or matched.data.get("scope") != vintage.scope):
         errors.append("the vintage_accepted receipt does not match the vintage snapshot, report and scope")
     # T62: each run starts after the acceptance of its OWN vintage.
     own_starts = [seq for start_vintage, seq in start_records if start_vintage == vintage.number]
-    if own_starts and min(own_starts) <= receipt_seq:
+    if own_starts and min(own_starts) <= matched.seq:
         errors.append("a run_started precedes its own vintage_accepted record (T62)")
-    return receipt
+    return matched.record
 
 
 def authorize_real_run(*, prereg_dir: str | Path, limits: Limits,
