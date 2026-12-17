@@ -370,10 +370,10 @@ def confirm(env: Env, finding, *, value=None, copy_text=None, quoted=None, cell=
 def correct(env: Env, record_digest, symbol, day, field, new_value, *, quoted_values=None,
             hosts=("https://alpha.example/q", "https://beta.example/q"), reviewer="qa",
             author="irbux", replacement=None, doc_over=None, cells=None, entry_field=None,
-            write_replacement=True, copy_texts=None) -> dict:
+            write_replacement=True, copy_texts=None, bar=None) -> dict:
     """A schema-8 correct_fact with 2 sources and its private quotation file. ``copy_texts``
     replaces the saved copy of a source."""
-    bar = env.bar(symbol, day)
+    bar = bar if bar is not None else env.bar(symbol, day)
     label = {"open": "Open", "close": "Close"}[field]
     q = quoted_values or (str(new_value), str(new_value))
     shas = []
@@ -459,6 +459,24 @@ def _rewrite_ledger(ledger: Path, old: str, new: str) -> None:
     for rec in lines:
         if rec["type"] == "vintage_accepted" and rec["data"].get("acceptance_report_digest") == old:
             rec["data"]["acceptance_report_digest"] = new
+        rec["prev_hash"] = prev
+        body = {k: v for k, v in rec.items() if k != "hash"}
+        rec["hash"] = record_hash(body)
+        prev = rec["hash"]
+        out.append(canonical_dumps(rec))
+    ledger.write_text("\n".join(out) + "\n")
+
+
+def rewrite_bound_bars(env: Env, change) -> None:
+    """Change ``bound_bars`` in the newest ``vintage_accepted`` record and recompute the chain."""
+    from trada.journal import GENESIS_HASH, record_hash
+    ledger = env.research / "ledger" / "run-ledger.jsonl"
+    lines = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()]
+    target = max(i for i, rec in enumerate(lines) if rec["type"] == "vintage_accepted")
+    change(lines[target]["data"]["bound_bars"])
+    prev = GENESIS_HASH
+    out = []
+    for rec in lines:
         rec["prev_hash"] = prev
         body = {k: v for k, v in rec.items() if k != "hash"}
         rec["hash"] = record_hash(body)

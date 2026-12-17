@@ -380,10 +380,10 @@ def _change_visible_detail(doc):
 
 
 @pytest.mark.parametrize("change,match", [
-    (_change_visible, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
-    (_add_visible, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
-    (_remove_visible, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
-    (_change_visible_detail, "the visible check-12 issues of the unchanged bars differ from the raw findings"),
+    (_change_visible, "the visible check-12 issues differ from the snapshot"),
+    (_add_visible, "the visible check-12 issues differ from the snapshot"),
+    (_remove_visible, "the visible check-12 issues differ from the snapshot"),
+    (_change_visible_detail, "the visible check-12 issues differ from the snapshot"),
 ])
 def test_review_r2_2_visible_check_12_issues_of_an_unchanged_bar_equal_the_raw_findings(
         tmp_path, monkeypatch, change, match):
@@ -413,7 +413,7 @@ def test_review_r2_2_a_corrected_bar_has_at_most_1_visible_check_12_issue_for_ea
                                           "record_digest": "sha256:" + k * 64})
         doc["visible_count"] = len(doc["visible_issues"])
     rewrite_report(env, change)
-    _refuses(env, "a corrected bar has 2 visible check-12 issues for 1 field")
+    _refuses(env, "the visible check-12 issues differ from the snapshot")
 
 
 def test_review_r2_3_a_correction_with_no_committed_entry_is_refused(tmp_path, monkeypatch):
@@ -635,13 +635,14 @@ def _priceless_report(tmp_path: Path, missing_findings: int, *, fixed_close: D =
                         "missing_second_source_bar": acc["missing_second_source_bar"]},
                "inputs": {s: {} for s in symbols}, "counts": counts, "findings": findings, "applied": []},
            "corrections": []}
-    from trada.research.guard import _Schema3Report, _schema8_report_errors, read_accepted_report
+    from trada.research.guard import BoundBar, Digest, _Schema3Report, _schema8_report_errors, read_accepted_report
     doc.update(registration={"id": p.id, "sha256": p.sha256}, supplies=[], visible_issues=[], visible_count=0)
     path = tmp_path / "report.json"
     path.write_text(json.dumps(doc))
     report = read_accepted_report(path, schema8=True)
     assert isinstance(report, _Schema3Report)
-    return _schema8_report_errors(report, p, vintage, {"source": "eodhd", "plan": vintage.plan}, hist, ())
+    bound = (BoundBar(SYM, DAY, Digest(bar_digest(bars[SYM][0])), None),)
+    return _schema8_report_errors(report, p, vintage, {"source": "eodhd", "plan": vintage.plan}, hist, (), bound)
 
 
 def test_31_guard_check_5_refuses_a_priceless_bar_with_fewer_than_2_missing_field_findings(tmp_path: Path) -> None:
@@ -863,7 +864,7 @@ def test_corrected_visible_issue_cannot_reuse_raw_digest(tmp_path: Path, monkeyp
     env = _small_correction(tmp_path, monkeypatch, "open")
     raw = env.report()["second_source_check"]["findings"][0]["digest"]
     rewrite_report(env, lambda doc: doc["visible_issues"][0].update(record_digest=raw))
-    _refuses(env, "invalid visible check-12")
+    _refuses(env, "the visible check-12 issues differ from the snapshot")
 
 
 def test_guard_accepts_passing_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -873,16 +874,31 @@ def test_guard_accepts_passing_report(tmp_path: Path, monkeypatch: pytest.Monkey
     assert result.ok, result.errors
 
 
-def test_delivered_price_outside_report_precision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("with_correction", [False, True])
+def test_delivered_price_outside_report_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_correction: bool
+) -> None:
+    from trada.data.quality import REASON_PRICE_GAP, second_source_finding
+
     def precise(bar: Bar) -> Bar:
         assert bar.close is not None
         return replace(bar, close=bar.close.quantize(D("1e-19")))
 
-    env = _gap_env(tmp_path, monkeypatch, source_changes={(SYM, DAY): precise})
-    gap, = env.findings(reason="price_gap")
-    new = env.bar(SYM, DAY).close.quantize(D(".01")) - D(".01")
-    correct(env, gap.record_digest, SYM, DAY, "close", str(new))
-    commit(env.repo, "correct a price with 19 decimal places")
+    env = passing_env(tmp_path, monkeypatch, fetch=False, source_kwargs={"changes": {(SYM, DAY): precise}})
+    bar = env.src.fetch_bars(SYM, DAY, DAY)[0]
+    assert bar.open is not None and bar.close is not None
+    kibot_open = bar.open.quantize(D("0.01"))
+    kibot_close = (bar.close * D("0.95")).quantize(D("0.01"))
+    second = write_kibot(env.research, env.src, env.p, changes={SYM: {DAY: (kibot_open, kibot_close)}})
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(env.research, env.p, second)))
+    if with_correction:
+        gap = second_source_finding(SYM, bar, "close", REASON_PRICE_GAP, str(kibot_close))
+        new = bar.close.quantize(D(".01")) - D(".01")
+        correct(env, gap.record_digest, SYM, DAY, "close", str(new), bar=bar)
+        commit(env.repo, "correct a price with 19 decimal places")
+    rc_bars, out_bars, err_bars = capture(trada_fetch.main, "bars", source_obj=env.src)
+    assert rc_bars == 0, out_bars + err_bars
     for run in (env.check, env.snapshot):
         rc, out, _ = run()
         assert rc == 64 and "delivered price" in out, out
+    assert not (env.research / "snapshots/vintage-1").exists()

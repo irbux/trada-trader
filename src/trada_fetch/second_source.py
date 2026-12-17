@@ -20,6 +20,7 @@ from typing import Any, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from trada.canonical import sha256_hex
+from trada.data.quality import parse_report_price
 
 # The registered second source and its hosts (draft 3.2, section 4). A confirmation that
 # clears a check-12 finding must not use one of these hosts or a subdomain.
@@ -119,12 +120,11 @@ def _check_receipt(receipt: dict, symbol: str, name: str, scope_start: date, sco
 
 def _price(text: str, where: str) -> Decimal:
     try:
-        value = Decimal(text.strip())
-    except InvalidOperation as exc:
-        raise SecondSourceError(f"{where}: {text!r} is not a number") from exc
-    if not value.is_finite() or value <= 0:
-        raise SecondSourceError(f"{where}: a price must be finite and positive")
-    return value
+        return parse_report_price(text.strip())
+    except ValueError as exc:
+        raise SecondSourceError(
+            f"{where}: a price must be finite and positive in plain decimal form"
+        ) from exc
 
 
 def parse_daily_file(raw: bytes, symbol: str, *,

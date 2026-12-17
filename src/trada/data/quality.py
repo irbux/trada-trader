@@ -134,6 +134,15 @@ def parse_report_price(text: str) -> Decimal:
     return price
 
 
+def check_report_price(value: Decimal) -> Decimal:
+    """Verify a Decimal fits the report Price form before fixed-point formatting."""
+    if not value.is_finite() or value <= ZERO:
+        raise ValueError("expected a positive price")
+    if value.adjusted() > 9 or value.as_tuple().exponent < -18:
+        raise ValueError("price outside the report precision")
+    return parse_report_price(format(value, "f"))
+
+
 _PRICE_FIELDS = ("open", "high", "low", "close", "volume")
 _FIELD_TERMS = {"open": ("open", "opening"), "high": ("high",), "low": ("low",),
                 "close": ("close", "closing"), "volume": ("volume",)}
@@ -1258,9 +1267,7 @@ def verify_correct_facts(resolutions, report, history, acceptance_dir, *, cutoff
             errors.append(f"resolution {rd}: the correction changes no value. Use confirm_reported_value")
             continue
         try:
-            if delivered.adjusted() > 9 or delivered.as_tuple().exponent < -18:
-                raise ValueError("price outside the report precision")
-            parse_report_price(format(delivered, "f"))
+            check_report_price(delivered)
         except ValueError:
             errors.append(f"resolution {rd}: the delivered price does not fit the report price form")
             continue
@@ -1690,6 +1697,39 @@ def second_source_finding(symbol: str, bar: Bar, field: str, reason: str,
                   is_flag=reason != REASON_WITHOUT_PRICE, inputs=inputs)
 
 
+def second_source_bar_findings(symbol: str, bar: Bar, second: tuple[Decimal, Decimal] | None,
+                               limit_bps: Decimal) -> tuple[QualityIssue, ...]:
+    """Compute check-12 findings for 1 bar against its second-source (open, close) pair or None."""
+    for field in SECOND_SOURCE_FIELDS:
+        value = getattr(bar, field)
+        if value is not None:
+            try:
+                check_report_price(value)
+            except ValueError as exc:
+                raise ValueError(
+                    f"vendor {symbol} {bar.day.isoformat()} {field}: "
+                    "the delivered price does not fit the report price form"
+                ) from exc
+    if second is None:
+        return tuple(
+            second_source_finding(symbol, bar, field, REASON_MISSING, REASON_MISSING)
+            for field in SECOND_SOURCE_FIELDS
+        )
+    if bar.bar_class != "regular":
+        return (second_source_finding(
+            symbol, bar, "open_and_close", REASON_WITHOUT_PRICE,
+            f"{second[0]}/{second[1]}"
+        ),)
+    issues: list[QualityIssue] = []
+    for field, second_value in zip(SECOND_SOURCE_FIELDS, second):
+        value = getattr(bar, field)
+        if value is not None and not gross_error(value, second_value, limit_bps):
+            continue
+        issues.append(second_source_finding(symbol, bar, field, REASON_PRICE_GAP,
+                                            str(second_value)))
+    return tuple(issues)
+
+
 def check_second_source(history: History, second_source, limit_bps: Decimal, *,
                         cutoff: date | None = None) -> tuple[list[QualityIssue], dict]:
     """Check 12 (draft 1.4, scope of item 26(d)). It starts from each vendor bar of each
@@ -1712,25 +1752,15 @@ def check_second_source(history: History, second_source, limit_bps: Decimal, *,
             c = per_year.setdefault(str(bar.day.year), _empty_counts())
             c[bar.bar_class] += 1
             second = rows.get(bar.day)
+            bar_issues = second_source_bar_findings(symbol, bar, second, limit_bps)
+            issues.extend(bar_issues)
             if second is None:
-                for field in SECOND_SOURCE_FIELDS:
-                    c[REASON_MISSING] += 1
-                    issues.append(second_source_finding(symbol, bar, field, REASON_MISSING, REASON_MISSING))
-                continue
-            if bar.bar_class != "regular":
-                c[REASON_WITHOUT_PRICE] += 1
-                issues.append(second_source_finding(
-                    symbol, bar, "open_and_close", REASON_WITHOUT_PRICE,
-                    f"{second[0]}/{second[1]}"))
-                continue
-            for field, second_value in zip(SECOND_SOURCE_FIELDS, second):
-                value = getattr(bar, field)
-                if value is not None and not gross_error(value, second_value, limit_bps):
-                    c[REASON_IN_BAND] += 1
-                    continue
-                c[REASON_PRICE_GAP] += 1
-                issues.append(second_source_finding(symbol, bar, field, REASON_PRICE_GAP,
-                                                    str(second_value)))
+                c[REASON_MISSING] += len(bar_issues)
+            elif bar.bar_class != "regular":
+                c[REASON_WITHOUT_PRICE] += len(bar_issues)
+            else:
+                c[REASON_PRICE_GAP] += len(bar_issues)
+                c[REASON_IN_BAND] += len(SECOND_SOURCE_FIELDS) - len(bar_issues)
     return issues, counts
 
 

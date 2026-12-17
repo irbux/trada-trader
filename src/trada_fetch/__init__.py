@@ -152,7 +152,8 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
                                     verify_supplied_notices, apply_supplies,
                                     verify_correct_facts, apply_corrections,
                                     confirmed_correction_issues, check_fixed_close,
-                                    duplicate_entry_errors, verify_second_source_confirmations,
+                                    check_report_price, duplicate_entry_errors,
+                                    verify_second_source_confirmations,
                                     clear_second_source_findings, SHV_FIRST_SESSION,
                                     CHECK_SECOND_SOURCE, CHECK_SPLIT_RATIO, split_ratio_lines)
     from trada.prereg import load_resolutions, registration_paths
@@ -260,6 +261,19 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         except SecondSourceError as exc:
             result["messages"].append(f"second source: {exc}")
             return result
+        for symbol in sorted(history.symbols):
+            for bar in history.bars_of(symbol):
+                for field in ("open", "close"):
+                    value = getattr(bar, field)
+                    if value is not None:
+                        try:
+                            check_report_price(value)
+                        except ValueError:
+                            result["messages"].append(
+                                f"vendor {symbol} {bar.day.isoformat()} {field}: "
+                                "the delivered price does not fit the report price form"
+                            )
+                            return result
     checks = dict(required_start=prereg.history_start, required_end=cutoff,
                   required_symbols=required_symbols, symbol_starts=symbol_starts, notice_check=True)
     if schema8:
@@ -475,7 +489,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, sourc
     from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_to_row, events_to_rows,
                                   _csv_bytes, _file_entry, generation_digest, CACHE_SCHEMA)
     from trada.prereg import load_build, registration_paths
-    from trada_fetch.acceptance import build_acceptance_report
+    from trada_fetch.acceptance import bound_bars, build_acceptance_report
     import json
     import fcntl
     import uuid
@@ -556,6 +570,16 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, sourc
                 reference_counts=res["reference_counts"])
             (staging / "report.json").write_text(canonical_dumps(acc_report), encoding="utf-8")
             acc_digest = hash_canonical(acc_report)
+            receipt_data: dict[str, object] = {
+                "number": number,
+                "snapshot_digest": snap_digest,
+                "acceptance_report_digest": acc_digest,
+                "scope": scope,
+            }
+            if prereg.schema == "trada/prereg/8":
+                receipt_data["bound_bars"] = bound_bars(
+                    res["raw_report"], corrections, res["delivered"], res["second_source"]
+                )
             for path in staging.rglob("*"):
                 if path.is_file():
                     path.chmod(0o444)
@@ -563,8 +587,7 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, sourc
         except BaseException:
             _remove_tree(staging)
             raise
-        ledger.append("vintage_accepted", {"number": number, "snapshot_digest": snap_digest,
-                                           "acceptance_report_digest": acc_digest, "scope": scope})
+        ledger.append("vintage_accepted", receipt_data)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)

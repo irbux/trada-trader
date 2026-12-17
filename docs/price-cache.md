@@ -210,6 +210,17 @@ acceptance report has schema `trada/acceptance/3`, with the blocks `fixed_close`
 entries and of the split notices are in private files `<research>/acceptance/<sha>.json`
 (schema `trada/quotation/1`). The public entry names its file in `quotation_sha256`.
 
+At acceptance, `fetch snapshot` writes `bound_bars` in the private `vintage_accepted`
+ledger record: one row for each bar with a raw check-12 finding or a correction,
+holding `delivered_bar_digest` and the second-source open and close pair (or `null`).
+The guard reads the ledger once, opens no second-source file, and recomputes the raw
+findings, visible check-12 issues, delivered bar digests, and correction joins from the
+snapshot, the report, and `bound_bars`. No command, log, or error message prints a
+price from `bound_bars` or from a delivered bar. These checks prove that the report is
+consistent with the stored comparison, not the history of the ledger: a full ledger
+rewrite can add or remove a joined check-12 gap when the committed entry names check 3,
+but it cannot change any price that a run uses.
+
 ### Base-trend-002 (schema 8): private quotation files
 
 A schema-8 entry holds no quotation and no price. It names 1 private file
