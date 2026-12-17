@@ -768,4 +768,3 @@ def test_fetch_snapshot_recover_unfinished_first_publication_and_option_edges(
     assert rc_zero == 0, (rc_zero, out_zero, err_zero)
     assert not marker.exists()
     assert (orphan / "manifest.json").is_file()
-
