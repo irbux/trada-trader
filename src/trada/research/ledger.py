@@ -144,19 +144,6 @@ class Ledger:
         if record_type not in RECORD_TYPES:
             raise LedgerError(f"unknown ledger record type {record_type!r}")
         payload = to_jsonable(dict(data))
-        records = self.records()
-        if records:
-            last = records[-1]
-            seq, prev_hash, last_ts = last["seq"] + 1, last["hash"], last["ts"]
-        else:
-            seq, prev_hash, last_ts = 1, GENESIS_HASH, None
-        now = self.clock.now()
-        if last_ts is not None and now < parse_ts(last_ts):
-            now = parse_ts(last_ts)
-        record = {"v": LEDGER_VERSION, "seq": seq, "ts": format_ts(now),
-                  "type": record_type, "data": payload, "prev_hash": prev_hash}
-        record["hash"] = record_hash(record)
-        line = (canonical_dumps(record) + "\n").encode("utf-8")
         dir_fd = self._open_ledger_dir_fd()
         try:
             try:
@@ -180,6 +167,19 @@ class Ledger:
                 os.lseek(fd, -1, os.SEEK_END)
                 if os.read(fd, 1) != b"\n":
                     raise LedgerError("the ledger file does not end with a newline")
+            records = self.records()
+            if records:
+                last = records[-1]
+                seq, prev_hash, last_ts = last["seq"] + 1, last["hash"], last["ts"]
+            else:
+                seq, prev_hash, last_ts = 1, GENESIS_HASH, None
+            now = self.clock.now()
+            if last_ts is not None and now < parse_ts(last_ts):
+                now = parse_ts(last_ts)
+            record = {"v": LEDGER_VERSION, "seq": seq, "ts": format_ts(now),
+                      "type": record_type, "data": payload, "prev_hash": prev_hash}
+            record["hash"] = record_hash(record)
+            line = (canonical_dumps(record) + "\n").encode("utf-8")
             view = memoryview(line)
             while view:
                 view = view[os.write(fd, view):]

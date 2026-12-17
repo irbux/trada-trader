@@ -107,6 +107,42 @@ def test_ledger_append_refuses_missing_final_newline(tmp_path):
     assert ledger.path.read_bytes() == unterminated
 
 
+@pytest.mark.parametrize("kind", ["invalid_timestamp", "partial_json"])
+def test_ledger_append_refuses_missing_final_newline_before_reading_records(
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    from trada.canonical import canonical_dumps
+    from trada.journal import record_hash
+
+    clock = FixedClock(NOW)
+    init_ledger(tmp_path, clock, "base-trend-001", "sha256:reg")
+    ledger = Ledger(tmp_path, clock)
+
+    if kind == "invalid_timestamp":
+        sentinel = "2026-12-09T12:34:56"
+        record = json.loads(ledger.path.read_text(encoding="utf-8").strip())
+        record["ts"] = sentinel
+        record["hash"] = record_hash(record)
+        unterminated = canonical_dumps(record).encode("utf-8")
+        ledger.path.write_bytes(unterminated)
+        assert ledger.verify() == (True, "")
+    else:
+        sentinel = "PARTIAL-SENTINEL"
+        base = ledger.path.read_bytes()
+        unterminated = base + f'{{"v":1,"seq":2,"data":{{"sentinel":"{sentinel}"'.encode("utf-8")
+        ledger.path.write_bytes(unterminated)
+
+    with pytest.raises(LedgerError) as exc_info:
+        ledger.append("fetch", {})
+
+    message = str(exc_info.value)
+    assert "newline" in message
+    assert sentinel not in message
+    assert str(ledger.path) not in message
+    assert ledger.path.read_bytes() == unterminated
+
+
 def test_t56_init_refuses_second_time(tmp_path):
     clock = FixedClock(NOW)
     init_ledger(tmp_path, clock, "base-trend-001", "sha256:reg")
@@ -310,3 +346,73 @@ def test_t77_real_window_has_no_later_rows(tmp_path, monkeypatch):
     assert result.ok, result.errors
     for symbol in result.history.symbols:
         assert all(b.day <= date(2011, 2, 1) for b in result.history.bars_of(symbol))
+
+
+@pytest.mark.parametrize("stage", ["start", "completion", "failure"])
+def test_guarded_backtest_refuses_missing_final_newline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+) -> None:
+    from trada.backtest.engine import BacktestError
+    from trada.models import ExitCode
+    from trada.research import runner
+
+    repo, research, _ = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    ledger = Ledger(research, FixedClock(NOW))
+
+    def strip_final_newline() -> bytes:
+        raw = ledger.path.read_bytes()
+        assert raw.endswith(b"\n")
+        unterminated = raw.removesuffix(b"\n")
+        ledger.path.write_bytes(unterminated)
+        assert ledger.verify() == (True, "")
+        return unterminated
+
+    expected_bytes: bytes | None = None
+    if stage == "start":
+        expected_bytes = strip_final_newline()
+    else:
+        real_run_real_window = runner.run_real_window
+
+        def run_with_late_strip(*args: object, **kwargs: object) -> object:
+            nonlocal expected_bytes
+            expected_bytes = strip_final_newline()
+            if stage == "failure":
+                raise BacktestError("synthetic engine error")
+            return real_run_real_window(*args, **kwargs)
+
+        monkeypatch.setattr(runner, "run_real_window", run_with_late_strip)
+
+    code = main([
+        "--config", str(repo / "config" / "trada.toml"),
+        "backtest", "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+        "--window", "train-1", "--variant", "1",
+    ])
+    out, err = capsys.readouterr()
+
+    assert expected_bytes is not None
+    assert code == int(ExitCode.USAGE), (stage, code, out, err)
+    assert ledger.path.read_bytes() == expected_bytes
+    assert ledger.verify() == (True, "")
+    assert "refused:" in err and "newline" in err
+    head = ledger.head()
+    assert head is not None
+    for forbidden in (str(research), "run-ledger.jsonl", str(head["hash"])):
+        assert forbidden not in out + err, (stage, forbidden, out, err)
+
+    verify_code = main(["research", "verify"])
+    capsys.readouterr()
+    expected_verify = int(ExitCode.OK) if stage == "start" else int(ExitCode.JOURNAL_INVALID)
+    assert verify_code == expected_verify
+    if stage == "start":
+        assert not (research / "reports").exists()
+        assert [r["type"] for r in ledger.records()] == ["genesis", "vintage_accepted"]
+    else:
+        assert [r["type"] for r in ledger.records()] == [
+            "genesis", "vintage_accepted", "run_started",
+        ]

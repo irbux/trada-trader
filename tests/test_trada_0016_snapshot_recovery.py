@@ -2165,7 +2165,7 @@ def test_normal_publication_and_ledger_appends_keep_link_count_one(
     assert (snapshots_dir / "vintage-2").is_dir()
 
 
-@pytest.mark.parametrize("timing", ["pre_check", "between_checks"])
+@pytest.mark.parametrize("timing", ["pre_check", "under_lock"])
 def test_fetch_snapshot_refuses_ledger_missing_final_newline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2187,38 +2187,70 @@ def test_fetch_snapshot_refuses_ledger_missing_final_newline(
         assert ledger.verify() == (True, "")
         return unterminated
 
+    research_st = env.research.lstat()
+    research_id = (research_st.st_dev, research_st.st_ino)
+    real_flock = fcntl.flock
     observed: dict[str, object] = {}
-    removed_paths = _spy_remove_tree(monkeypatch)
     fd_count_before = _open_fd_count()
+
+    def is_research_fd(fd: object) -> bool:
+        if isinstance(fd, int):
+            fd_num = fd
+        else:
+            fileno = getattr(fd, "fileno", None)
+            if not callable(fileno):
+                return False
+            fd_num = int(fileno())
+        st = os.fstat(fd_num)
+        return (st.st_dev, st.st_ino) == research_id
 
     if timing == "pre_check":
         observed["ledger_before"] = strip_final_newline()
         observed["tree_before"] = _research_tree_state(env.research)
-    else:
-        real_eval = trada_fetch._evaluate_snapshot_decision
-        calls = 0
+        observed["waited_for_lock"] = False
+        hold_fd = os.open(env.research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            real_flock(hold_fd, fcntl.LOCK_EX)
 
-        def eval_with_late_strip(*args: object, **kwargs: object) -> object:
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                observed["research_locked"] = _is_research_dir_locked(env.research)
-            result = real_eval(*args, **kwargs)
-            if calls == 1:
+            def flock_must_not_wait(fd: int, operation: int) -> None:
+                if is_research_fd(fd) and (operation & fcntl.LOCK_EX):
+                    try:
+                        real_flock(fd, operation | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        observed["waited_for_lock"] = True
+                        raise
+                    return
+                real_flock(fd, operation)
+
+            monkeypatch.setattr(fcntl, "flock", flock_must_not_wait)
+            rc, out, err = _run_fetch_snapshot_cli(env)
+        finally:
+            real_flock(hold_fd, fcntl.LOCK_UN)
+            os.close(hold_fd)
+    else:
+        def flock_with_late_strip(fd: int, operation: int) -> None:
+            if (
+                is_research_fd(fd)
+                and (operation & fcntl.LOCK_EX)
+                and "ledger_before" not in observed
+            ):
                 observed["ledger_before"] = strip_final_newline()
                 observed["tree_before"] = _research_tree_state(env.research)
-            return result
+                real_flock(fd, operation)
+                observed["research_locked"] = _is_research_dir_locked(env.research)
+                return
+            real_flock(fd, operation)
 
-        monkeypatch.setattr(trada_fetch, "_evaluate_snapshot_decision", eval_with_late_strip)
-
-    rc, out, err = _run_fetch_snapshot_cli(env)
+        monkeypatch.setattr(fcntl, "flock", flock_with_late_strip)
+        rc, out, err = _run_fetch_snapshot_cli(env)
 
     assert _open_fd_count() == fd_count_before
-    if timing == "between_checks":
+    if timing == "pre_check":
+        assert observed["waited_for_lock"] is False, observed
+    else:
         assert observed.get("research_locked") is True, observed
 
     assert rc == 64, (timing, rc, out, err)
-    assert removed_paths == []
     assert not snapshots_dir.exists()
     assert ledger_path.read_bytes() == observed["ledger_before"]
     assert _research_tree_state(env.research) == observed["tree_before"]
