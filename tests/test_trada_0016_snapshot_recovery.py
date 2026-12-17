@@ -8,10 +8,12 @@ import hashlib
 import inspect
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tomllib
+import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
@@ -500,7 +502,10 @@ def test_fetch_snapshot_refuses_existing_target_without_changing_data(
     assert ledger_path.read_bytes() == ledger_before
     combined = out + err
     assert "refused:" in out, combined
-    assert "docs/price-cache.md" in out, combined
+    if state == "committed_symlink_to_target":
+        assert "symbolic link" in out, combined
+    else:
+        assert "docs/price-cache.md" in out, combined
     assert "--recover-unfinished" not in combined
     assert "Traceback" not in combined
     for digit in ("1", "2", "3"):
@@ -1008,9 +1013,9 @@ def test_fetch_snapshot_refuses_ledger_lock_symlink_without_changing_vintage(
     assert "Traceback" not in combined
 
 
-@pytest.mark.parametrize("mode", ["refusal_under_lock", "normal_publish"])
-def test_fetch_snapshot_ignores_old_allocate_lock_symlink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+@pytest.mark.parametrize("timing", ["pre_check", "between_checks"])
+def test_fetch_snapshot_refuses_old_allocate_lock_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timing: str
 ) -> None:
     env = _two_committed_vintages(tmp_path, monkeypatch)
     _verify_committed_vintage(env, 2)
@@ -1022,43 +1027,46 @@ def test_fetch_snapshot_ignores_old_allocate_lock_symlink(
     assert not extra_target.exists()
 
     old_lock = snapshots_dir / ".allocate.lock"
-    if old_lock.exists() or old_lock.is_symlink():
-        old_lock.unlink()
     link_target = "vintage-2/bars/EXTRA.csv"
-    os.symlink(link_target, old_lock)
-
     ledger_path = env.research / "ledger" / "run-ledger.jsonl"
     ledger_before = ledger_path.read_bytes()
 
-    if mode == "refusal_under_lock":
+    if timing == "pre_check":
+        if old_lock.exists() or old_lock.is_symlink():
+            old_lock.unlink()
+        os.symlink(link_target, old_lock)
+    else:
         real_eval = trada_fetch._evaluate_snapshot_decision
         calls = 0
 
-        def eval_and_create_target(*args: object, **kwargs: object) -> object:
+        def eval_and_add_lock_link(*args: object, **kwargs: object) -> object:
             nonlocal calls
             calls += 1
             result = real_eval(*args, **kwargs)
             if calls == 1:
-                (snapshots_dir / "vintage-3").mkdir()
+                if old_lock.exists() or old_lock.is_symlink():
+                    old_lock.unlink()
+                os.symlink(link_target, old_lock)
             return result
 
-        monkeypatch.setattr(trada_fetch, "_evaluate_snapshot_decision", eval_and_create_target)
+        monkeypatch.setattr(trada_fetch, "_evaluate_snapshot_decision", eval_and_add_lock_link)
 
     rc, out, err = _run_fetch_snapshot_cli(env)
 
+    assert rc == 64, (timing, rc, out, err)
     assert not extra_target.exists()
     assert _folder_state(v2_dir) == v2_before
     _verify_committed_vintage(env, 2)
     assert old_lock.is_symlink()
     assert os.readlink(old_lock) == link_target
-
-    if mode == "refusal_under_lock":
-        assert rc == 64, (rc, out, err)
-        assert ledger_path.read_bytes() == ledger_before
-        assert "refused:" in out
-    else:
-        assert rc == 0, (rc, out, err)
-        assert (snapshots_dir / "vintage-3" / "manifest.json").is_file()
+    assert ledger_path.read_bytes() == ledger_before
+    assert not (snapshots_dir / "vintage-3").exists()
+    assert not list(snapshots_dir.glob(".staging-*"))
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "symbolic link" in out, combined
+    assert "EXTRA.csv" not in combined
+    assert "Traceback" not in combined
 
 
 @pytest.mark.parametrize("target_kind", ["empty", "marker"])
@@ -1247,6 +1255,422 @@ def test_fetch_snapshot_normal_publication_verifies_without_allocate_lock(
     rc2, out2, err2 = _run_fetch_snapshot_cli(env)
     assert rc2 == 0, (rc2, out2, err2)
     assert not (snapshots_dir / ".allocate.lock").exists()
+    entry2 = (
+        out2[out2.index("[[entry]]"):]
+        .replace('"<owner>"', '"irbux"')
+        .replace('"<YYYY-MM-DD>"', '"2026-12-17"')
+        .replace('"<owner reason>"', '"second"')
+    )
+    vintages_path.write_text(
+        vintages_path.read_text(encoding="utf-8") + "\n" + entry2,
+        encoding="utf-8",
+    )
+    _verify_committed_vintage(env, 1)
+    _verify_committed_vintage(env, 2)
+    assert _folder_state(snapshots_dir / "vintage-1") == v1_before
+    ledger = Ledger(env.research, FixedClock(NOW))
+    assert ledger.verify() == (True, "")
+    numbers = [r["data"]["number"] for r in ledger.records() if r["type"] == "vintage_accepted"]
+    assert numbers == [1, 2]
+
+
+def _research_tree_state(root: Path) -> list[FolderEntry]:
+    entries: list[FolderEntry] = []
+    for current, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        current_path = Path(current)
+        for name in (*dirnames, *filenames):
+            path = current_path / name
+            st = path.lstat()
+            mode = stat.S_IMODE(st.st_mode)
+            link_target = os.readlink(path) if stat.S_ISLNK(st.st_mode) else None
+            digest = (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                if stat.S_ISREG(st.st_mode)
+                else None
+            )
+            entries.append((path.relative_to(root).as_posix(), mode, st.st_ino, link_target, digest))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _is_research_dir_locked(research: Path) -> bool:
+    probe_fd = os.open(research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(probe_fd)
+
+
+@pytest.mark.parametrize("kind", ["ledger_dir", "ledger_file"])
+def test_ledger_append_refuses_linked_ledger_dir_and_file(tmp_path: Path, kind: str) -> None:
+    research = tmp_path / "research"
+    research.mkdir()
+    init_ledger(research, FixedClock(NOW), BT2, "sha256:00")
+
+    ledger = Ledger(research, FixedClock(NOW))
+    ledger_bytes = ledger.path.read_bytes()
+    v2_dir = research / "snapshots" / "vintage-2"
+    (v2_dir / "bars").mkdir(parents=True)
+
+    if kind == "ledger_dir":
+        target_dir = v2_dir / "ledger-target"
+        target_dir.mkdir()
+        target_ledger = target_dir / "run-ledger.jsonl"
+        target_ledger.write_bytes(ledger_bytes)
+        shutil.rmtree(ledger.dir)
+        os.symlink(target_dir, ledger.dir)
+        before_target = _folder_state(v2_dir)
+    elif kind == "ledger_file":
+        target_file = v2_dir / "bars" / "EXTRA.csv"
+        ledger.path.unlink()
+        os.symlink(target_file, ledger.path)
+        before_target = _folder_state(v2_dir)
+    else:
+        raise AssertionError(kind)
+
+    with pytest.raises(LedgerError) as exc_info:
+        ledger.append("fetch", {"generation_id": "g1", "generation_digest": "sha256:11"})
+
+    message = str(exc_info.value)
+    assert "symbolic link" in message
+    assert str(research) not in message
+    assert "EXTRA.csv" not in message
+    assert "ledger-target" not in message
+    assert _folder_state(v2_dir) == before_target
+    assert not (v2_dir / "ledger-target" / ".lock").exists()
+    assert not (v2_dir / "bars" / "EXTRA.csv").exists()
+
+
+@pytest.mark.parametrize("timing", ["pre_check", "between_checks"])
+@pytest.mark.parametrize(
+    "location",
+    [
+        "ledger_dir_to_vintage",
+        "ledger_file",
+        "ledger_lock",
+        "snapshots_dir",
+        "committed_vintage_file",
+        "abandoned_snapshots",
+        "other_research_folder",
+    ],
+)
+def test_fetch_snapshot_refuses_symbolic_link_anywhere_in_research(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+    location: str,
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    _verify_committed_vintage(env, 2)
+
+    snapshots_dir = env.research / "snapshots"
+    ledger_dir = env.research / "ledger"
+    ledger_path = ledger_dir / "run-ledger.jsonl"
+    external_dir = tmp_path / "outside-dir"
+    external_dir.mkdir()
+
+    def apply_symlink() -> tuple[Path, Path, Path | None]:
+        """Install one isolated symlink and return (backing_ledger, v2_dir, external_snapshots)."""
+        v2 = snapshots_dir / "vintage-2"
+        if location == "ledger_dir_to_vintage":
+            target_dir = v2 / "ledger-target"
+            target_dir.mkdir()
+            backing_ledger = target_dir / "run-ledger.jsonl"
+            shutil.copy2(ledger_path, backing_ledger)
+            shutil.rmtree(ledger_dir)
+            os.symlink("snapshots/vintage-2/ledger-target", ledger_dir)
+            return backing_ledger, v2, None
+        if location == "ledger_file":
+            backing_ledger = tmp_path / "external-ledger.jsonl"
+            shutil.move(str(ledger_path), str(backing_ledger))
+            os.symlink(backing_ledger, ledger_path)
+            return backing_ledger, v2, None
+        if location == "ledger_lock":
+            lock_path = ledger_dir / ".lock"
+            if lock_path.exists() or lock_path.is_symlink():
+                lock_path.unlink()
+            os.symlink("../snapshots/vintage-2/bars/EXTRA.csv", lock_path)
+            return ledger_path, v2, None
+        if location == "snapshots_dir":
+            external_snapshots = tmp_path / "external-snapshots"
+            shutil.move(str(snapshots_dir), str(external_snapshots))
+            os.symlink(external_snapshots, snapshots_dir)
+            return ledger_path, external_snapshots / "vintage-2", external_snapshots
+        if location == "committed_vintage_file":
+            spy_path = v2 / "bars" / "SPY.csv"
+            external_spy = tmp_path / "external-SPY.csv"
+            external_spy.write_bytes(spy_path.read_bytes())
+            external_spy.chmod(0o444)
+            spy_path.unlink()
+            os.symlink(external_spy, spy_path)
+            return ledger_path, v2, None
+        if location == "abandoned_snapshots":
+            os.symlink("snapshots/vintage-2", env.research / "abandoned-snapshots")
+            return ledger_path, v2, None
+        if location == "other_research_folder":
+            os.symlink(external_dir, env.research / "notes-link")
+            return ledger_path, v2, None
+        raise AssertionError(location)
+
+    observed: dict[str, object] = {}
+    removed_paths = _spy_remove_tree(monkeypatch)
+
+    if timing == "pre_check":
+        backing_ledger, v2_dir, external_snapshots = apply_symlink()
+        _verify_committed_vintage(env, 2)
+        observed["backing_ledger"] = backing_ledger
+        observed["v2_dir"] = v2_dir
+        observed["external_snapshots"] = external_snapshots
+        observed["tree_before"] = _research_tree_state(env.research)
+        observed["v2_before"] = _folder_state(v2_dir)
+        observed["ledger_before"] = backing_ledger.read_bytes()
+        if external_snapshots is not None:
+            observed["external_snapshots_before"] = _folder_state(external_snapshots)
+    else:
+        real_eval = trada_fetch._evaluate_snapshot_decision
+        calls = 0
+
+        def eval_with_late_symlink(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                observed["research_locked"] = _is_research_dir_locked(env.research)
+            result = real_eval(*args, **kwargs)
+            if calls == 1:
+                backing_ledger, v2_dir, external_snapshots = apply_symlink()
+                _verify_committed_vintage(env, 2)
+                observed["backing_ledger"] = backing_ledger
+                observed["v2_dir"] = v2_dir
+                observed["external_snapshots"] = external_snapshots
+                observed["tree_before"] = _research_tree_state(env.research)
+                observed["v2_before"] = _folder_state(v2_dir)
+                observed["ledger_before"] = backing_ledger.read_bytes()
+                if external_snapshots is not None:
+                    observed["external_snapshots_before"] = _folder_state(external_snapshots)
+            return result
+
+        monkeypatch.setattr(trada_fetch, "_evaluate_snapshot_decision", eval_with_late_symlink)
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    if timing == "between_checks":
+        assert observed.get("research_locked") is True, observed
+
+    backing_ledger_path = observed["backing_ledger"]
+    v2_dir_path = observed["v2_dir"]
+    external_snapshots_path = observed["external_snapshots"]
+    assert isinstance(backing_ledger_path, Path)
+    assert isinstance(v2_dir_path, Path)
+
+    assert rc == 64, (timing, location, rc, out, err)
+    assert removed_paths == []
+    assert _research_tree_state(env.research) == observed["tree_before"]
+    assert _folder_state(v2_dir_path) == observed["v2_before"]
+    assert backing_ledger_path.read_bytes() == observed["ledger_before"]
+    if external_snapshots_path is not None:
+        assert isinstance(external_snapshots_path, Path)
+        assert _folder_state(external_snapshots_path) == observed["external_snapshots_before"]
+    assert not (v2_dir_path / "ledger-target" / ".lock").exists()
+    assert not (v2_dir_path / "bars" / "EXTRA.csv").exists()
+    assert not (snapshots_dir / "vintage-3").exists()
+    _verify_committed_vintage(env, 2)
+
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "symbolic link" in out, combined
+    assert "Traceback" not in combined
+    for forbidden in (
+        "EXTRA.csv",
+        "external-ledger",
+        "external-snapshots",
+        "external-SPY",
+        "outside-dir",
+        "notes-link",
+        "abandoned-snapshots",
+        "ledger-target",
+        "vintage-2",
+        "vintage-3",
+    ):
+        assert forbidden not in combined, (timing, location, forbidden, combined)
+
+
+@pytest.mark.parametrize("timing", ["pre_check", "between_checks"])
+@pytest.mark.parametrize("error_mode", ["walk_onerror", "walk_raises_oserror"])
+def test_fetch_snapshot_refuses_research_scan_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+    error_mode: str,
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    _verify_committed_vintage(env, 2)
+
+    snapshots_dir = env.research / "snapshots"
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    tree_before = _research_tree_state(env.research)
+    ledger_before = ledger_path.read_bytes()
+    removed_paths = _spy_remove_tree(monkeypatch)
+
+    real_walk = os.walk
+    research_walks = 0
+    target_walk = 1 if timing == "pre_check" else 2
+
+    def failing_walk(
+        top: os.PathLike[str] | str,
+        topdown: bool = True,
+        onerror: Callable[[OSError], object] | None = None,
+        followlinks: bool = False,
+    ) -> object:
+        nonlocal research_walks
+        if Path(top) == env.research:
+            research_walks += 1
+            if research_walks == target_walk:
+                err = PermissionError(errno.EACCES, "Permission denied", "SECRET-SUBDIR")
+                if error_mode == "walk_onerror":
+                    if onerror is not None:
+                        onerror(err)
+                    return iter(())
+                raise err
+        return real_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+
+    monkeypatch.setattr(os, "walk", failing_walk)
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert research_walks == target_walk, (timing, error_mode, research_walks)
+    assert rc == 64, (timing, error_mode, rc, out, err)
+    assert removed_paths == []
+    assert _research_tree_state(env.research) == tree_before
+    assert ledger_path.read_bytes() == ledger_before
+    assert not (snapshots_dir / "vintage-3").exists()
+    _verify_committed_vintage(env, 2)
+
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "SECRET-SUBDIR" not in combined
+    assert "Traceback" not in combined
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permission bits")
+def test_fetch_snapshot_refuses_unreadable_research_subfolder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    _verify_committed_vintage(env, 2)
+
+    restricted = env.research / "restricted-folder"
+    restricted.mkdir()
+    (restricted / "hidden.txt").write_text("secret\n", encoding="utf-8")
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+    v2_before = _folder_state(env.research / "snapshots" / "vintage-2")
+    removed_paths = _spy_remove_tree(monkeypatch)
+
+    restricted.chmod(0o000)
+    try:
+        rc, out, err = _run_fetch_snapshot_cli(env)
+    finally:
+        restricted.chmod(0o700)
+
+    assert rc == 64, (rc, out, err)
+    assert removed_paths == []
+    assert _folder_state(env.research / "snapshots" / "vintage-2") == v2_before
+    assert ledger_path.read_bytes() == ledger_before
+    assert not (env.research / "snapshots" / "vintage-3").exists()
+    _verify_committed_vintage(env, 2)
+
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "restricted-folder" not in combined
+    assert "Traceback" not in combined
+
+
+@pytest.mark.parametrize("existing_kind", ["with_bars", "marker_only"])
+def test_fetch_snapshot_staging_collision_preserves_existing_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_kind: str
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    _verify_committed_vintage(env, 2)
+
+    snapshots_dir = env.research / "snapshots"
+    fixed_uuid = uuid.UUID(int=0)
+    existing_staging = snapshots_dir / f".staging-{fixed_uuid.hex}"
+    existing_staging.mkdir()
+    if existing_kind == "with_bars":
+        (existing_staging / "bars").mkdir()
+    marker = existing_staging / "marker.txt"
+    marker.write_text("foreign staging\n", encoding="utf-8")
+    marker.chmod(0o444)
+
+    existing_before = _folder_state(existing_staging)
+    v1_before = _folder_state(snapshots_dir / "vintage-1")
+    v2_before = _folder_state(snapshots_dir / "vintage-2")
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+    removed_paths = _spy_remove_tree(monkeypatch)
+
+    monkeypatch.setattr(uuid, "uuid4", lambda: fixed_uuid)
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert rc == 1, (existing_kind, rc, out, err)
+    assert removed_paths == []
+    assert existing_staging.is_dir()
+    assert _folder_state(existing_staging) == existing_before
+    assert marker.read_text(encoding="utf-8") == "foreign staging\n"
+    assert _folder_state(snapshots_dir / "vintage-1") == v1_before
+    assert _folder_state(snapshots_dir / "vintage-2") == v2_before
+    assert not (snapshots_dir / "vintage-3").exists()
+    assert ledger_path.read_bytes() == ledger_before
+    _verify_committed_vintage(env, 2)
+
+
+def test_fetch_snapshot_normal_publication_with_old_regular_allocate_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TRADA_CONFIG", raising=False)
+    env = passing_env(tmp_path, monkeypatch)
+    snapshots_dir = env.research / "snapshots"
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+    old_lock = snapshots_dir / ".allocate.lock"
+    old_lock.write_bytes(b"legacy-allocate-lock\n")
+    lock_inode = old_lock.lstat().st_ino
+    lock_bytes = old_lock.read_bytes()
+    vintages_path = env.prereg_dir / f"{BT2}.vintages.toml"
+
+    rc1, out1, err1 = _run_fetch_snapshot_cli(env)
+    assert rc1 == 0, (rc1, out1, err1)
+    assert old_lock.is_file() and not old_lock.is_symlink()
+    assert old_lock.lstat().st_ino == lock_inode
+    assert old_lock.read_bytes() == lock_bytes
+
+    entry1 = (
+        out1[out1.index("[[entry]]"):]
+        .replace('"<owner>"', '"irbux"')
+        .replace('"<YYYY-MM-DD>"', '"2026-12-17"')
+        .replace('"<owner reason>"', '"first"')
+    )
+    vintages_path.write_text(
+        f'schema = "trada/prereg-vintages/1"\nregistration = "{BT2}"\n\n{entry1}',
+        encoding="utf-8",
+    )
+    _verify_committed_vintage(env, 1)
+    v1_before = _folder_state(snapshots_dir / "vintage-1")
+
+    _prepare_new_bars(env, monkeypatch, "0.50")
+    rc2, out2, err2 = _run_fetch_snapshot_cli(env)
+    assert rc2 == 0, (rc2, out2, err2)
+    assert old_lock.is_file() and not old_lock.is_symlink()
+    assert old_lock.lstat().st_ino == lock_inode
+    assert old_lock.read_bytes() == lock_bytes
+
     entry2 = (
         out2[out2.index("[[entry]]"):]
         .replace('"<owner>"', '"irbux"')
