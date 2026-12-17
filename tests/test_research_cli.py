@@ -11,6 +11,7 @@ import subprocess
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -141,6 +142,24 @@ def test_ledger_append_refuses_missing_final_newline_before_reading_records(
     assert sentinel not in message
     assert str(ledger.path) not in message
     assert ledger.path.read_bytes() == unterminated
+
+
+def test_failed_first_append_leaves_ledger_absent(tmp_path: Path) -> None:
+    class FailingClock:
+        def now(self) -> NoReturn:
+            raise RuntimeError("clock unavailable")
+
+        def sleep(self, seconds: float) -> None:
+            return None
+
+    ledger_path = tmp_path / "ledger" / "run-ledger.jsonl"
+    with pytest.raises(RuntimeError, match="clock unavailable"):
+        init_ledger(tmp_path, FailingClock(), "base-trend-001", "sha256:reg")
+    assert not ledger_path.exists()
+
+    record = init_ledger(tmp_path, FixedClock(NOW), "base-trend-001", "sha256:reg")
+    assert record["type"] == "genesis"
+    assert Ledger(tmp_path, FixedClock(NOW)).verify() == (True, "")
 
 
 def test_t56_init_refuses_second_time(tmp_path):

@@ -140,26 +140,74 @@ class Ledger:
         with self._lock():
             return self._append_locked(record_type, data)
 
+    def _build_record(
+        self,
+        record_type: str,
+        payload: object,
+        records: Sequence[Mapping[str, Any]],
+    ) -> tuple[dict[str, Any], bytes]:
+        if records:
+            last = records[-1]
+            seq, prev_hash, last_ts = last["seq"] + 1, last["hash"], last["ts"]
+        else:
+            seq, prev_hash, last_ts = 1, GENESIS_HASH, None
+        now = self.clock.now()
+        if last_ts is not None and now < parse_ts(last_ts):
+            now = parse_ts(last_ts)
+        record: dict[str, Any] = {
+            "v": LEDGER_VERSION,
+            "seq": seq,
+            "ts": format_ts(now),
+            "type": record_type,
+            "data": payload,
+            "prev_hash": prev_hash,
+        }
+        record["hash"] = record_hash(record)
+        line = (canonical_dumps(record) + "\n").encode("utf-8")
+        return record, line
+
+    @staticmethod
+    def _write_line(fd: int, line: bytes) -> None:
+        view = memoryview(line)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+
     def _append_locked(self, record_type: str, data: Mapping[str, Any]) -> dict[str, Any]:
         if record_type not in RECORD_TYPES:
             raise LedgerError(f"unknown ledger record type {record_type!r}")
         payload = to_jsonable(dict(data))
         dir_fd = self._open_ledger_dir_fd()
+        fd: int | None = None
         try:
             try:
                 fd = os.open(
                     LEDGER_NAME,
-                    os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
-                    0o644,
+                    os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW,
                     dir_fd=dir_fd,
                 )
+            except FileNotFoundError:
+                record, line = self._build_record(record_type, payload, ())
+                try:
+                    fd = os.open(
+                        LEDGER_NAME,
+                        os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o644,
+                        dir_fd=dir_fd,
+                    )
+                except FileExistsError as exc:
+                    raise LedgerError("the ledger file appeared during creation") from exc
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise LedgerError("the ledger file must not be a symbolic link") from exc
+                    raise
+                self._write_line(fd, line)
+                return record
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise LedgerError("the ledger file must not be a symbolic link") from exc
                 raise
-        finally:
-            os.close(dir_fd)
-        try:
+
             st = os.fstat(fd)
             if st.st_nlink > 1:
                 raise LedgerError("the ledger file must not have hard links")
@@ -167,26 +215,15 @@ class Ledger:
                 os.lseek(fd, -1, os.SEEK_END)
                 if os.read(fd, 1) != b"\n":
                     raise LedgerError("the ledger file does not end with a newline")
-            records = self.records()
-            if records:
-                last = records[-1]
-                seq, prev_hash, last_ts = last["seq"] + 1, last["hash"], last["ts"]
-            else:
-                seq, prev_hash, last_ts = 1, GENESIS_HASH, None
-            now = self.clock.now()
-            if last_ts is not None and now < parse_ts(last_ts):
-                now = parse_ts(last_ts)
-            record = {"v": LEDGER_VERSION, "seq": seq, "ts": format_ts(now),
-                      "type": record_type, "data": payload, "prev_hash": prev_hash}
-            record["hash"] = record_hash(record)
-            line = (canonical_dumps(record) + "\n").encode("utf-8")
-            view = memoryview(line)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
+            record, line = self._build_record(record_type, payload, self.records())
+            self._write_line(fd, line)
+            return record
         finally:
-            os.close(fd)
-        return record
+            try:
+                if fd is not None:
+                    os.close(fd)
+            finally:
+                os.close(dir_fd)
 
     def verify(self) -> tuple[bool, str]:
         return verify_records(self.records())
