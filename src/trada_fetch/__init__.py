@@ -24,15 +24,19 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import assert_never
+from typing import TYPE_CHECKING, assert_never
 
 from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hosts
+
+if TYPE_CHECKING:
+    from trada.prereg import Prereg
+    from trada.research.ledger import Ledger
 
 SEAL_AFTER = date(2011, 2, 1)
 
 
 def _prerequisites(research: Path, prereg_dir: Path, registration_id: str,
-                   config_path: str | None = None) -> tuple[list[str], object]:
+                   config_path: str | None = None) -> tuple[list[str], Prereg | None]:
     """A.11 step 5: the approval (commit 2), the reviewed build (commit 3) and a ledger
     whose genesis matches the registration. Not a vintage. The registration, evidence
     and initial resolutions hashes must equal the approval, and the running build and
@@ -65,7 +69,7 @@ def _dirs() -> tuple[Path, Path, Path]:
     return research, prereg, cache
 
 
-def _ledger(research: Path):
+def _ledger(research: Path) -> Ledger:
     from trada.clock import SystemClock
     from trada.research.ledger import Ledger
     return Ledger(research, SystemClock())
@@ -508,17 +512,11 @@ class PublishSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
-class RecoverAndPublishSnapshot:
-    number: int
-    remove_dir: Path
-
-
-@dataclass(frozen=True, slots=True)
 class RefuseSnapshot:
     reason: str
 
 
-SnapshotRecoveryDecision = PublishSnapshot | RecoverAndPublishSnapshot | RefuseSnapshot
+SnapshotRecoveryDecision = PublishSnapshot | RefuseSnapshot
 
 
 def _run_started_vintages(ledger_records: Sequence[object]) -> frozenset[int]:
@@ -543,9 +541,8 @@ def decide_snapshot_recovery(
     snapshots_dir: Path,
     *,
     committed_vintages: Collection[int] = (),
-    recover_unfinished: int | None = None,
 ) -> SnapshotRecoveryDecision:
-    """Validate receipt numbers and decide the next vintage and any orphan folder to remove."""
+    """Validate receipt numbers and decide the next vintage to publish, or refuse."""
     from trada.research.guard import check_vintage_accepted_receipts
 
     checked = check_vintage_accepted_receipts(ledger_records)
@@ -555,63 +552,42 @@ def decide_snapshot_recovery(
         return RefuseSnapshot("the ledger has a malformed vintage_accepted record")
     if checked.duplicate_numbers:
         return RefuseSnapshot("the ledger has duplicate vintage_accepted records")
-    if checked.numbers and checked.numbers != frozenset(range(1, max(checked.numbers) + 1)):
+    if checked.numbers and max(checked.numbers) != len(checked.numbers):
         return RefuseSnapshot("the ledger has a gap in vintage_accepted receipt numbers")
 
     committed: set[int] = set()
     for num in committed_vintages:
         if not isinstance(num, int) or isinstance(num, bool) or num <= 0:
             return RefuseSnapshot("the committed vintages file has an invalid vintage number")
+        if num in committed:
+            return RefuseSnapshot("the committed vintages file has duplicate vintage numbers")
         committed.add(num)
-    if committed and committed != set(range(1, max(committed) + 1)):
+    if committed and max(committed) != len(committed):
         return RefuseSnapshot("the committed vintages file has a gap in vintage numbers")
 
     if not committed.issubset(checked.numbers):
         return RefuseSnapshot("a committed vintage has no vintage_accepted receipt in the ledger")
 
-    receipt_highest = max(checked.numbers) if checked.numbers else 0
-    committed_highest = max(committed) if committed else 0
-    protected = checked.numbers | committed | _run_started_vintages(ledger_records)
-    number = receipt_highest + 1
-    if number in protected:
+    number = len(checked.numbers) + 1
+    if number in _run_started_vintages(ledger_records):
         return RefuseSnapshot("the target snapshot vintage is already referenced")
-
-    if recover_unfinished is not None:
-        if (
-            isinstance(recover_unfinished, bool)
-            or not isinstance(recover_unfinished, int)
-            or recover_unfinished < 0
-        ):
-            return RefuseSnapshot("the --recover-unfinished value must be a non-negative integer")
-        if (
-            committed_highest != recover_unfinished
-            or receipt_highest != recover_unfinished
-            or number != recover_unfinished + 1
-        ):
-            return RefuseSnapshot(
-                "the --recover-unfinished value does not match the committed vintages and ledger receipts"
-            )
 
     snap = snapshots_dir / f"vintage-{number}"
     if snap.exists() or snap.is_symlink():
-        if recover_unfinished is None:
-            return RefuseSnapshot(
-                "the target snapshot folder already exists; pass --recover-unfinished <N> "
-                "to recover an unfinished publication"
-            )
-        return RecoverAndPublishSnapshot(number=number, remove_dir=snap)
+        return RefuseSnapshot(
+            "the target snapshot folder already exists; "
+            "follow the manual recovery runbook in docs/price-cache.md"
+        )
     return PublishSnapshot(number=number)
 
 
 def _evaluate_snapshot_decision(
-    prereg: object,
+    prereg: Prereg,
     vintages_path: Path,
-    ledger: object,
+    ledger: Ledger,
     snapshots_dir: Path,
-    *,
-    recover_unfinished: int | None,
 ) -> SnapshotRecoveryDecision:
-    """Verify ledger and local vintages file, then compute the snapshot recovery decision."""
+    """Verify ledger and local vintages file, then compute the snapshot publication decision."""
     from trada.canonical import CanonicalError
     from trada.prereg import PreregError, check_registration_names, load_vintages
     from trada.research.ledger import verify_records
@@ -627,11 +603,14 @@ def _evaluate_snapshot_decision(
     committed_numbers: frozenset[int]
     if vintages_path.exists() or vintages_path.is_symlink():
         try:
-            vintages = load_vintages(vintages_path)
-            check_registration_names(prereg, vintages=vintages)
-        except (PreregError, OSError):
+            if vintages_path.read_bytes() == b"":
+                committed_numbers = frozenset()
+            else:
+                vintages = load_vintages(vintages_path)
+                check_registration_names(prereg, vintages=vintages)
+                committed_numbers = frozenset(entry.number for entry in vintages.entries)
+        except (PreregError, OSError, ValueError, RecursionError):
             return RefuseSnapshot("the committed vintages file is invalid or unreadable")
-        committed_numbers = frozenset(entry.number for entry in vintages.entries)
     else:
         committed_numbers = frozenset()
 
@@ -639,24 +618,22 @@ def _evaluate_snapshot_decision(
         records,
         snapshots_dir,
         committed_vintages=committed_numbers,
-        recover_unfinished=recover_unfinished,
     )
 
 
 def _fetch_snapshot(
-    prereg,
+    prereg: Prereg,
     prereg_dir: Path,
     cache: Path,
     research: Path,
     source_obj=None,
-    *,
-    recover_unfinished: int | None = None,
 ) -> int:
     """The owner's acceptance act (A.11 step 7, item 4). It runs every check on exactly
     the bounded train-1 rows in this same process and writes the snapshot, the report
     beside it and the ledger ``vintage_accepted`` record only when every check passes.
-    It stages privately and publishes with one atomic rename so an interrupted attempt
-    can be retried. It prints the exact ``vintages.toml`` entry the owner commits."""
+    It stages privately and publishes with one atomic rename; if the target folder already
+    exists, it refuses without removing existing data. It prints the exact
+    ``vintages.toml`` entry the owner commits."""
     from trada.canonical import canonical_dumps, hash_canonical
     from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_to_row, events_to_rows,
                                   _csv_bytes, _file_entry, generation_digest, CACHE_SCHEMA)
@@ -685,7 +662,6 @@ def _fetch_snapshot(
         paths.vintages,
         ledger,
         snapshots_dir,
-        recover_unfinished=recover_unfinished,
     )
     if isinstance(pre_decision, RefuseSnapshot):
         print(f"refused: {pre_decision.reason}")
@@ -700,14 +676,11 @@ def _fetch_snapshot(
             paths.vintages,
             ledger,
             snapshots_dir,
-            recover_unfinished=recover_unfinished,
         )
         match decision:
             case RefuseSnapshot(reason=reason):
                 print(f"refused: {reason}")
                 return 64
-            case RecoverAndPublishSnapshot(number=number, remove_dir=remove_dir):
-                _remove_tree(remove_dir)
             case PublishSnapshot(number=number):
                 pass
             case _:
@@ -802,18 +775,7 @@ def _fetch_snapshot(
 
 def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
          start: date | None = None, end: date | None = None, config_path: str | None = None,
-         registration: str | None = None, recover_unfinished: int | None = None) -> int:
-    if recover_unfinished is not None:
-        if (
-            isinstance(recover_unfinished, bool)
-            or not isinstance(recover_unfinished, int)
-            or recover_unfinished < 0
-        ):
-            print("refused: --recover-unfinished must be a non-negative integer")
-            return 64
-        if command != "snapshot":
-            print("refused: --recover-unfinished is only valid for fetch snapshot")
-            return 64
+         registration: str | None = None) -> int:
     # The registration id selects the 6 registration files. It comes from --registration
     # or TRADA_REGISTRATION; the code has no default id (draft 3.2).
     registration = registration or os.environ.get("TRADA_REGISTRATION")
@@ -858,14 +820,7 @@ def main(command: str, *, source: str = "eodhd", opener=None, source_obj=None,
         if command == "check":
             return _fetch_check(prereg, prereg_dir, cache, research, source_obj)
         if command == "snapshot":
-            return _fetch_snapshot(
-                prereg,
-                prereg_dir,
-                cache,
-                research,
-                source_obj,
-                recover_unfinished=recover_unfinished,
-            )
+            return _fetch_snapshot(prereg, prereg_dir, cache, research, source_obj)
     except SourceError as exc:
         print(f"refused: {exc}")
         return 64

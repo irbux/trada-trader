@@ -56,14 +56,15 @@ training acceptance decision nor any training result.
    `snapshots/vintage-N`, the acceptance report beside it, and a ledger
    `vintage_accepted` record, and print the `vintages.toml` entry. It checks its running
    build and settings against the build authorization. A failed check writes nothing.
-   Before and under the allocation lock, `trada fetch snapshot` validates all
-   `vintage_accepted` receipt numbers and refuses malformed, duplicate, missing or gapped
-   numbers with exit 64. When an interrupted publication leaves `snapshots/vintage-<next>`,
-   `trada fetch snapshot` refuses with exit 64 and changes nothing. Check the newest
-   committed vintage number `N` on `origin/main` (`0` when none exists) and run
-   `trada fetch snapshot --recover-unfinished N`. Recovery removes that unfinished folder
-   only when local `vintages.toml` and the ledger receipts both end at `N` and the target
-   is `vintage-<N+1>`.
+   Before and under the allocation lock, `trada fetch snapshot` checks all
+   `vintage_accepted` receipt numbers. It refuses malformed, duplicate, missing or gapped
+   numbers with exit 64. For `prereg/<id>.vintages.toml`, a missing file, a zero-byte
+   file and a valid file with no entries each mean no committed vintage. An invalid or
+   unreadable `vintages.toml` file, or an entry with no ledger receipt, refuses with
+   exit 64. `trada fetch snapshot` never removes or replaces an existing vintage folder.
+   When `snapshots/vintage-<next>` exists, the command refuses with exit 64 and changes
+   no data. Follow "Manual snapshot recovery runbook" below. On a staging error, the
+   command removes only its own temporary staging folder.
 
 Prerequisites for every fetch command: the approval (commit 2), the reviewed build
 (commit 3), and a ledger whose genesis matches the registration. The registration,
@@ -166,6 +167,30 @@ replacement_digest = "sha256:<64 hex digits of the corrected bar>"
 reviewer = "<reviewer name>"
 author = "<author name>"
 ```
+
+### Manual snapshot recovery runbook
+
+Follow these steps when `trada fetch snapshot` refuses because `snapshots/vintage-<next>` already exists.
+
+1. Fetch `origin/main` and read `prereg/<id>.vintages.toml` from `origin/main`. Compare its entry numbers with the `vintage_accepted` receipts in the run ledger. Stop if a committed entry or a ledger receipt names `<next>`: the folder is a committed vintage.
+2. Check for symbolic links and hard links. Run these three commands; each command must print nothing. Stop if any command prints a path.
+
+```sh
+find "$TRADA_RESEARCH_DIR/snapshots/vintage-<next>" -type l
+find "$TRADA_RESEARCH_DIR/snapshots" -path "$TRADA_RESEARCH_DIR/snapshots/vintage-<next>" -prune -o -type l -ls
+find "$TRADA_RESEARCH_DIR/snapshots/vintage-<next>" -type f -links +1
+```
+
+   The first command checks for symbolic links inside the target folder. The second command checks for committed snapshot files that are symbolic links into the target folder. The third command checks for files in the target folder with a link count above 1.
+3. Move the target folder aside to a dated name outside `snapshots/`. Never delete the folder.
+
+```sh
+mkdir -p "$TRADA_RESEARCH_DIR/abandoned-snapshots"
+mv "$TRADA_RESEARCH_DIR/snapshots/vintage-<next>" \
+   "$TRADA_RESEARCH_DIR/abandoned-snapshots/vintage-<next>-YYYY-MM-DD"
+```
+
+4. Run `trada fetch snapshot` again.
 
 ### The vendor credential and the data host
 

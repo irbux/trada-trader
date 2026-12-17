@@ -314,7 +314,7 @@ def _read_toml(path: Path) -> tuple[dict[str, Any], str]:
     raw = path.read_bytes()
     try:
         data = tomllib.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise PreregError(f"{path}: not valid TOML: {exc}") from exc
     return data, sha256_hex(raw)
 

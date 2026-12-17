@@ -45,15 +45,6 @@ def _non_empty(value: str) -> str:
     return value
 
 
-def _non_negative_int(value: str) -> int:
-    if not value.isascii() or not value.isdigit():
-        raise argparse.ArgumentTypeError("must be a non-negative integer")
-    try:
-        return int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a non-negative integer") from exc
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="trada", description="Trada trader core (paper trading only).")
     parser.add_argument("--version", action="version", version=f"trada {__version__}")
@@ -112,13 +103,6 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--source", default="eodhd")
     fetch.add_argument("--registration", metavar="ID",
                        help="registration id (or TRADA_REGISTRATION); no default")
-    fetch.add_argument(
-        "--recover-unfinished",
-        metavar="N",
-        type=_non_negative_int,
-        default=None,
-        help="newest committed vintage number on origin/main (0 when none), for snapshot recovery",
-    )
     return parser
 
 
@@ -737,13 +721,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     import trada_fetch
     # L-9: fetch honors the selected --config (or TRADA_CONFIG) the same way the run does.
     config_path = getattr(args, "config", None) or os.environ.get("TRADA_CONFIG")
-    return int(trada_fetch.main(
-        args.fetch_command,
-        source=args.source,
-        config_path=config_path,
-        registration=getattr(args, "registration", None),
-        recover_unfinished=getattr(args, "recover_unfinished", None),
-    ))
+    return int(trada_fetch.main(args.fetch_command, source=args.source, config_path=config_path,
+                                registration=getattr(args, "registration", None)))
 
 
 COMMANDS: dict[str, Any] = {
