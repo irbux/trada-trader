@@ -58,11 +58,12 @@ training acceptance decision nor any training result.
    build and settings against the build authorization. A failed check writes nothing.
    Before and under the exclusive allocation lock on `TRADA_RESEARCH_DIR`,
    `trada fetch snapshot` walks the whole research folder without following links,
-   checks that `ledger/run-ledger.jsonl` and `ledger/.lock` have link count 1, and
+   checks that `ledger/run-ledger.jsonl` and `ledger/.lock` have link count 1, checks
+   that a non-empty `ledger/run-ledger.jsonl` ends with a newline, and
    checks all `vintage_accepted` receipt numbers. It refuses with exit 64 if any
    symbolic link exists in the research folder, if the ledger file or lock has hard
-   links, if the scan cannot complete, or if receipt numbers are malformed, duplicate,
-   missing or gapped. For
+   links, if a non-empty ledger file has no final newline, if the scan cannot complete,
+   or if receipt numbers are malformed, duplicate, missing or gapped. For
    `prereg/<id>.vintages.toml`, a missing file, a zero-byte file and a valid file with
    no entries each mean no committed vintage. An invalid or unreadable `vintages.toml`
    file, or an entry with no ledger receipt, refuses with exit 64. A refusal before

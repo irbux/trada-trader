@@ -162,7 +162,7 @@ class Ledger:
             try:
                 fd = os.open(
                     LEDGER_NAME,
-                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                    os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                     0o644,
                     dir_fd=dir_fd,
                 )
@@ -173,8 +173,13 @@ class Ledger:
         finally:
             os.close(dir_fd)
         try:
-            if os.fstat(fd).st_nlink > 1:
+            st = os.fstat(fd)
+            if st.st_nlink > 1:
                 raise LedgerError("the ledger file must not have hard links")
+            if st.st_size > 0:
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    raise LedgerError("the ledger file does not end with a newline")
             view = memoryview(line)
             while view:
                 view = view[os.write(fd, view):]

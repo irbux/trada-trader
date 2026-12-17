@@ -2163,3 +2163,77 @@ def test_normal_publication_and_ledger_appends_keep_link_count_one(
     assert os.lstat(lock_path).st_nlink == 1
     assert (snapshots_dir / "vintage-1").is_dir()
     assert (snapshots_dir / "vintage-2").is_dir()
+
+
+@pytest.mark.parametrize("timing", ["pre_check", "between_checks"])
+def test_fetch_snapshot_refuses_ledger_missing_final_newline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+) -> None:
+    monkeypatch.delenv("TRADA_CONFIG", raising=False)
+    env = passing_env(tmp_path, monkeypatch)
+    snapshots_dir = env.research / "snapshots"
+    ledger = Ledger(env.research, FixedClock(NOW))
+    ledger_path = ledger.path
+    assert ledger.verify() == (True, "")
+    assert not snapshots_dir.exists()
+
+    def strip_final_newline() -> bytes:
+        raw = ledger_path.read_bytes()
+        assert raw.endswith(b"\n")
+        unterminated = raw.removesuffix(b"\n")
+        ledger_path.write_bytes(unterminated)
+        assert ledger.verify() == (True, "")
+        return unterminated
+
+    observed: dict[str, object] = {}
+    removed_paths = _spy_remove_tree(monkeypatch)
+    fd_count_before = _open_fd_count()
+
+    if timing == "pre_check":
+        observed["ledger_before"] = strip_final_newline()
+        observed["tree_before"] = _research_tree_state(env.research)
+    else:
+        real_eval = trada_fetch._evaluate_snapshot_decision
+        calls = 0
+
+        def eval_with_late_strip(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                observed["research_locked"] = _is_research_dir_locked(env.research)
+            result = real_eval(*args, **kwargs)
+            if calls == 1:
+                observed["ledger_before"] = strip_final_newline()
+                observed["tree_before"] = _research_tree_state(env.research)
+            return result
+
+        monkeypatch.setattr(trada_fetch, "_evaluate_snapshot_decision", eval_with_late_strip)
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert _open_fd_count() == fd_count_before
+    if timing == "between_checks":
+        assert observed.get("research_locked") is True, observed
+
+    assert rc == 64, (timing, rc, out, err)
+    assert removed_paths == []
+    assert not snapshots_dir.exists()
+    assert ledger_path.read_bytes() == observed["ledger_before"]
+    assert _research_tree_state(env.research) == observed["tree_before"]
+    assert not any(r["type"] == "vintage_accepted" for r in ledger.records())
+
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "newline" in out, combined
+    assert "Traceback" not in combined
+    head = ledger.head()
+    assert head is not None
+    for forbidden in (
+        str(env.research),
+        "run-ledger.jsonl",
+        "vintage-1",
+        str(head["hash"]),
+    ):
+        assert forbidden not in combined, (timing, forbidden, combined)
