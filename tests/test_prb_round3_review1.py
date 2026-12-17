@@ -320,9 +320,9 @@ def test_cutoff_adjustment_change_fails_the_bounded_check(tmp_path, monkeypatch,
     assert trada_fetch.main("check", source_obj=src) == 64
 
 
-# --- staged publication: an interrupted snapshot can be retried ---------------------
+# --- staged publication: an existing target folder is refused -----------------------
 
-def test_staged_snapshot_recovers_an_orphan_directory(tmp_path, monkeypatch, capsys):
+def test_staged_snapshot_refuses_an_orphan_directory(tmp_path, monkeypatch, capsys):
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
     assert trada_fetch.main("bars", source_obj=src) == 0
     capsys.readouterr()
@@ -331,14 +331,19 @@ def test_staged_snapshot_recovers_an_orphan_directory(tmp_path, monkeypatch, cap
     f = orphan / "partial.txt"
     f.write_text("interrupted")
     f.chmod(0o444)
+    before_stat = f.lstat()
     assert trada_fetch.main("snapshot", source_obj=src) == 64
     out = capsys.readouterr().out
-    assert "--recover-unfinished" in out
+    assert "docs/price-cache.md" in out
+    assert "--recover-unfinished" not in out
+    assert "1" not in out
     assert f.read_text() == "interrupted"
-    assert trada_fetch.main("snapshot", source_obj=src, recover_unfinished=0) == 0
-    assert (orphan / "manifest.json").is_file()
+    after_stat = f.lstat()
+    assert after_stat.st_ino == before_stat.st_ino
+    assert after_stat.st_mode == before_stat.st_mode
+    assert not (orphan / "manifest.json").exists()
     accepted = [r for r in Ledger(research, FixedClock(NOW)).records() if r["type"] == "vintage_accepted"]
-    assert accepted and accepted[-1]["data"]["number"] == 1
+    assert accepted == []
 
 
 # --- A.10: the build file supports a later reviewed authorization -------------------
