@@ -56,6 +56,10 @@ training acceptance decision nor any training result.
    `snapshots/vintage-N`, the acceptance report beside it, and a ledger
    `vintage_accepted` record, and print the `vintages.toml` entry. It checks its running
    build and settings against the build authorization. A failed check writes nothing.
+   Under the allocation lock, `trada fetch snapshot` validates all `vintage_accepted`
+   receipt numbers and refuses malformed, duplicate or missing numbers with exit 64.
+   Recovery removes a target `vintage-N` folder only when no ledger receipt and no
+   committed `vintages.toml` entry names it.
 
 Prerequisites for every fetch command: the approval (commit 2), the reviewed build
 (commit 3), and a ledger whose genesis matches the registration. The registration,

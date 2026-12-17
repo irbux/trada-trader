@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import assert_never
 
 from trada_fetch.source import EodhdSource, FakeOpener, SourceError, adapter_hosts
 
@@ -479,16 +482,91 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+@dataclass(frozen=True, slots=True)
+class PublishSnapshot:
+    number: int
+
+
+@dataclass(frozen=True, slots=True)
+class RecoverAndPublishSnapshot:
+    number: int
+    remove_dir: Path
+
+
+@dataclass(frozen=True, slots=True)
+class RefuseSnapshot:
+    reason: str
+
+
+SnapshotRecoveryDecision = PublishSnapshot | RecoverAndPublishSnapshot | RefuseSnapshot
+
+
+def _run_started_vintages(ledger_records: Sequence[object]) -> frozenset[int]:
+    referenced: set[int] = set()
+    for record in ledger_records:
+        if not isinstance(record, Mapping) or record.get("type") != "run_started":
+            continue
+        data = record.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        identity = data.get("identity")
+        if not isinstance(identity, Mapping):
+            continue
+        vintage = identity.get("vintage")
+        if isinstance(vintage, int) and not isinstance(vintage, bool) and vintage > 0:
+            referenced.add(vintage)
+    return frozenset(referenced)
+
+
+def decide_snapshot_recovery(
+    ledger_records: Sequence[object],
+    snapshots_dir: Path,
+    *,
+    committed_vintages: Collection[int] = (),
+) -> SnapshotRecoveryDecision:
+    """Validate receipt numbers and decide the next vintage and any orphan folder to remove."""
+    from trada.research.guard import check_vintage_accepted_receipts
+
+    checked = check_vintage_accepted_receipts(ledger_records)
+    if checked.non_mapping:
+        return RefuseSnapshot("the ledger has a malformed record")
+    if checked.malformed:
+        return RefuseSnapshot("the ledger has a malformed vintage_accepted record")
+    if checked.duplicate_numbers:
+        return RefuseSnapshot("the ledger has duplicate vintage_accepted records")
+
+    committed: set[int] = set()
+    for num in committed_vintages:
+        if not isinstance(num, int) or isinstance(num, bool) or num <= 0:
+            return RefuseSnapshot("the committed vintages file has an invalid vintage number")
+        committed.add(num)
+
+    if not committed.issubset(checked.numbers):
+        return RefuseSnapshot("a committed vintage has no vintage_accepted receipt in the ledger")
+
+    protected = checked.numbers | committed | _run_started_vintages(ledger_records)
+    number = (max(checked.numbers) + 1) if checked.numbers else 1
+    if number in protected:
+        return RefuseSnapshot("the target snapshot vintage is already referenced")
+
+    snap = snapshots_dir / f"vintage-{number}"
+    if snap.exists():
+        return RecoverAndPublishSnapshot(number=number, remove_dir=snap)
+    return PublishSnapshot(number=number)
+
+
 def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, source_obj=None) -> int:
     """The owner's acceptance act (A.11 step 7, item 4). It runs every check on exactly
     the bounded train-1 rows in this same process and writes the snapshot, the report
     beside it and the ledger ``vintage_accepted`` record only when every check passes.
     It stages privately and publishes with one atomic rename so an interrupted attempt
     can be retried. It prints the exact ``vintages.toml`` entry the owner commits."""
-    from trada.canonical import canonical_dumps, hash_canonical
+    from trada.canonical import CanonicalError, canonical_dumps, hash_canonical
     from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_to_row, events_to_rows,
                                   _csv_bytes, _file_entry, generation_digest, CACHE_SCHEMA)
-    from trada.prereg import load_build, registration_paths
+    from trada.prereg import (PreregError, check_registration_names, load_build, load_vintages,
+                              registration_paths)
+    from trada.research.ledger import verify_records
     from trada_fetch.acceptance import bound_bars, build_acceptance_report
     import json
     import fcntl
@@ -513,18 +591,41 @@ def _fetch_snapshot(prereg, prereg_dir: Path, cache: Path, research: Path, sourc
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        records = ledger.records()
-        accepted = [r["data"]["number"] for r in records if r["type"] == "vintage_accepted"]
-        number = (max(accepted) + 1) if accepted else 1
+        try:
+            records = ledger.records()
+            chain_ok, chain_detail = verify_records(records)
+        except (CanonicalError, OSError, ValueError, RecursionError):
+            print("refused: cannot read or verify the run ledger")
+            return 64
+        if not chain_ok:
+            print(f"refused: the ledger chain is broken: {chain_detail}")
+            return 64
+        committed_numbers: frozenset[int]
+        if paths.vintages.exists() or paths.vintages.is_symlink():
+            try:
+                vintages = load_vintages(paths.vintages)
+                check_registration_names(prereg, vintages=vintages)
+            except (PreregError, OSError):
+                print("refused: the committed vintages file is invalid or unreadable")
+                return 64
+            committed_numbers = frozenset(entry.number for entry in vintages.entries)
+        else:
+            committed_numbers = frozenset()
+        decision = decide_snapshot_recovery(
+            records, snapshots_dir, committed_vintages=committed_numbers
+        )
+        match decision:
+            case RefuseSnapshot(reason=reason):
+                print(f"refused: {reason}")
+                return 64
+            case RecoverAndPublishSnapshot(number=number, remove_dir=remove_dir):
+                _remove_tree(remove_dir)
+            case PublishSnapshot(number=number):
+                pass
+            case _:
+                assert_never(decision)
         predecessor = number - 1
         snap = snapshots_dir / f"vintage-{number}"
-        has_receipt = any(r["type"] == "vintage_accepted" and r["data"].get("number") == number
-                          for r in records)
-        if snap.exists():
-            if has_receipt:
-                print(f"refused: snapshot vintage-{number} already exists")
-                return 64
-            _remove_tree(snap)  # an interrupted publication left no receipt: recover
         staging = snapshots_dir / f".staging-{uuid.uuid4().hex}"
         (staging / "bars").mkdir(parents=True)
         (staging / "events").mkdir(parents=True)
