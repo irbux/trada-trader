@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import inspect
 import json
@@ -20,8 +22,10 @@ import pytest
 
 import trada.cli as cli
 import trada_fetch
+import trada_fetch.acceptance
 from tests.support.bt002 import (
     BT2,
+    CAL,
     NOW,
     Env,
     accept,
@@ -34,7 +38,9 @@ from trada.canonical import canonical_dumps
 from trada.clock import FixedClock
 from trada.data.bars import Bar
 from trada.journal import GENESIS_HASH, record_hash
-from trada.research.ledger import Ledger
+from trada.prereg import load_vintages
+from trada.research.guard import _verify_snapshot
+from trada.research.ledger import Ledger, LedgerError, init_ledger
 
 FolderEntry = tuple[str, int, int, str | None, str | None]
 FolderState = tuple[int, int, list[FolderEntry]]
@@ -929,3 +935,332 @@ def test_unrelated_commands_keep_base_toml_errors(
         assert guarded_out == ""
         assert guarded_err.startswith("refused:")
         assert "not valid TOML:" not in guarded_err
+
+
+def _verify_committed_vintage(env: Env, number: int) -> None:
+    vintages = load_vintages(env.prereg_dir / f"{BT2}.vintages.toml")
+    entry = next(e for e in vintages.entries if e.number == number)
+    _verify_snapshot(env.research / "snapshots" / f"vintage-{number}", entry, CAL)
+
+
+def _all_relative_paths(root: Path) -> set[str]:
+    if not root.exists():
+        return set()
+    return {path.relative_to(root).as_posix() for path in root.rglob("*")}
+
+
+def test_ledger_lock_refuses_symbolic_link(tmp_path: Path) -> None:
+    research = tmp_path / "research"
+    research.mkdir()
+    init_ledger(research, FixedClock(NOW), BT2, "sha256:00")
+
+    ledger = Ledger(research, FixedClock(NOW))
+    ledger_before = ledger.path.read_bytes()
+    extra_target = research / "snapshots" / "vintage-2" / "bars" / "EXTRA.csv"
+    extra_target.parent.mkdir(parents=True)
+    lock_path = ledger.dir / ".lock"
+    if lock_path.exists() or lock_path.is_symlink():
+        lock_path.unlink()
+    os.symlink(extra_target, lock_path)
+
+    with pytest.raises(LedgerError) as exc_info:
+        ledger.append("fetch", {"generation_id": "g1", "generation_digest": "sha256:11"})
+
+    message = str(exc_info.value)
+    assert "EXTRA.csv" not in message
+    assert str(research) not in message
+    assert not extra_target.exists()
+    assert ledger.path.read_bytes() == ledger_before
+
+
+def test_fetch_snapshot_refuses_ledger_lock_symlink_without_changing_vintage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    _verify_committed_vintage(env, 2)
+
+    snapshots_dir = env.research / "snapshots"
+    v2_dir = snapshots_dir / "vintage-2"
+    v2_before = _folder_state(v2_dir)
+    extra_target = v2_dir / "bars" / "EXTRA.csv"
+    assert not extra_target.exists()
+
+    lock_path = env.research / "ledger" / ".lock"
+    if lock_path.exists() or lock_path.is_symlink():
+        lock_path.unlink()
+    os.symlink("../snapshots/vintage-2/bars/EXTRA.csv", lock_path)
+
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert rc == 64, (rc, out, err)
+    assert not extra_target.exists()
+    assert _folder_state(v2_dir) == v2_before
+    _verify_committed_vintage(env, 2)
+    assert ledger_path.read_bytes() == ledger_before
+    assert not (snapshots_dir / "vintage-3").exists()
+    assert not list(snapshots_dir.glob(".staging-*"))
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "EXTRA.csv" not in combined
+    assert "Traceback" not in combined
+
+
+@pytest.mark.parametrize("mode", ["refusal_under_lock", "normal_publish"])
+def test_fetch_snapshot_ignores_old_allocate_lock_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    _verify_committed_vintage(env, 2)
+
+    snapshots_dir = env.research / "snapshots"
+    v2_dir = snapshots_dir / "vintage-2"
+    v2_before = _folder_state(v2_dir)
+    extra_target = v2_dir / "bars" / "EXTRA.csv"
+    assert not extra_target.exists()
+
+    old_lock = snapshots_dir / ".allocate.lock"
+    if old_lock.exists() or old_lock.is_symlink():
+        old_lock.unlink()
+    link_target = "vintage-2/bars/EXTRA.csv"
+    os.symlink(link_target, old_lock)
+
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+
+    if mode == "refusal_under_lock":
+        real_eval = trada_fetch._evaluate_snapshot_decision
+        calls = 0
+
+        def eval_and_create_target(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            result = real_eval(*args, **kwargs)
+            if calls == 1:
+                (snapshots_dir / "vintage-3").mkdir()
+            return result
+
+        monkeypatch.setattr(trada_fetch, "_evaluate_snapshot_decision", eval_and_create_target)
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert not extra_target.exists()
+    assert _folder_state(v2_dir) == v2_before
+    _verify_committed_vintage(env, 2)
+    assert old_lock.is_symlink()
+    assert os.readlink(old_lock) == link_target
+
+    if mode == "refusal_under_lock":
+        assert rc == 64, (rc, out, err)
+        assert ledger_path.read_bytes() == ledger_before
+        assert "refused:" in out
+    else:
+        assert rc == 0, (rc, out, err)
+        assert (snapshots_dir / "vintage-3" / "manifest.json").is_file()
+
+
+@pytest.mark.parametrize("target_kind", ["empty", "marker"])
+def test_fetch_snapshot_late_target_never_replaces_existing_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_kind: str
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    snapshots_dir = env.research / "snapshots"
+    v1_before = _folder_state(snapshots_dir / "vintage-1")
+    v2_before = _folder_state(snapshots_dir / "vintage-2")
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+
+    target = snapshots_dir / "vintage-3"
+    recorded: dict[str, object] = {}
+    real_build_report = trada_fetch.acceptance.build_acceptance_report
+
+    def build_and_create_late_target(*args: object, **kwargs: object) -> object:
+        report = real_build_report(*args, **kwargs)
+        target.mkdir()
+        if target_kind == "marker":
+            marker = target / "marker.txt"
+            marker.write_text("late target\n", encoding="utf-8")
+            marker.chmod(0o444)
+        recorded["inode"] = target.lstat().st_ino
+        recorded["state"] = _folder_state(target)
+        return report
+
+    monkeypatch.setattr(
+        trada_fetch.acceptance,
+        "build_acceptance_report",
+        build_and_create_late_target,
+    )
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert "inode" in recorded
+    assert rc == 64, (target_kind, rc, out, err)
+    assert target.is_dir()
+    assert target.lstat().st_ino == recorded["inode"]
+    assert _folder_state(target) == recorded["state"]
+    assert _folder_state(snapshots_dir / "vintage-1") == v1_before
+    assert _folder_state(snapshots_dir / "vintage-2") == v2_before
+    assert ledger_path.read_bytes() == ledger_before
+    assert not list(snapshots_dir.glob(".staging-*"))
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "docs/price-cache.md" in out, combined
+    assert "3" not in combined
+    assert "Traceback" not in combined
+
+
+def test_fetch_snapshot_rename_unsupported_error_does_not_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _two_committed_vintages(tmp_path, monkeypatch)
+    snapshots_dir = env.research / "snapshots"
+    v1_before = _folder_state(snapshots_dir / "vintage-1")
+    v2_before = _folder_state(snapshots_dir / "vintage-2")
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+
+    def unsupported_rename(src: Path, dst: Path) -> None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS), str(src), None, str(dst))
+
+    monkeypatch.setattr(trada_fetch, "_rename_noreplace", unsupported_rename)
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert rc == 1, (rc, out, err)
+    assert not (snapshots_dir / "vintage-3").exists()
+    assert not list(snapshots_dir.glob(".staging-*"))
+    assert _folder_state(snapshots_dir / "vintage-1") == v1_before
+    assert _folder_state(snapshots_dir / "vintage-2") == v2_before
+    assert ledger_path.read_bytes() == ledger_before
+
+
+@pytest.mark.parametrize("trigger", ["bad_receipt", "late_target_between_checks", "ledger_lock_symlink"])
+def test_fetch_snapshot_refusal_under_lock_without_snapshots_dir_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    monkeypatch.delenv("TRADA_CONFIG", raising=False)
+    env = passing_env(tmp_path, monkeypatch)
+    snapshots_dir = env.research / "snapshots"
+    assert not snapshots_dir.exists()
+
+    ledger_path = env.research / "ledger" / "run-ledger.jsonl"
+    real_eval = trada_fetch._evaluate_snapshot_decision
+    calls = 0
+    observed: dict[str, object] = {}
+
+    def eval_with_concurrent_change(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            probe_fd = os.open(env.research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    observed["research_locked"] = True
+                else:
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    observed["research_locked"] = False
+            finally:
+                os.close(probe_fd)
+        result = real_eval(*args, **kwargs)
+        if calls == 1:
+            if trigger == "bad_receipt":
+                ledger = Ledger(env.research, FixedClock(NOW))
+                ledger.append(
+                    "vintage_accepted",
+                    {
+                        "number": True,
+                        "snapshot_digest": "sha256:bad",
+                        "acceptance_report_digest": "sha256:bad",
+                        "scope": "train-1",
+                    },
+                )
+            elif trigger == "late_target_between_checks":
+                target = snapshots_dir / "vintage-1"
+                target.mkdir(parents=True)
+                marker = target / "partial.txt"
+                marker.write_text("between checks\n", encoding="utf-8")
+                marker.chmod(0o444)
+                observed["target_inode"] = target.lstat().st_ino
+                observed["target_state"] = _folder_state(target)
+                observed["ledger_before"] = ledger_path.read_bytes()
+            elif trigger == "ledger_lock_symlink":
+                lock_path = env.research / "ledger" / ".lock"
+                if lock_path.exists() or lock_path.is_symlink():
+                    lock_path.unlink()
+                os.symlink("../snapshots/vintage-1/bars/EXTRA.csv", lock_path)
+                observed["ledger_before"] = ledger_path.read_bytes()
+            else:
+                raise AssertionError(trigger)
+            observed["paths_after_trigger"] = _all_relative_paths(env.research)
+        return result
+
+    monkeypatch.setattr(trada_fetch, "_evaluate_snapshot_decision", eval_with_concurrent_change)
+
+    rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert calls == 2
+    assert observed.get("research_locked") is True, observed
+    assert rc == 64, (trigger, rc, out, err)
+    assert "refused:" in out
+    assert not (snapshots_dir / ".allocate.lock").exists()
+    assert _all_relative_paths(env.research) == observed["paths_after_trigger"]
+    if trigger in ("bad_receipt", "ledger_lock_symlink"):
+        assert not snapshots_dir.exists()
+    if trigger == "late_target_between_checks":
+        target = snapshots_dir / "vintage-1"
+        assert target.lstat().st_ino == observed["target_inode"]
+        assert _folder_state(target) == observed["target_state"]
+        assert ledger_path.read_bytes() == observed["ledger_before"]
+    if trigger == "ledger_lock_symlink":
+        assert ledger_path.read_bytes() == observed["ledger_before"]
+
+
+def test_fetch_snapshot_normal_publication_verifies_without_allocate_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TRADA_CONFIG", raising=False)
+    env = passing_env(tmp_path, monkeypatch)
+    snapshots_dir = env.research / "snapshots"
+    vintages_path = env.prereg_dir / f"{BT2}.vintages.toml"
+
+    rc1, out1, err1 = _run_fetch_snapshot_cli(env)
+    assert rc1 == 0, (rc1, out1, err1)
+    assert not (snapshots_dir / ".allocate.lock").exists()
+    entry1 = (
+        out1[out1.index("[[entry]]"):]
+        .replace('"<owner>"', '"irbux"')
+        .replace('"<YYYY-MM-DD>"', '"2026-12-17"')
+        .replace('"<owner reason>"', '"first"')
+    )
+    vintages_path.write_text(
+        f'schema = "trada/prereg-vintages/1"\nregistration = "{BT2}"\n\n{entry1}',
+        encoding="utf-8",
+    )
+    _verify_committed_vintage(env, 1)
+    v1_before = _folder_state(snapshots_dir / "vintage-1")
+
+    _prepare_new_bars(env, monkeypatch, "0.50")
+    rc2, out2, err2 = _run_fetch_snapshot_cli(env)
+    assert rc2 == 0, (rc2, out2, err2)
+    assert not (snapshots_dir / ".allocate.lock").exists()
+    entry2 = (
+        out2[out2.index("[[entry]]"):]
+        .replace('"<owner>"', '"irbux"')
+        .replace('"<YYYY-MM-DD>"', '"2026-12-17"')
+        .replace('"<owner reason>"', '"second"')
+    )
+    vintages_path.write_text(
+        vintages_path.read_text(encoding="utf-8") + "\n" + entry2,
+        encoding="utf-8",
+    )
+    _verify_committed_vintage(env, 1)
+    _verify_committed_vintage(env, 2)
+    assert _folder_state(snapshots_dir / "vintage-1") == v1_before
+    ledger = Ledger(env.research, FixedClock(NOW))
+    assert ledger.verify() == (True, "")
+    numbers = [r["data"]["number"] for r in ledger.records() if r["type"] == "vintage_accepted"]
+    assert numbers == [1, 2]
