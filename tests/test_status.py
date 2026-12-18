@@ -124,7 +124,8 @@ def test_condition_stays_blocked_with_a_long_streak():
     assert [c["state"] for c in conditions[3:]] == ["blocked"] * 3
 
 
-@pytest.mark.parametrize("certificate_status,state", [("missing", "blocked"), ("ok", "met")])
+@pytest.mark.parametrize("certificate_status,state", [
+    ("missing", "blocked"), ("expired", "blocked"), ("identity_mismatch", "blocked"), ("ok", "met")])
 def test_certificate_condition_follows_the_certificate_status(certificate_status, state):
     conditions = live_blockers(certificate_status=certificate_status, streak=0, kill_engaged=False,
                                journal_ok=True)

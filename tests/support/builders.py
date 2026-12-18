@@ -18,7 +18,8 @@ from trada.config import Limits, load_config, load_limits, TradaConfig
 from trada.journal import Journal
 from trada.models import AccountSnapshot, OrderIntent, Position
 from trada.session import SessionRunner
-from trada.signals import FileSignalSource, NullOverlay, SessionInputsFile, StaticMarketData
+from trada.signals import (FileSignalSource, NullOverlay, OverlaySource, SessionInputsFile,
+                           StaticMarketData)
 from trada.state import StateDir
 
 
@@ -113,7 +114,7 @@ class Env:
     calendar: Any = field(default_factory=WeekdayCalendar)
 
     def runner(self, broker: Any = None, inputs_path: Path | None = None,
-               overlay: Any = None) -> SessionRunner:
+               overlay: OverlaySource | None = None) -> SessionRunner:
         inputs = SessionInputsFile(inputs_path or self.inputs_path)
         market = StaticMarketData(inputs)
         self.sim.market_data = market
@@ -121,7 +122,7 @@ class Env:
             config=self.config, limits=self.limits, limits_hash=self.limits_hash,
             state=self.state, journal=self.journal,
             broker=broker or self.broker or self.sim, market_data=market,
-            signal_source=FileSignalSource(inputs), overlay=overlay or NullOverlay(),
+            signal_source=FileSignalSource(inputs), overlay=NullOverlay() if overlay is None else overlay,
             certificate_check=self.certificate_check, calendar=self.calendar, clock=self.clock,
             alerts=self.alerts, package_version=__version__, code_commit="test")
 

@@ -5,9 +5,10 @@ from __future__ import annotations
 import ast
 import dataclasses
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Mapping, Sequence
 
 import pytest
 
@@ -181,18 +182,22 @@ def test_drawdown_after_fills_engages_the_kill_switch(tmp_path):
 
 
 class FixedOverlay:
-    mode = "fixed"
+    """Multiplier 1 for each symbol, except the symbols in ``values``."""
 
-    def __init__(self, multiplier):
-        self.multiplier = D(multiplier)
+    mode: str = "fixed"
 
-    def multipliers(self, session_date, symbols, now):
-        return {s: OverlayResult(self.multiplier, "run-test", "fixed", None) for s in symbols}
+    def __init__(self, values: Mapping[str, str]) -> None:
+        self.values = {s: D(v) for s, v in values.items()}
+
+    def multipliers(self, session_date: date, symbols: Sequence[str],
+                    now: datetime) -> Mapping[str, OverlayResult]:
+        return {s: OverlayResult(self.values.get(s, Decimal(1)), "run-test", "fixed", None)
+                for s in symbols}
 
 
 def test_overlay_multiplier_1_trades_the_base_plan(tmp_path):
     env = make_env(tmp_path)
-    result = env.runner(overlay=FixedOverlay("1")).run(Mode.PAPER)
+    result = env.runner(overlay=FixedOverlay({"BBB": "1"})).run(Mode.PAPER)
     assert result.outcome == "CLEAN"
     assert env.sim.sim_order_count() == 3
 
@@ -200,7 +205,7 @@ def test_overlay_multiplier_1_trades_the_base_plan(tmp_path):
 @pytest.mark.parametrize("multiplier", ["1.1", "0.9"])
 def test_overlay_multiplier_other_than_1_halts_before_submission(tmp_path, multiplier):
     env = make_env(tmp_path)
-    result = env.runner(overlay=FixedOverlay(multiplier)).run(Mode.PAPER)
+    result = env.runner(overlay=FixedOverlay({"BBB": multiplier})).run(Mode.PAPER)
     assert result.outcome == "HALTED" and result.exit_code == 3
     assert halts(env) == ["preflight_failed"]
     preflight = {c["name"]: c for c in env.records("preflight")[0]["data"]["checks"]}
