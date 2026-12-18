@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import patch
 
 import trada_fetch
@@ -577,3 +578,53 @@ def _passing_fetch_env(tmp_path, monkeypatch, *, spike_day=None):
     evidence = _field_evidence(research, p)
     monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(evidence))
     return repo, research, src, p
+
+
+class Handoff(NamedTuple):
+    file_digests: list
+    visible_issues: list
+    orders: list
+    doc: dict
+
+
+def _orders(book):
+    """The submitted orders of one variant: filled and unfilled, by session, symbol,
+    side and quantity (review 14 / SME 13)."""
+    filled = [(str(t.day), t.symbol, t.side, str(t.qty)) for t in book.trades]
+    unfilled = [(r["day"], r["symbol"], r["side"], str(r["qty"])) for r in book.unfilled_orders]
+    return filled, unfilled
+
+
+def handoff(tmp_path, monkeypatch, src, *, damage_later=None) -> Handoff:
+    """Fetch ``src``, snapshot and accept vintage 1, and run all 6 variants of train-1
+    with --json. ``damage_later`` changes the cache folder after the fetch."""
+    repo, research = _fetch_env(tmp_path, monkeypatch)
+    p = load_registration(repo / "prereg" / "base-trend-001.toml")
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(_field_evidence(research, p)))
+    rc, out, err = _bars(src)
+    assert rc == 0, (rc, out, err)
+    if damage_later is not None:
+        damage_later(Path(os.environ["TRADA_CACHE_DIR"]))
+    rc, out, err = _snapshot(src)
+    assert rc == 0, (rc, out, err)
+    monkeypatch.setenv("TRADA_CODE_COMMIT", _authorize(repo, out))
+    snap_manifest = json.loads((research / "snapshots" / "vintage-1" / "manifest.json").read_text())
+    report = json.loads((research / "snapshots" / "vintage-1" / "report.json").read_text())
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    books = []
+    true_run = runner.run_backtest
+
+    def observe(*a, **kw):
+        result = true_run(*a, **kw)
+        books.append(result)
+        return result
+
+    with patch.object(runner, "run_backtest", side_effect=observe):
+        code, out, err = _capture(main, ["--config", str(REPO / "config" / "trada.toml"), "backtest",
+                                         "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                                         "--window", "train-1", "--variant", "all", "--json"])
+    assert code == 0, out + err
+    # The training file bytes (not the retrieval timestamp) bind the training input.
+    file_digests = sorted((f["symbol"], f["kind"], f["sha256"]) for f in snap_manifest["files"])
+    return Handoff(file_digests, report["visible_issues"], [_orders(b) for b in books], json.loads(out))

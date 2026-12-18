@@ -2,11 +2,9 @@
 
 import json
 import os
-import subprocess
 from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
-from unittest.mock import patch
 
 import trada_fetch
 from trada.cli import main
@@ -17,12 +15,8 @@ from trada.research import runner
 from trada.research.ledger import Ledger
 
 from tests.support.fetch_env import (
-    _commit,
     _delivery,
-    _entry_block,
     _env,
-    _fetch_env,
-    _field_evidence,
     _passing_fetch_env,
     _SyntheticSource,
     CUTOFF,
@@ -30,7 +24,9 @@ from tests.support.fetch_env import (
     NOW,
     START,
 )
-from tests.test_research_cli import CONFIG
+from tests.support.fetch_env import REPO
+from tests.support.fetch_env import handoff
+import pytest
 
 
 def test_snapshot_runs_its_own_checks_without_a_prior_check(tmp_path, monkeypatch, capsys):
@@ -195,60 +191,11 @@ def test_legacy_mixed_generation_is_refused(tmp_path, monkeypatch, capsys):
         assert "broken" not in cap.out and "2011-02-04" not in cap.out
 
 
-def _orders(book):
-    """The submitted orders of one variant: filled and unfilled, by session, symbol,
-    side and quantity (review 14 / SME 13)."""
-    filled = [(str(t.day), t.symbol, t.side, str(t.qty)) for t in book.trades]
-    unfilled = [(r["day"], r["symbol"], r["side"], str(r["qty"])) for r in book.unfilled_orders]
-    return filled, unfilled
-
-
-def _handoff(tmp_path, monkeypatch, capsys, src, *, damage_later=None):
-    import trada_fetch
-    repo, research = _fetch_env(tmp_path, monkeypatch)
-    p = load_registration(repo / "prereg" / "base-trend-001.toml")
-    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(_field_evidence(research, p)))
-    assert trada_fetch.main("bars", source_obj=src, start=START, end=END) == 0
-    if damage_later is not None:
-        damage_later(Path(os.environ["TRADA_CACHE_DIR"]))
-    assert trada_fetch.main("snapshot", source_obj=src) == 0
-    out = capsys.readouterr().out
-    header = 'schema = "trada/prereg-vintages/1"\nregistration = "base-trend-001"\n'
-    (repo / "prereg" / "base-trend-001.vintages.toml").write_text(header + _entry_block(out))
-    _commit(repo, "vintage 1")
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
-                          text=True, check=True).stdout.strip()
-    monkeypatch.setenv("TRADA_CODE_COMMIT", head)
-    snap_manifest = json.loads((research / "snapshots" / "vintage-1" / "manifest.json").read_text())
-    report = json.loads((research / "snapshots" / "vintage-1" / "report.json").read_text())
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
-    books = []
-    true_run = runner.run_backtest
-
-    def observe(*a, **kw):
-        result = true_run(*a, **kw)
-        books.append(result)
-        return result
-
-    with patch.object(runner, "run_backtest", side_effect=observe):
-        code = main(["--config", str(CONFIG), "backtest",
-                     "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
-                     "--window", "train-1", "--variant", "all", "--json"])
-    captured = capsys.readouterr()
-    assert code == 0, captured.out + captured.err
-    doc = json.loads(captured.out)
-    # The training file bytes (not the retrieval timestamp) bind the training input.
-    file_digests = sorted((f["symbol"], f["kind"], f["sha256"]) for f in snap_manifest["files"])
-    orders = [_orders(b) for b in books]
-    return file_digests, report["visible_issues"], orders, doc["selection"]
-
-
-def test_later_row_change_leaves_training_unchanged(tmp_path, monkeypatch, capsys):
-    p = load_registration(Path(__file__).resolve().parent.parent / "prereg" / "base-trend-001.toml")
-    dig1, issues1, orders1, sel1 = _handoff(tmp_path / "base", monkeypatch, capsys, _delivery(p))
+@pytest.mark.xdist_group("accepted-all-variants")
+def test_later_row_change_leaves_training_unchanged(tmp_path, monkeypatch, accepted_all_variants):
+    base = accepted_all_variants
     # The fixture must submit observed orders, otherwise the comparison is vacuous.
-    assert sum(len(f) + len(u) for f, u in orders1) > 0
+    assert sum(len(f) + len(u) for f, u in base.orders) > 0
 
     # Change a later row to a different price; the training rows are identical.
     def changed(row, day):
@@ -256,18 +203,18 @@ def test_later_row_change_leaves_training_unchanged(tmp_path, monkeypatch, capsy
             row = {**row, "close": "99999", "open": "99999"}
         return row
 
-    dig2, issues2, orders2, sel2 = _handoff(tmp_path / "changed", monkeypatch, capsys,
-                                            _delivery(p, mutate_later=changed))
-    assert dig1 == dig2          # the training snapshot bytes are identical
-    assert issues1 == issues2    # the visible diagnostics are identical
-    assert orders1 == orders2    # the filled and unfilled orders are identical
-    assert sel1 == sel2          # the scores and winner are identical
+    p = load_registration(REPO / "prereg" / "base-trend-001.toml")
+    other = handoff(tmp_path, monkeypatch, _delivery(p, mutate_later=changed))
+    assert other.file_digests == base.file_digests      # the training snapshot bytes are identical
+    assert other.visible_issues == base.visible_issues  # the visible diagnostics are identical
+    assert other.orders == base.orders                  # the filled and unfilled orders are identical
+    assert other.doc["selection"] == base.doc["selection"]  # the scores and winner are identical
 
 
-def test_malformed_later_row_leaves_training_unchanged(tmp_path, monkeypatch, capsys):
-    p = load_registration(Path(__file__).resolve().parent.parent / "prereg" / "base-trend-001.toml")
-    dig1, issues1, orders1, sel1 = _handoff(tmp_path / "base", monkeypatch, capsys, _delivery(p))
-    assert sum(len(f) + len(u) for f, u in orders1) > 0
+@pytest.mark.xdist_group("accepted-all-variants")
+def test_malformed_later_row_leaves_training_unchanged(tmp_path, monkeypatch, accepted_all_variants):
+    base = accepted_all_variants
+    assert sum(len(f) + len(u) for f, u in base.orders) > 0
 
     # Break a later row completely: no price, no volume. It stays unread (item 15).
     def broken(row, day):
@@ -275,18 +222,18 @@ def test_malformed_later_row_leaves_training_unchanged(tmp_path, monkeypatch, ca
             return {"date": day.isoformat(), "open": "", "high": "", "low": "", "close": "", "volume": ""}
         return row
 
-    dig2, issues2, orders2, sel2 = _handoff(tmp_path / "broken", monkeypatch, capsys,
-                                            _delivery(p, mutate_later=broken))
-    assert dig1 == dig2
-    assert issues1 == issues2
-    assert orders1 == orders2
-    assert sel1 == sel2
+    p = load_registration(REPO / "prereg" / "base-trend-001.toml")
+    other = handoff(tmp_path, monkeypatch, _delivery(p, mutate_later=broken))
+    assert other.file_digests == base.file_digests      # the training snapshot bytes are identical
+    assert other.visible_issues == base.visible_issues  # the visible diagnostics are identical
+    assert other.orders == base.orders                  # the filled and unfilled orders are identical
+    assert other.doc["selection"] == base.doc["selection"]  # the scores and winner are identical
 
 
-def test_unreadable_later_file_leaves_training_unchanged(tmp_path, monkeypatch, capsys):
-    p = load_registration(Path(__file__).resolve().parent.parent / "prereg" / "base-trend-001.toml")
-    dig1, issues1, orders1, sel1 = _handoff(tmp_path / "base", monkeypatch, capsys, _delivery(p))
-    assert sum(len(f) + len(u) for f, u in orders1) > 0
+@pytest.mark.xdist_group("accepted-all-variants")
+def test_unreadable_later_file_leaves_training_unchanged(tmp_path, monkeypatch, accepted_all_variants):
+    base = accepted_all_variants
+    assert sum(len(f) + len(u) for f, u in base.orders) > 0
 
     # Damage the stored later file after the fetch: the training reader must never open
     # or hash it, so acceptance and every submitted order stay identical (review 14).
@@ -295,12 +242,12 @@ def test_unreadable_later_file_leaves_training_unchanged(tmp_path, monkeypatch, 
         with late.open("ab") as f:
             f.write(b" ")
 
-    dig2, issues2, orders2, sel2 = _handoff(tmp_path / "damaged", monkeypatch, capsys,
-                                            _delivery(p), damage_later=damage)
-    assert dig1 == dig2
-    assert issues1 == issues2
-    assert orders1 == orders2
-    assert sel1 == sel2
+    p = load_registration(REPO / "prereg" / "base-trend-001.toml")
+    other = handoff(tmp_path, monkeypatch, _delivery(p), damage_later=damage)
+    assert other.file_digests == base.file_digests      # the training snapshot bytes are identical
+    assert other.visible_issues == base.visible_issues  # the visible diagnostics are identical
+    assert other.orders == base.orders                  # the filled and unfilled orders are identical
+    assert other.doc["selection"] == base.doc["selection"]  # the scores and winner are identical
 
 
 def test_train1_snapshot_is_bounded(tmp_path, monkeypatch, capsys):

@@ -532,26 +532,6 @@ def test_32_an_open_and_a_joined_close_correction_on_1_bar_pass_the_guard(tmp_pa
     assert result.ok, result.errors
 
 
-def test_33_2_corrections_on_1_bar_give_the_same_result_in_both_file_orders(tmp_path, monkeypatch):
-    results = []
-    for order in ("open_first", "close_first"):
-        env = _gap_env(tmp_path / order, monkeypatch, open_factor=D("0.98"), close_factor=D("0.98"))
-        found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
-        bar = env.bar(SYM, DAY)
-        new_open = max(min((bar.open * D("0.98")).quantize(D("0.01")), bar.high), bar.low)
-        new_close = max(min((bar.close * D("0.98")).quantize(D("0.01")), bar.high), bar.low)
-        steps = [("open", new_open), ("close", new_close)]
-        if order == "close_first":
-            steps.reverse()
-        for field, value in steps:
-            correct(env, found[field].record_digest, SYM, DAY, field, str(value))
-        res = env.result()
-        final = res["history"].bar_on(SYM, DAY)
-        results.append((final.open, final.close, bar_digest(final)))
-    # 3 report blocks of both orders are compared in tests/test_bt002_review1.py, test 3.
-    assert results[0] == results[1]
-
-
 def test_34_2_entries_for_1_finding_are_both_refused(tmp_path, monkeypatch):
     env = _gap_env(tmp_path, monkeypatch)
     finding = env.findings(reason="price_gap")[0]
@@ -749,10 +729,10 @@ def test_a_confirmation_of_the_final_row_digest_is_refused_before_the_snapshot(t
     assert not (env.research / "snapshots" / "vintage-1").exists()
 
 
-def test_corrections_give_the_same_report_in_both_file_orders(tmp_path, monkeypatch):
-    """Compares 3 report blocks (corrections, second_source_check, fixed_close), not the
-    full report."""
-    reports = []
+def test_2_corrections_on_1_bar_give_the_same_bar_and_report_in_both_file_orders(tmp_path, monkeypatch):
+    """Compares the corrected bar and 3 report blocks (corrections, second_source_check,
+    fixed_close), not the full report."""
+    results, reports = [], []
     for order in ("open_first", "close_first"):
         env = _gap_env(tmp_path / order, monkeypatch, open_factor=D("0.98"), close_factor=D("0.98"))
         found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
@@ -763,10 +743,13 @@ def test_corrections_give_the_same_report_in_both_file_orders(tmp_path, monkeypa
             steps.reverse()
         for field, value in steps:
             correct(env, found[field].record_digest, SYM, DAY, field, str(value))
+        final = env.result()["history"].bar_on(SYM, DAY)
+        results.append((final.open, final.close, bar_digest(final)))
         commit(env.repo, "entries")
         accept(env)
         doc = env.report()
         reports.append((doc["corrections"], doc["second_source_check"], doc["fixed_close"]))
+    assert results[0] == results[1]
     for (a, b) in zip(*reports):
         # The reviewer and the private copies differ only in the saved-copy hashes,
         # which are equal here because the copies are equal.

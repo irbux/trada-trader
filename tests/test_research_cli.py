@@ -23,6 +23,8 @@ from trada.research.ledger import init_ledger, Ledger, LedgerError
 
 from tests.support.backtest import calendar
 from tests.support.fetch_env import _fetch_env, _field_evidence, _SyntheticSource, CUTOFF, NOW
+from tests.support.fetch_env import _capture
+from tests.support.isolation import isolate
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -446,33 +448,34 @@ def test_guarded_backtest_refuses_missing_final_newline(
         ]
 
 
-def test_real_all_reports_the_selection(tmp_path, monkeypatch, capsys):
-    repo, research, p = _complete_scenario(tmp_path)
-    _provenance(monkeypatch, repo)
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
-    code = main(["--config", str(CONFIG), "backtest",
-                 "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
-                 "--window", "train-1", "--variant", "all", "--json"])
-    out = capsys.readouterr().out
-    assert code == 0, out
-    lines = [l for l in out.splitlines() if l.strip()]
-    selection = json.loads(lines[-1])["selection"]
+@pytest.mark.xdist_group("accepted-all-variants")
+def test_real_all_reports_the_selection(accepted_all_variants):
+    selection = accepted_all_variants.doc["selection"]
     assert selection["baseline_pair"] == [1, 0]
     assert len(selection["variants"]) == 6
     assert "winner" in selection and "cannot_certify" in selection
     assert all("eligible" in v and "score" in v for v in selection["variants"])
 
 
-def test_real_all_text_prints_the_winner(tmp_path, monkeypatch, capsys):
-    repo, research, p = _complete_scenario(tmp_path)
-    _provenance(monkeypatch, repo)
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
-    code = main(["--config", str(CONFIG), "backtest",
-                 "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
-                 "--window", "train-1", "--variant", "all"])
-    out = capsys.readouterr().out
+@pytest.fixture(scope="module")
+def all_variants_text_run(tmp_path_factory):
+    """train-1 with --variant all and text output on the complete scenario: the exit
+    code, the output and the ledger records after the run."""
+    with pytest.MonkeyPatch.context() as mp:
+        isolate(mp)
+        repo, research, p = _complete_scenario(tmp_path_factory.mktemp("all-variants-text"))
+        _provenance(mp, repo)
+        mp.chdir(repo)
+        mp.setenv("TRADA_RESEARCH_DIR", str(research))
+        code, out, err = _capture(main, ["--config", str(CONFIG), "backtest",
+                                         "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                                         "--window", "train-1", "--variant", "all"])
+        return code, out + err, Ledger(research, FixedClock(NOW)).records()
+
+
+@pytest.mark.xdist_group("all-variants-text-run")
+def test_real_all_text_prints_the_winner(all_variants_text_run):
+    code, out, _ = all_variants_text_run
     assert code == 0, out
     assert "selection: baseline pair (1, 0)" in out
     assert "winner:" in out
@@ -599,17 +602,11 @@ def test_real_cli_run_completes_and_records(tmp_path, monkeypatch, capsys):
     assert main(["research", "verify"]) == 0
 
 
-def test_real_cli_all_runs_six_variants(tmp_path, monkeypatch, capsys):
-    repo, research, p = _complete_scenario(tmp_path)
-    _provenance(monkeypatch, repo)
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
-    code = main(["--config", str(CONFIG), "backtest", "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
-                 "--window", "train-1", "--variant", "all"])
-    capsys.readouterr()
-    assert code == 0
-    ledger = Ledger(research, FixedClock(NOW))
-    started = [r for r in ledger.records() if r["type"] == "run_started"]
+@pytest.mark.xdist_group("all-variants-text-run")
+def test_real_cli_all_runs_six_variants(all_variants_text_run):
+    code, out, records = all_variants_text_run
+    assert code == 0, out
+    started = [r for r in records if r["type"] == "run_started"]
     assert len(started) == 6
     assert sorted(r["data"]["variant"] for r in started) == [1, 2, 3, 4, 5, 6]
 

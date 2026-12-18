@@ -8,7 +8,6 @@ fails on 2dd7f54.
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
@@ -345,14 +344,10 @@ def test_five_variant_draft_runs_no_partial_grid(tmp_path, monkeypatch, capsys):
     assert len(refused) == 1 and not starts
 
 
-def test_approved_file_runs_all_six(tmp_path, monkeypatch, capsys):
-    p = load_registration(REPO / "prereg" / APPROVED)
-    repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
-    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="all")
-    assert code == 0, (code, o, e)
-    assert len(books) == 6
-    doc = json.loads(o)
-    assert len(doc["selection"]["variants"]) == 6
+@pytest.mark.xdist_group("accepted-all-variants")
+def test_approved_file_runs_all_six(accepted_all_variants):
+    assert len(accepted_all_variants.orders) == 6
+    assert len(accepted_all_variants.doc["selection"]["variants"]) == 6
 
 
 def test_init_refuses_a_sibling_registration(tmp_path, monkeypatch, capsys):
