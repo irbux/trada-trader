@@ -12,17 +12,31 @@ import json
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal as D
-from pathlib import Path
 
 import pytest
 
 import trada_fetch
 from trada.data.bars import Bar
-from trada.prereg import PreregError, load_registration, load_resolutions
-from tests.support.bt002 import (PREREG, accept, bar_digest, capture, confirm, correct, guard,
-                                 issuer_copy, passing_env, quotation_file, write_evidence, write_kibot)
+from trada.prereg import load_registration, load_resolutions, PreregError
+
+from tests.support.bt002 import (
+    accept,
+    bar_digest,
+    capture,
+    commit,
+    confirm,
+    correct,
+    guard,
+    passing_env,
+    PREREG,
+    write_evidence,
+    write_kibot,
+)
+
 
 DAY = date(2006, 7, 12)
+
+
 SYM = "SPY"
 
 
@@ -48,8 +62,6 @@ def _refused(env, text):
         assert "check 12" in out  # the finding stays blocking
     return out
 
-
-# --- test 19: a check-12 confirmation ------------------------------------------------------
 
 def test_19_a_valid_confirmation_clears_the_finding_through_check_snapshot_and_guard(tmp_path, monkeypatch):
     env = _gap_env(tmp_path, monkeypatch)
@@ -139,8 +151,6 @@ def test_19_confirmation_refusals(tmp_path, monkeypatch, case, match):
     confirm(env, finding, **kw)
     _refused(env, match)
 
-
-# --- criteria 1 to 5 and item a: the recorded header ----------------------------------------
 
 @pytest.mark.parametrize("case,match", [
     ("no_header", "no record of the quoted cell"),
@@ -235,8 +245,6 @@ def test_item_a_a_quoted_low_cannot_prove_a_close(tmp_path, monkeypatch):
     _refused(env, "does not name the field close (it names ['low'])")
 
 
-# --- test 17: missing Kibot rows ---------------------------------------------------------------
-
 def test_17_a_missing_kibot_bar_needs_2_confirmations(tmp_path, monkeypatch):
     env = passing_env(tmp_path, monkeypatch, kibot_drop={SYM: (DAY,)})
     missing = env.findings(reason="missing_kibot_bar")
@@ -265,8 +273,6 @@ def test_17_a_correct_fact_does_not_clear_a_missing_kibot_bar(tmp_path, monkeypa
     assert "reason missing_kibot_bar" in out
 
 
-# --- test 18: the refusal and the report -----------------------------------------------------
-
 def test_18_snapshot_refuses_an_unresolved_finding_with_no_price(tmp_path, monkeypatch):
     env = _gap_env(tmp_path, monkeypatch)
     bar = env.bar(SYM, DAY)
@@ -276,8 +282,6 @@ def test_18_snapshot_refuses_an_unresolved_finding_with_no_price(tmp_path, monke
         assert "check 12" in out and str(bar.close) not in out
     assert not (env.research / "snapshots" / "vintage-1").exists()
 
-
-# --- test 20 and 21: corrections ---------------------------------------------------------------
 
 def test_20_a_close_correction_with_only_a_check_12_flag_clears_the_close_finding(tmp_path, monkeypatch):
     env = _gap_env(tmp_path, monkeypatch, open_factor=D("1.05"))
@@ -440,8 +444,6 @@ def test_15_a_correction_stores_the_cent_and_a_confirmation_keeps_the_delivered_
     assert final.close == bar.close and str(final.close) == str(bar.close)
 
 
-# --- tests 31 to 36 --------------------------------------------------------------------------
-
 @pytest.mark.parametrize("bar_class", ["no_trade", "no_eligible_price"])
 def test_31_a_vendor_bar_without_a_price_blocks(tmp_path, monkeypatch, bar_class):
     volume = D(0) if bar_class == "no_trade" else D(100)
@@ -528,26 +530,6 @@ def test_32_an_open_and_a_joined_close_correction_on_1_bar_pass_the_guard(tmp_pa
     assert len(env.report()["corrections"]) == 2
     result = guard(env)
     assert result.ok, result.errors
-
-
-def test_33_2_corrections_on_1_bar_give_the_same_result_in_both_file_orders(tmp_path, monkeypatch):
-    results = []
-    for order in ("open_first", "close_first"):
-        env = _gap_env(tmp_path / order, monkeypatch, open_factor=D("0.98"), close_factor=D("0.98"))
-        found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
-        bar = env.bar(SYM, DAY)
-        new_open = max(min((bar.open * D("0.98")).quantize(D("0.01")), bar.high), bar.low)
-        new_close = max(min((bar.close * D("0.98")).quantize(D("0.01")), bar.high), bar.low)
-        steps = [("open", new_open), ("close", new_close)]
-        if order == "close_first":
-            steps.reverse()
-        for field, value in steps:
-            correct(env, found[field].record_digest, SYM, DAY, field, str(value))
-        res = env.result()
-        final = res["history"].bar_on(SYM, DAY)
-        results.append((final.open, final.close, bar_digest(final)))
-    # 3 report blocks of both orders are compared in tests/test_bt002_review1.py, test 3.
-    assert results[0] == results[1]
 
 
 def test_34_2_entries_for_1_finding_are_both_refused(tmp_path, monkeypatch):
@@ -666,8 +648,6 @@ def test_36_a_correction_that_makes_a_new_large_move_on_the_next_bar_blocks(tmp_
     assert "check 3" in out
 
 
-# --- test 40 and criterion 17: public keys --------------------------------------------------
-
 @pytest.mark.parametrize("key", ["quoted", "quoted_2", "corrected_close", "corrected_open"])
 def test_40_schema_8_refuses_the_public_quotation_and_price_keys(tmp_path, key):
     p = load_registration(PREREG / "base-trend-002.toml")
@@ -709,3 +689,138 @@ def test_40_schema_7_still_accepts_its_price_keys():
     p = load_registration(PREREG / "base-trend-001.toml")
     assert p.schema == "trada/prereg/7"
     load_resolutions(PREREG / "base-trend-001.resolutions.toml", registration_schema=p.schema)
+
+
+def _two_gaps(tmp_path, monkeypatch):
+    env = _gap_env(tmp_path, monkeypatch, open_factor=D("1.05"))
+    found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
+    bar = env.bar(SYM, DAY)
+    new = max(min((bar.close * D("0.95")).quantize(D("0.01")), bar.high), bar.low)
+    correct(env, found["close"].record_digest, SYM, DAY, "close", str(new))
+    return env, found, bar
+
+
+def test_the_refusal_prints_the_raw_digests_after_a_correction_of_the_other_field(tmp_path, monkeypatch):
+    env, found, bar = _two_gaps(tmp_path, monkeypatch)
+    rc, out, _ = env.check()
+    assert rc == 64
+    line = next(x for x in out.splitlines() if "field open" in x)
+    assert f"record {found['open'].record_digest}" in line
+    assert f"unchanged {bar_digest(bar)}" in line
+    # The entry made from the printed digests passes preview, snapshot and guard.
+    confirm(env, found["open"])
+    commit(env.repo, "entries")
+    rc, out, _ = env.check()
+    assert rc == 0, out
+    accept(env)
+    assert guard(env).ok
+
+
+def test_a_confirmation_of_the_final_row_digest_is_refused_before_the_snapshot(tmp_path, monkeypatch):
+    env, found, bar = _two_gaps(tmp_path, monkeypatch)
+    res = env.result()
+    final = next(i for i in res["report"].issues if i.check == 12 and i.inputs["field"] == "open")
+    assert final.record_digest != found["open"].record_digest
+    confirm(env, final, replacement=bar_digest(res["history"].bar_on(SYM, DAY)))
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert f"record {found['open'].record_digest}" in out
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+
+
+def test_2_corrections_on_1_bar_give_the_same_bar_and_report_in_both_file_orders(tmp_path, monkeypatch):
+    """Compares the corrected bar and 3 report blocks (corrections, second_source_check,
+    fixed_close), not the full report."""
+    results, reports = [], []
+    for order in ("open_first", "close_first"):
+        env = _gap_env(tmp_path / order, monkeypatch, open_factor=D("0.98"), close_factor=D("0.98"))
+        found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
+        bar = env.bar(SYM, DAY)
+        steps = [(f, max(min((getattr(bar, f) * D("0.98")).quantize(D("0.01")), bar.high), bar.low))
+                 for f in ("open", "close")]
+        if order == "close_first":
+            steps.reverse()
+        for field, value in steps:
+            correct(env, found[field].record_digest, SYM, DAY, field, str(value))
+        final = env.result()["history"].bar_on(SYM, DAY)
+        results.append((final.open, final.close, bar_digest(final)))
+        commit(env.repo, "entries")
+        accept(env)
+        doc = env.report()
+        reports.append((doc["corrections"], doc["second_source_check"], doc["fixed_close"]))
+    assert results[0] == results[1]
+    for (a, b) in zip(*reports):
+        # The reviewer and the private copies differ only in the saved-copy hashes,
+        # which are equal here because the copies are equal.
+        assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    assert [c["field"] for c in reports[0][0]] == ["close", "open"]
+
+
+def test_to_cent_is_half_up_in_any_decimal_context():
+    import decimal
+    from trada.data.quality import to_cent
+    with decimal.localcontext() as ctx:
+        ctx.rounding = decimal.ROUND_HALF_EVEN
+        assert to_cent(D("23.345")) == D("23.35")
+        assert to_cent(D("23.355")) == D("23.36")
+        assert to_cent(D("23.3449")) == D("23.34")
+
+
+def _odd_cent(value):
+    cent = value.quantize(D("0.01"))
+    return cent if int(cent * 100) % 2 else cent + D("0.01")
+
+
+def test_a_correction_quotation_a_half_cent_below_rounds_half_up(tmp_path, monkeypatch):
+    env = _gap_env(tmp_path, monkeypatch, open_factor=D("0.98"), close_factor=D("1"))
+    finding = env.findings(reason="price_gap", field="open")[0]
+    bar = env.bar(SYM, DAY)
+    new = _odd_cent(max(min(bar.open * D("0.98"), bar.high - D("0.02")), bar.low + D("0.02")))
+    half = str(new - D("0.005"))  # half-even gives new - 0.01; half-up gives new
+    correct(env, finding.record_digest, SYM, DAY, "open", str(new), quoted_values=(half, half))
+    rc, out, _ = env.check()
+    assert rc == 0, out
+
+
+def test_a_confirmation_quotation_a_half_cent_below_rounds_half_up(tmp_path, monkeypatch):
+    def odd_close(b):
+        c = _odd_cent(b.close)
+        return replace(b, close=c, high=max(b.high, c), low=min(b.low, c), vendor_adj_close=c)
+    env = _gap_env(tmp_path, monkeypatch, source_changes={(SYM, DAY): odd_close})
+    finding = env.findings(reason="price_gap", field="close")[0]
+    bar = env.bar(SYM, DAY)
+    half = str(bar.close - D("0.005"))
+    confirm(env, finding, copy_text=f"Date | Close\n{DAY} | {half}\n", quoted=half)
+    rc, out, _ = env.check()
+    assert rc == 0, out
+
+
+def test_a_valid_open_correction_applies_and_the_check_3_flag_stays_blocking(tmp_path, monkeypatch):
+    """The bar has a check-3 large move (the close) and a measured open gap. A valid open
+    correction clears the open finding; the check-3 flag of the bar stays blocking."""
+    from tests.support.bt002 import capture, passing_env, write_evidence, write_kibot
+
+    def jump(b):
+        c = (b.close * D("1.30")).quantize(D("0.0001"))
+        return replace(b, close=c, high=max(b.high, c), low=(b.low * D("0.90")).quantize(D("0.0001")),
+                       vendor_adj_close=c)
+    env = passing_env(tmp_path, monkeypatch, fetch=False, source_kwargs={"changes": {(SYM, DAY): jump}})
+    bar = env.src.fetch_bars(SYM, DAY, DAY)[0]
+    true_open = (bar.open * D("0.95")).quantize(D("0.01"))
+    assert bar.low <= true_open <= bar.high
+    second = write_kibot(env.research, env.src, env.p, changes={SYM: {DAY: (true_open, bar.close)}})
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(env.research, env.p, second)))
+    rc, out, err = capture(trada_fetch.main, "bars", source_obj=env.src)
+    assert rc == 0, out + err
+    res = env.result()
+    flags3 = [i for i in res["raw_report"].issues if i.check == 3 and i.symbol == SYM and i.day == DAY]
+    gap = env.findings(reason="price_gap", symbol=SYM, field="open")
+    assert flags3 and len(gap) == 1
+    correct(env, gap[0].record_digest, SYM, DAY, "open", str(true_open))
+    rc, out, _ = env.check()
+    assert rc == 64
+    assert f"{SYM} {DAY} check 3" in out
+    assert "field open" not in out and "refused: resolution" not in out
+    final = env.result()["history"].bar_on(SYM, DAY)
+    assert final.open == true_open

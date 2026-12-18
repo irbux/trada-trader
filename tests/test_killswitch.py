@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import threading
+import time
 
 import pytest
 
+from trada.cli import main
 from trada.clock import FixedClock
-from trada.journal import Journal, verify
-from trada.killswitch import engage, is_engaged, release
+from trada.journal import Journal, read_records, verify
+from trada.killswitch import engage, is_engaged, read_content, release
 from trada.models import Mode
 from trada.state import clean_streak
 
-from tests.support.builders import NOW, ListAlertSink, make_env
+from tests.support.brokers import HookBroker
+from tests.support.builders import FIXTURE_CONFIG, halts, ListAlertSink, make_env, NOW
 
 
 @pytest.fixture
@@ -169,3 +174,104 @@ def test_release_resets_the_clean_streak(kit):
     assert clean_streak(journal.records()) == 0
     _clean_session(journal, "2026-12-09-paper-01")
     assert clean_streak(journal.records()) == 1
+
+
+def test_recovery_lookup_that_raises_still_leaves_kill_engaged(tmp_path):
+    env = make_env(tmp_path)
+
+    def interrupt(n, order):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        env.runner(HookBroker(env.sim, after_submit=interrupt)).run(Mode.PAPER)
+    assert not env.kill_engaged
+
+    class LookupFails(HookBroker):
+        def get_order_by_client_id(self, cid):
+            raise RuntimeError("broker lookup failed")
+
+    result = env.runner(LookupFails(env.sim)).run(Mode.PAPER)
+    assert result.outcome == "HALTED" and result.exit_code == 1
+    assert env.kill_engaged
+    triggers = [r["data"]["trigger"] for r in env.records("kill_switch")]
+    assert triggers[0] == "interrupted_session"
+    assert "internal_error" in halts(env)
+    # The interrupted session is not marked recovered: the next run checks it again.
+    assert not any(r["data"].get("recovered_session_id") for r in env.records("halt"))
+
+
+def test_symlink_to_another_file_is_engaged_and_its_target_is_not_read(tmp_path, state_dir, capsys):
+    target = tmp_path / "unrelated.txt"
+    target.write_text("unrelated-content-xyz")
+    kill = state_dir / "KILL"
+    os.symlink(target, kill)
+    assert is_engaged(kill)
+    assert "unrelated-content-xyz" not in json.dumps(read_content(kill))
+    capsys.readouterr()
+    assert main(["--config", str(FIXTURE_CONFIG), "--state-dir", str(state_dir), "status", "--json"]) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["kill_switch"]["engaged"] is True
+    assert "unrelated-content-xyz" not in out
+    journal = Journal(state_dir / "journal", FixedClock(NOW))
+    assert release(kill, journal=journal, operator="o", reason="r", verify_ok=True).status == "released"
+    assert not os.path.lexists(kill)
+    assert target.read_text() == "unrelated-content-xyz"
+    assert "unrelated-content-xyz" not in (state_dir / "journal" / "2026-12-07.jsonl").read_text()
+
+
+def test_fifo_is_engaged_and_is_not_read(state_dir, capsys):
+    kill = state_dir / "KILL"
+    os.mkfifo(kill)
+    assert is_engaged(kill)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(read_content(kill)), daemon=True)
+    thread.start()
+    thread.join(5)
+    assert results, "read_content blocked on a FIFO"
+    capsys.readouterr()
+    status_thread = threading.Thread(
+        target=lambda: results.append(main(["--config", str(FIXTURE_CONFIG), "--state-dir",
+                                            str(state_dir), "status"])), daemon=True)
+    status_thread.start()
+    status_thread.join(10)
+    assert len(results) == 2 and results[1] == 0, "status blocked on a FIFO"
+    journal = Journal(state_dir / "journal", FixedClock(NOW))
+    assert release(kill, journal=journal, operator="o", reason="r", verify_ok=True).status == "released"
+    assert not os.path.lexists(kill)
+
+
+def test_lookup_error_means_engaged(state_dir, monkeypatch):
+    def lstat_fails(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(os, "lstat", lstat_fails)
+    assert is_engaged(state_dir / "KILL") is True
+
+
+def test_only_a_confirmed_missing_path_is_released(state_dir):
+    assert is_engaged(state_dir / "KILL") is False
+
+
+def test_kill_file_exists_while_another_writer_holds_the_append_lock(state_dir):
+    journal = Journal(state_dir / "journal", FixedClock(NOW))
+    journal.append("alert", {"kind": "a", "message": "b"})
+    fd = os.open(state_dir / "journal" / ".lock", os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    codes = []
+    thread = threading.Thread(target=lambda: codes.append(
+        main(["--state-dir", str(state_dir), "kill", "--reason", "stop"])), daemon=True)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 5
+        while not (state_dir / "KILL").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (state_dir / "KILL").exists()
+        assert thread.is_alive()  # the kill command still waits for the journal
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    thread.join(5)
+    assert codes == [0]
+    types = [r["type"] for r in read_records(state_dir / "journal")]
+    assert types[-3:] == ["operator_action", "kill_switch", "alert"]
+    assert verify(state_dir / "journal").ok

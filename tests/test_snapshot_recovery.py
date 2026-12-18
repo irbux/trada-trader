@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tomllib
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -24,27 +24,30 @@ import pytest
 
 import trada.cli as cli
 import trada_fetch
-import trada_fetch.acceptance
-from tests.support.bt002 import (
-    BT2,
-    CAL,
-    NOW,
-    Env,
-    accept,
-    capture,
-    passing_env,
-    write_evidence,
-    write_kibot,
-)
 from trada.canonical import canonical_dumps
 from trada.clock import FixedClock
 from trada.data.bars import Bar
 from trada.journal import GENESIS_HASH, record_hash
 from trada.prereg import load_vintages
 from trada.research.guard import _verify_snapshot
-from trada.research.ledger import Ledger, LedgerError, init_ledger
+from trada.research.ledger import init_ledger, Ledger, LedgerError
+
+from tests.support.bt002 import (
+    accept,
+    BT2,
+    CAL,
+    capture,
+    Env,
+    NOW,
+    passing_env,
+    write_evidence,
+    write_kibot,
+)
+
 
 FolderEntry = tuple[str, int, int, str | None, str | None]
+
+
 FolderState = tuple[int, int, list[FolderEntry]]
 
 

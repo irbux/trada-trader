@@ -12,12 +12,17 @@ import trada.data
 from trada.config import Limits
 from trada.data.bars import Bar, History, regular_bar
 from trada.data.calendar import ExchangeCalendar, load_calendar
-from trada.data.events import Dividend, Split
-from trada.prereg import Prereg, load_registration
+from trada.models import AccountSnapshot
+from trada.prereg import load_registration, Prereg
 from trada.strategy.base import register
 
+
 D = Decimal
+
+
 CAL_PATH = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
+
+
 PREREG_PATH = Path(__file__).resolve().parent.parent.parent / "prereg" / "base-trend-001.toml"
 
 
@@ -40,6 +45,8 @@ class FixedStrategy:
 
 
 FIXED = FixedStrategy()
+
+
 register(FIXED)
 
 
@@ -88,3 +95,14 @@ def flat_history(cal: ExchangeCalendar, symbols, start: date, end: date,
         bars[symbol] = tuple(series)
     return History(calendar=cal, start=start, bars=bars,
                    dividends=dividends or {}, splits=splits or {})
+
+
+UTC = __import__("datetime").timezone.utc
+
+
+NOON = __import__("datetime").datetime(2005, 2, 1, 12, tzinfo=UTC)
+
+
+def _acc(equity="1000", cash=None):
+    eq = D(equity)
+    return AccountSnapshot(eq, D(cash) if cash is not None else eq, eq, "active", False, NOON)

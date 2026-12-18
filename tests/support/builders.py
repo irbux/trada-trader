@@ -11,24 +11,38 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from trada import __version__
+from trada.broker.simulated import SimulatedBroker
 from trada.certificate import basic_certificate_check
 from trada.clock import FixedClock, WeekdayCalendar
-from trada.config import Limits, TradaConfig, load_config, load_limits
+from trada.config import Limits, load_config, load_limits, TradaConfig
 from trada.journal import Journal
 from trada.models import AccountSnapshot, OrderIntent, Position
-from trada.broker.simulated import SimulatedBroker
 from trada.session import SessionRunner
 from trada.signals import FileSignalSource, NullOverlay, SessionInputsFile, StaticMarketData
 from trada.state import StateDir
 
+
 UTC = timezone.utc
+
+
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+
+
 FIXTURE_CONFIG = FIXTURES / "config" / "trada.toml"
+
+
 FIXTURE_LIMITS = FIXTURES / "config" / "limits.toml"
+
+
 BASIC_INPUTS = FIXTURES / "inputs" / "basic.json"
+
+
 NOW = datetime(2026, 12, 7, 14, 40, tzinfo=UTC)
 
+
 BASIC_WEIGHTS = {"AAA": "0.20", "BBB": "0.20", "CCC": "0.05"}
+
+
 BASIC_PRICES = {"AAA": "101.25", "BBB": "48.10", "CCC": "20.00"}
 
 
@@ -167,3 +181,7 @@ def position(symbol: str, qty: Any, price: Any) -> Position:
 
 
 Callback = Callable[..., Any]
+
+
+def halts(env):
+    return [r["data"]["reason"] for r in env.records("halt")]

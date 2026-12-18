@@ -21,18 +21,42 @@ from trada.data.bars import Bar, History
 from trada.data.events import Split
 from trada.data.quality import entry_digest
 from trada.prereg import load_resolutions
+
 from tests.support.backtest import calendar
-from tests.support.bt002 import Bt2Source, accept, commit, correct, guard
-from tests.test_bt002_review2 import (EX_2005, EX_2008, NOTICES, SPLITS, _entry, _FiveSplitsSource,
-                                      _five_env, _supplies)
+from tests.support.bt002 import (
+    _entry,
+    _five_env,
+    _FiveSplitsSource,
+    _supplies,
+    accept,
+    Bt2Source,
+    commit,
+    correct,
+    EX_2005,
+    EX_2008,
+    guard,
+    NOTICES,
+    SPLITS,
+)
+
 
 HEADING = "SERIES ADJUSTMENT 4410-77\n"
+
+
 QUOTED = "July 21, 2008\n\nExample Emerging Markets Fund (EEM)\n3 for 1 Stock Split"
+
+
 EFFECTIVE = "Ex-distribution date for\nthe stock split will be Thursday, July 24, 2008."
+
+
 RECORD = ("Example Emerging Markets Fund (EEM) declared a 3 for 1 stock split for holders of "
           "record on Monday,\nJuly 21, 2008.")
+
+
 OPTIONS = ("From the opening on Thursday, July 24, 2008, trading in EEM option series will be on an\n"
            "          adjusted basis.")
+
+
 MEMO = (HEADING + QUOTED + "\n"
         "Ex-Distribution Date: 7/24/2008\n"
         "\n"
@@ -42,20 +66,46 @@ MEMO = (HEADING + QUOTED + "\n"
         "\n"
         "Options\n"
         + OPTIONS + "\n")
+
+
 NOTICE_DATE = date(2008, 7, 21)
+
+
 RESOLUTIONS = "base-trend-002.resolutions.toml"
+
+
 RATIO_LINE = ("the open of the ex-date and the close of the session before differ from the split "
               "factor by more than the registered return_flag")
+
+
 NO_PRICE_LINE = ("the split ratio check has no regular session before the ex-date, or no positive "
                  "open on the ex-date, or no positive close on the session before")
+
+
 SEVERAL_LINE = "the symbol has several splits on this date; the owner must reconcile them"
+
+
 HEADING_ERROR = "the saved copy is a SERIES ADJUSTMENT memo and the recorded heading is not its numbered heading"
+
+
 BYTES_ERROR = "the memo heading and the quotation are not the first bytes of the saved copy"
+
+
 ASCII_ERROR = "the memo quotation holds a non-ASCII character"
+
+
 DATE_ERROR = "the memo quotation does not start with 1 complete notice date"
+
+
 SUBJECT_ERROR = "the memo subject does not name the split of the flagged fund and no other fund"
+
+
 OTHER_DATE_ERROR = "the memo quotation states a year or a numeric date after its notice date"
+
+
 EFFECTIVE_ERROR = "the effective passage does not name the start of split-adjusted trading"
+
+
 ABSENT_ERROR = "the quoted first split-adjusted trading date is absent from the saved copy"
 
 
@@ -110,8 +160,6 @@ def _guard_without_kibot(env):
     return with_files
 
 
-# --- T1 to T6: the memo passes and the 3 controls are refused -------------------------------
-
 def test_t1_the_memo_clears_the_2008_split(tmp_path, monkeypatch):
     env, issues, splits = _five_env(tmp_path, monkeypatch)
     _memo(monkeypatch)
@@ -161,8 +209,6 @@ _CHANGED_2009 = EFFECTIVE.replace("Thursday, July 24, 2008.", "Friday, July 24, 
 def test_t2_to_t6_the_controls_are_refused(tmp_path, monkeypatch, memo, match):
     _refused_everywhere(tmp_path, monkeypatch, match, **memo)
 
-
-# --- T7 to T11: rule E2 ---------------------------------------------------------------------
 
 @pytest.mark.parametrize("sentence", [
     "The ex-date for the stock split is not July 24, 2008.",                      # T7
@@ -220,15 +266,27 @@ def test_t11_a_space_for_the_line_break_is_absent_from_the_copy(tmp_path, monkey
     _refused(env, ABSENT_ERROR)
 
 
-# --- T12 to T21: rule H2 --------------------------------------------------------------------
-
 _LINES_1_TO_5 = HEADING + QUOTED
+
+
 _SPLIT_NOTICE_COPY = MEMO.replace(HEADING, HEADING + "Split notice\n", 1)
+
+
 _DATE_HEADING = "SERIES ADJUSTMENT 2008-07-21\n"
+
+
 _TWO_FUNDS = "July 21, 2008\nReference (EEM)\nFund (EFA) Stock Split"
+
+
 _EFA = QUOTED.replace("(EEM)", "(EFA)")
+
+
 _SECOND_SYMBOL = QUOTED.replace("3 for 1", "EFA 3 for 1")
+
+
 _CUT_LINE = MEMO.replace("3 for 1 Stock Split\n", "3 for 1 Stock Split for (EFA)\n", 1)
+
+
 _LINE_6 = QUOTED + "\nEx-Distribution Date: 7/24/2008"
 
 
@@ -280,8 +338,6 @@ def test_memo_detection_skips_a_byte_order_mark_and_white_space(text, memo):
     assert quality.is_memo_copy(text) is memo
 
 
-# --- H1 and the saved-copy reader (SME follow-up 4) -----------------------------------------
-
 def _crlf_release(monkeypatch, heading):
     n = dict(NOTICES["release_2005"])
     monkeypatch.setitem(NOTICES, "release_2005", dict(n, copy=_crlf(n["copy"]), heading=heading))
@@ -318,8 +374,6 @@ def test_a_date_only_memo_dated_on_the_session_before_is_refused_by_check_11(tmp
         assert "  EEM 2008-07-24 check 11 record" in out
         assert "check 13" not in out
 
-
-# --- check 13 in the five-split fixture -----------------------------------------------------
 
 class _StepSource(_FiveSplitsSource):
     """The five splits with the open of chosen ex-dates set to ``close[d] / F x m``. The
@@ -537,9 +591,9 @@ def test_a_verified_open_correction_moves_check_13_across_the_limit(tmp_path, mo
         assert f"refused: split EEM 2008-07-24: {RATIO_LINE}\nrefused: {supply_line}\n" in out
 
 
-# --- check 13 as a function: the inputs an earlier check stops ------------------------------
-
 CAL = calendar()
+
+
 TH = D("0.20")
 
 
@@ -553,7 +607,11 @@ def _regular(day, *, open_=D(40), close=D(100)):
 
 
 E = date(2008, 7, 24)
+
+
 DAY_D = date(2008, 7, 23)
+
+
 SPLIT_3 = Split("EEM", E, D(3), D(1))
 
 
@@ -600,8 +658,6 @@ def test_t29_a_split_after_the_cutoff_is_skipped_before_any_lookup():
     history = _NoLookup(calendar=CAL, start=CAL.start, bars={"EEM": ()}, splits={"EEM": (SPLIT_3,)})
     assert quality.check_split_ratio(history, "EEM", TH, cutoff=DAY_D) == []
 
-
-# --- PR #14 review round 1 ----------------------------------------------------------------
 
 def _changing_copy(monkeypatch, sha, changed: bytes):
     """After the verified notice read of the saved copy ``sha``, its file holds ``changed``."""
@@ -710,7 +766,7 @@ def test_check_13_compares_exact_products(new, old, close, open_, refused):
 def test_a_quotation_that_is_not_utf_8_keeps_exit_64(tmp_path, monkeypatch):
     """An escaped unpaired surrogate in the private JSON file is refused as a quotation."""
     import json
-    from tests import test_bt002_review2 as review2
+    from tests.support import bt002 as bt002_support
     from tests.support.bt002 import sha
 
     def ascii_quotation_file(research, doc):
@@ -719,7 +775,7 @@ def test_a_quotation_that_is_not_utf_8_keeps_exit_64(tmp_path, monkeypatch):
         (research / "acceptance" / f"{digest}.json").write_bytes(raw)
         return digest
     env, issues, splits = _five_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(review2, "quotation_file", ascii_quotation_file)
+    monkeypatch.setattr(bt002_support, "quotation_file", ascii_quotation_file)
     _memo(monkeypatch, quoted=QUOTED + "\ud800")
     env.append(_supplies(env, issues, splits, eem_2008="memo"))
     commit(env.repo, "malformed quotation")
@@ -831,8 +887,6 @@ def test_check_13_passes_each_case_of_the_sme_equality_grid():
     assert cases == 1800
     assert failed == []
 
-
-# --- PR #14 review round 2 ----------------------------------------------------------------
 
 @pytest.mark.parametrize("later", [" 7/21/2008", " 2008-07-21"], ids=["us-date", "iso-date"])
 def test_h2_takes_the_notice_date_only_from_the_opening_token(tmp_path, monkeypatch, later):

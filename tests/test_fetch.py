@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -13,9 +12,14 @@ import pytest
 import trada
 from trada.data.cache import GenerationMeta, PinnedReader, write_generation
 from trada_fetch.source import EodhdSource, FakeOpener, SourceError
-from tests.support.backtest import D, calendar, flat_history, make_prereg
+
+from tests.support.backtest import calendar, D, make_prereg
+from tests.support.fetch_env import _bars, _delivery, _env, CUTOFF
+
 
 CAL = calendar()
+
+
 PKG = Path(trada.__file__).resolve().parent
 
 
@@ -138,3 +142,198 @@ def test_acceptance_report_names_the_required_facts(tmp_path):
     assert report["field_evidence"]["close_form"] == evidence["close_form"]
     assert set(report["field_evidence"]["fields"]) == {"open", "close", "volume"}
     assert report["passing"] is True
+
+
+def test_adapter_uses_the_unrestated_dividend_amount():
+    # EODHD value is restated for later splits; unadjustedValue is the cash as paid
+    # on the ex-date basis. The book must use the latter (S3).
+    div_url = "https://eodhd.com/api/div/AAA?from=2005-01-03&to=2005-01-31&fmt=json"
+    split_url = "https://eodhd.com/api/splits/AAA?from=2005-01-03&to=2005-01-31&fmt=json"
+    rows = [{"date": "2005-01-10", "value": "0.25", "unadjustedValue": "1.00",
+             "currency": "USD", "paymentDate": "2005-01-15",
+             "declarationDate": "2005-01-03"}]
+    opener = FakeOpener({div_url: json.dumps(rows).encode(), split_url: b"[]"})
+    divs, _ = EodhdSource(opener).fetch_events("AAA", date(2005, 1, 3), date(2005, 1, 31))
+    assert divs[0].amount == D("1.00")
+
+
+def test_adapter_rejects_a_non_usd_dividend_currency():
+    div_url = "https://eodhd.com/api/div/AAA?from=2005-01-03&to=2005-01-31&fmt=json"
+    split_url = "https://eodhd.com/api/splits/AAA?from=2005-01-03&to=2005-01-31&fmt=json"
+    rows = [{"date": "2005-01-10", "unadjustedValue": "1.00", "currency": "EUR"}]
+    opener = FakeOpener({div_url: json.dumps(rows).encode(), split_url: b"[]"})
+    with pytest.raises(SourceError):
+        EodhdSource(opener).fetch_events("AAA", date(2005, 1, 3), date(2005, 1, 31))
+
+
+EOD = "https://eodhd.com/api/eod/AAA?from=2005-01-03&to=2005-01-03&fmt=json"
+
+
+def _row(day="2005-01-03", **kw):
+    base = {"date": day, "open": "100", "high": "101", "low": "99", "close": "100",
+            "volume": "1000"}
+    base.update(kw)
+    return base
+
+
+def test_adapter_sends_the_environment_credential(monkeypatch):
+    monkeypatch.setenv("EODHD_API_TOKEN", "secret-token-123")
+    url = EOD + "&api_token=secret-token-123"
+    opener = FakeOpener({url: json.dumps([_row()]).encode()})
+    bars = EodhdSource(opener).fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 3))
+    assert bars[0].close == D(100)
+    assert opener.calls == [url]  # the paid-plan credential is sent from the environment
+
+
+def test_adapter_refuses_an_out_of_range_returned_date():
+    opener = FakeOpener({EOD: json.dumps([_row(day="2005-01-04")]).encode()})
+    with pytest.raises(SourceError):
+        EodhdSource(opener).fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 3))
+
+
+def test_adapter_refuses_a_non_session_returned_date():
+    url = "https://eodhd.com/api/eod/AAA?from=2005-01-03&to=2005-01-09&fmt=json"
+    # 2005-01-08 is a Saturday: in range but not an exchange session.
+    opener = FakeOpener({url: json.dumps([_row(day="2005-01-08")]).encode()})
+    with pytest.raises(SourceError):
+        EodhdSource(opener).fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 9))
+
+
+def test_missing_volume_with_no_price_is_a_data_error_not_no_trade():
+    row = {"date": "2005-01-03", "open": "", "high": "", "low": "", "close": "", "volume": ""}
+    opener = FakeOpener({EOD: json.dumps([row]).encode()})
+    with pytest.raises(SourceError):
+        EodhdSource(opener).fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 3))
+
+
+def test_explicit_zero_volume_is_a_no_trade_session():
+    row = {"date": "2005-01-03", "open": "", "high": "", "low": "", "close": "", "volume": "0"}
+    opener = FakeOpener({EOD: json.dumps([row]).encode()})
+    bars = EodhdSource(opener).fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 3))
+    assert bars[0].bar_class == "no_trade"
+
+
+def test_error_output_hides_the_credential_and_url(monkeypatch):
+    monkeypatch.setenv("EODHD_API_TOKEN", "secret-token-123")
+    opener = FakeOpener({})  # no response: the opener fails on the token-bearing URL
+    with pytest.raises(SourceError) as exc:
+        EodhdSource(opener).fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 3))
+    message = str(exc.value)
+    assert "secret-token-123" not in message
+    assert "api_token" not in message
+    assert "https://" not in message
+
+
+def test_adapter_refuses_an_unclosed_session():
+    from trada_fetch.source import EodhdSource, FakeOpener, SourceError
+    rt = datetime(2005, 1, 3, 15, 0, tzinfo=timezone.utc)
+    url = "https://eodhd.com/api/eod/AAA?from=2005-01-03&to=2005-01-03&fmt=json"
+    row = {"date": "2005-01-03", "open": "100", "high": "101", "low": "99", "close": "100", "volume": "1000"}
+    opener = FakeOpener({url: json.dumps([row]).encode()})
+    with pytest.raises(SourceError):
+        EodhdSource(opener, retrieval_time=rt).fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 3))
+
+
+def test_adapter_refuses_an_absent_dividend_currency():
+    from trada_fetch.source import EodhdSource, FakeOpener, SourceError
+    div = "https://eodhd.com/api/div/AAA?from=2005-01-03&to=2005-01-10&fmt=json"
+    spl = "https://eodhd.com/api/splits/AAA?from=2005-01-03&to=2005-01-10&fmt=json"
+    rows = [{"date": "2005-01-05", "unadjustedValue": "1.00", "paymentDate": "2005-01-10"}]
+    opener = FakeOpener({div: json.dumps(rows).encode(), spl: json.dumps([]).encode()})
+    with pytest.raises(SourceError):
+        EodhdSource(opener).fetch_events("AAA", date(2005, 1, 3), date(2005, 1, 10))
+
+
+def test_adapter_refuses_a_saturday_dividend_ex_date():
+    from trada_fetch.source import EodhdSource, FakeOpener, SourceError
+    div = "https://eodhd.com/api/div/AAA?from=2005-01-03&to=2005-01-10&fmt=json"
+    spl = "https://eodhd.com/api/splits/AAA?from=2005-01-03&to=2005-01-10&fmt=json"
+    rows = [{"date": "2005-01-08", "unadjustedValue": "1.00", "currency": "USD"}]
+    opener = FakeOpener({div: json.dumps(rows).encode(), spl: json.dumps([]).encode()})
+    with pytest.raises(SourceError):
+        EodhdSource(opener).fetch_events("AAA", date(2005, 1, 3), date(2005, 1, 10))
+
+
+def test_adapter_keeps_a_later_malformed_row_unread():
+    # items 11, 15: a later-session row is kept raw; it never raises and never prints.
+    from trada_fetch.source import EodhdSource, FakeOpener
+    url = "https://eodhd.com/api/eod/AAA?from=2005-01-03&to=2011-03-01&fmt=json"
+    rows = [{"date": "2005-01-03", "open": "100", "high": "101", "low": "99", "close": "100", "volume": "1000"},
+            {"date": "2011-03-01", "open": "", "high": "", "low": "", "close": "", "volume": ""}]
+    opener = FakeOpener({url: json.dumps(rows).encode()})
+    src = EodhdSource(opener)
+    bars = src.fetch_bars("AAA", date(2005, 1, 3), date(2011, 3, 1))
+    assert len(bars) == 1
+    assert src.later["AAA"]["bars"][0]["date"] == "2011-03-01"
+
+
+def test_swapped_vendor_rows_stop_fetch(tmp_path, monkeypatch):
+    repo, research, p = _env(tmp_path, monkeypatch)
+    src = _delivery(p)
+    replies = src._opener.responses
+    for url in list(replies):
+        if "/eod/GLD?" in url:
+            rows = json.loads(replies[url])
+            idx = [i for i, r in enumerate(rows) if r["date"] <= CUTOFF.isoformat()]
+            a, b = idx[10], idx[11]
+            rows[a], rows[b] = rows[b], rows[a]
+            replies[url] = json.dumps(rows).encode()
+    rc, out, err = _bars(EodhdSource(FakeOpener(replies)))
+    assert rc == 64, (rc, out, err)
+
+
+def test_key_never_leaks_on_a_failed_request(monkeypatch):
+    import traceback
+    monkeypatch.setenv("EODHD_API_TOKEN", "fake-secret-key-12345")
+
+    def failing(url):
+        raise RuntimeError("connection failed for " + url)
+
+    src = EodhdSource(failing)
+    with pytest.raises(SourceError) as exc:
+        src.fetch_bars("SPY", date(2005, 1, 3), date(2005, 1, 4))
+    text = "".join(traceback.format_exception(type(exc.value), exc.value, exc.value.__traceback__))
+    assert "fake-secret-key-12345" not in str(exc.value)
+    assert "fake-secret-key-12345" not in text
+    assert "api_token" not in str(exc.value)
+
+
+def test_dividends_and_splits_keep_fixed_paths(monkeypatch):
+    monkeypatch.setenv("EODHD_API_URL", "https://eodhd.com/api/eod")
+    div_url = "https://eodhd.com/api/div/SPY?from=2005-01-03&to=2005-01-04&fmt=json"
+    split_url = "https://eodhd.com/api/splits/SPY?from=2005-01-03&to=2005-01-04&fmt=json"
+    opener = FakeOpener({div_url: b"[]", split_url: b"[]"})
+    divs, splits = EodhdSource(opener).fetch_events("SPY", date(2005, 1, 3), date(2005, 1, 4))
+    assert divs == () and splits == ()
+    assert opener.calls == [div_url, split_url]
+
+
+def test_adapter_supplies_adjusted_close_splits_and_classes():
+    eod = "https://eodhd.com/api/eod/AAA?from=2005-01-03&to=2005-01-04&fmt=json"
+    div = "https://eodhd.com/api/div/AAA?from=2005-01-03&to=2005-01-04&fmt=json"
+    spl = "https://eodhd.com/api/splits/AAA?from=2005-01-03&to=2005-01-04&fmt=json"
+    opener = FakeOpener({
+        eod: json.dumps([{"date": "2005-01-03", "open": "100", "high": "101", "low": "99",
+                          "close": "100", "adjusted_close": "95", "volume": "1000"},
+                         {"date": "2005-01-04", "open": "", "high": "", "low": "", "close": "",
+                          "volume": "0"}]).encode(),
+        div: json.dumps([{"date": "2005-01-03", "value": "1", "unadjustedValue": "1",
+                          "currency": "USD", "paymentDate": "2005-01-10",
+                          "declarationDate": "2004-12-20"}]).encode(),
+        spl: json.dumps([{"date": "2005-01-04", "split": "2/1"}]).encode(),
+    })
+    source = EodhdSource(opener)
+    bars = source.fetch_bars("AAA", date(2005, 1, 3), date(2005, 1, 4))
+    assert bars[0].vendor_adj_close == D(95)
+    assert bars[0].bar_class == "regular"
+    assert bars[1].bar_class == "no_trade"
+    divs, splits = source.fetch_events("AAA", date(2005, 1, 3), date(2005, 1, 4))
+    assert splits and splits[0].factor == D(2)
+    assert divs[0].announced_on == date(2004, 12, 20)
+
+
+def test_adapter_refuses_a_redirect_to_another_host():
+    from trada_fetch.source import _CheckedRedirect
+    handler = _CheckedRedirect("eodhd.com")
+    with pytest.raises(SourceError):
+        handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/api/eod/AAA")

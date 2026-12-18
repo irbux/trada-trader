@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
+from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
-from trada.broker.base import ReadOnlyBroker, SubmissionForbidden
+import trada
+from trada.broker.base import BrokerUnavailable, ReadOnlyBroker, SubmissionForbidden
+from trada.broker.simulated import SimulatedBroker
 from trada.canonical import canonical_dumps, hash_canonical
+from trada.clock import FixedClock
 from trada.journal import verify
-from trada.models import Mode, OrderRequest
-from trada.session import PlanStale, SubmissionRefused
+from trada.models import Mode, OrderRequest, Outcome
+from trada.session import CheckedPlan, PlanStale, SubmissionRefused
+from trada.signals import SessionInputsFile, StaticMarketData
 from trada.state import StateLocked
 
-from tests.support.brokers import FaultInjectingBroker, HookBroker
-from tests.support.builders import NOW, D, make_env
+from tests.support.brokers import FailAfterFirstSubmit, FaultInjectingBroker, HookBroker
+from tests.support.builders import D, make_env, write_inputs
 
 
 def halts(env):
@@ -360,8 +367,6 @@ def test_invalid_journal_engages_the_kill_switch_and_appends_nothing(tmp_path):
     assert env.records() == before
 
 
-# ----- submit() only takes the plan that the dry run checked -----
-
 def _checked(env):
     runner = env.runner()
     ctx = runner.open_session(Mode.PAPER)
@@ -443,3 +448,309 @@ def test_non_positive_equity_and_peak_halt_before_any_plan(tmp_path, cash):
     assert env.kill_engaged
     assert env.records("plan") == [] and env.records("submission_start") == []
     assert env.sim.sim_order_count() == 0
+
+
+UTC = timezone.utc
+
+
+class FailFirstSubmit(FaultInjectingBroker):
+    """The first submit_order fails with BrokerUnavailable after running ``action``."""
+
+    def __init__(self, inner, action):
+        super().__init__(inner)
+        self.action = action
+        self.submit_calls = 0
+
+    def submit_order(self, request):
+        self.submit_calls += 1
+        if self.submit_calls == 1:
+            self.action()
+            raise BrokerUnavailable("injected")
+        return self.inner.submit_order(request)
+
+
+def test_kill_engaged_mid_retry_stops_the_next_attempt(tmp_path):
+    env = make_env(tmp_path)
+    broker = FailFirstSubmit(env.sim, lambda: env.state.kill_path.write_text("operator kill"))
+    result = env.runner(broker).run(Mode.PAPER)
+    assert result.outcome == "HALTED"
+    assert broker.submit_calls == 1
+    assert env.sim.sim_order_count() == 0
+    assert "kill_switch_engaged" in halts(env)
+
+
+def test_plan_stale_mid_retry_stops_the_next_attempt(tmp_path):
+    env = make_env(tmp_path)
+    broker = FailFirstSubmit(env.sim, lambda: env.clock.advance(200))
+    result = env.runner(broker).run(Mode.PAPER)
+    assert result.outcome == "HALTED"
+    assert broker.submit_calls == 1
+    assert env.sim.sim_order_count() == 0
+    assert "plan_stale" in halts(env)
+
+
+def _open(env, mode=Mode.PAPER, broker=None):
+    runner = env.runner(broker)
+    ctx = runner.open_session(mode)
+    return runner, ctx, ctx.__enter__()
+
+
+def test_refuses_a_caller_claim_of_clean_when_the_journaled_dry_run_failed(tmp_path):
+    env = make_env(tmp_path, weights={"AAA": "0.10", "BBB": "0.30", "CCC": "0.05"})
+    runner, ctx, session = _open(env)
+    try:
+        dry = runner.dry_run(session)
+        assert not dry.clean and dry.checked is not None
+        forged = dataclasses.replace(dry.checked, clean=True)
+        with pytest.raises(SubmissionRefused) as info:
+            runner.submit(session, forged)
+        assert info.value.reason == "plan_not_clean"
+    finally:
+        ctx.__exit__(None, None, None)
+    assert env.sim.sim_order_count() == 0
+
+
+def test_refuses_a_dry_run_only_session(tmp_path):
+    env = make_env(tmp_path)
+    runner, ctx, session = _open(env, Mode.DRY_RUN)
+    try:
+        dry = runner.dry_run(session)
+        assert dry.clean
+        with pytest.raises(SubmissionRefused) as info:
+            runner.submit(session, dry.checked)
+        assert info.value.reason == "not_paper_session"
+    finally:
+        ctx.__exit__(None, None, None)
+    assert env.sim.sim_order_count() == 0
+
+
+def test_staleness_uses_the_journaled_check_time_not_the_caller_claim(tmp_path):
+    env = make_env(tmp_path)
+    runner, ctx, session = _open(env)
+    try:
+        dry = runner.dry_run(session)
+        env.clock.advance(121)
+        fresh_claim = dataclasses.replace(dry.checked, checked_at=env.clock.now())
+        with pytest.raises(PlanStale):
+            runner.submit(session, fresh_claim)
+    finally:
+        ctx.__exit__(None, None, None)
+    assert env.sim.sim_order_count() == 0
+
+
+def test_refuses_a_session_without_a_dry_run_result(tmp_path):
+    env = make_env(tmp_path)
+    runner, ctx, other = _open(env, Mode.DRY_RUN)
+    try:
+        foreign = runner.dry_run(other).checked
+    finally:
+        ctx.__exit__(None, None, None)
+    runner, ctx, session = _open(env)
+    try:
+        claim = CheckedPlan(foreign.plan, foreign.plan_hash, True, foreign.plan_seq,
+                            env.clock.now(), session.session_id)
+        with pytest.raises(SubmissionRefused) as info:
+            runner.submit(session, claim)
+        assert info.value.reason == "no_dry_run"
+    finally:
+        ctx.__exit__(None, None, None)
+    assert env.sim.sim_order_count() == 0
+
+
+def test_refuses_a_session_that_has_ended(tmp_path):
+    env = make_env(tmp_path)
+    runner, ctx, session = _open(env)
+    try:
+        dry = runner.dry_run(session)
+        runner.end_session(session, Outcome.HALTED)
+        with pytest.raises(SubmissionRefused) as info:
+            runner.submit(session, dry.checked)
+        assert info.value.reason == "no_active_session"
+    finally:
+        ctx.__exit__(None, None, None)
+    assert env.sim.sim_order_count() == 0
+
+
+def test_refuses_a_plan_from_another_dry_run_result(tmp_path):
+    env = make_env(tmp_path)
+    runner, ctx, session = _open(env)
+    try:
+        dry = runner.dry_run(session)
+        with pytest.raises(SubmissionRefused) as info:
+            runner.submit(session, dataclasses.replace(dry.checked, plan_seq=dry.checked.plan_seq - 1))
+        assert info.value.reason == "plan_changed"
+    finally:
+        ctx.__exit__(None, None, None)
+    assert env.sim.sim_order_count() == 0
+
+
+def test_kill_during_the_final_order_is_not_clean(tmp_path):
+    env = make_env(tmp_path)
+
+    def kill_on_last(n, order):
+        if n == 3:
+            env.state.kill_path.write_text("operator kill")
+
+    result = env.runner(HookBroker(env.sim, after_submit=kill_on_last)).run(Mode.PAPER)
+    assert env.sim.sim_order_count() == 3
+    assert result.outcome == "HALTED" and result.exit_code == 3
+    assert "kill_switch_engaged" in halts(env)
+
+
+def test_kill_during_reconciliation_is_not_clean(tmp_path):
+    env = make_env(tmp_path)
+
+    class KillDuringReconcile(HookBroker):
+        def list_orders(self, *, since, open_only=False):
+            if not open_only:  # the reconciliation call, not the preflight call
+                env.state.kill_path.write_text("operator kill")
+            return super().list_orders(since=since, open_only=open_only)
+
+    result = env.runner(KillDuringReconcile(env.sim)).run(Mode.PAPER)
+    assert result.outcome == "HALTED"
+    assert env.records("session_end")[0]["data"]["outcome"] == "HALTED"
+
+
+def test_second_runner_sees_the_first_runner_final_state(tmp_path):
+    env = make_env(tmp_path)
+    day2 = datetime(2026, 12, 8, 14, 40, tzinfo=UTC)
+    inputs2 = write_inputs(tmp_path / "inputs2.json", prices_as_of="2026-12-08T14:38:00Z")
+    market2 = StaticMarketData(SessionInputsFile(inputs2))
+    clock2 = FixedClock(day2)
+    # Both brokers exist before either run starts: the runs overlap.
+    sim2 = SimulatedBroker(env.state.sim_broker_path, starting_cash=Decimal("100000.00"),
+                           slippage_bps=Decimal(0), market_data=market2, clock=clock2)
+    runner1 = env.runner()
+    runner2 = env.runner(broker=sim2, inputs_path=inputs2)
+    runner2.clock = clock2
+    sim2.market_data = runner2.market_data
+    env.sim.market_data = runner1.market_data
+
+    assert sim2.get_account().cash == Decimal("100000.00")  # sim2 read the state early
+    assert runner1.run(Mode.PAPER).outcome == "CLEAN"
+    result = runner2.run(Mode.PAPER)
+    assert result.session_id == "2026-12-08-paper-01"
+    assert result.outcome == "NO_CHANGE", result.halts  # the positions are already there
+    pre = [r["data"] for r in env.records("account_snapshot")
+           if r["session_id"] == result.session_id and r["data"]["phase"] == "pre_session"][0]
+    assert pre["positions"]["AAA"]["qty"] == "197"
+    assert Decimal(pre["cash"]) < Decimal(100000)
+    state = json.loads(env.state.sim_broker_path.read_text())
+    assert len(state["orders"]) == 3
+
+
+def test_session_without_reconciliation_is_recovered_on_the_next_run(tmp_path):
+    env = make_env(tmp_path)
+    broker = FailAfterFirstSubmit(env.sim, fail_reconcile_listing=True)
+    first = env.runner(broker).run(Mode.PAPER)
+    assert first.outcome == "HALTED"
+    assert env.records("reconciliation") == []
+    assert env.records("session_end")  # the session ended, but it never reconciled
+    env.state.kill_path.unlink()  # an operator release
+    second = env.runner().run(Mode.PAPER)
+    assert second.outcome == "HALTED"
+    assert env.kill_engaged
+    halt = env.records("halt")[-1]["data"]
+    assert halt["reason"] == "interrupted_session"
+    assert halt["recovered_session_id"] == first.session_id
+    assert env.sim.sim_order_count() == 1
+
+
+class ClosedMarket(HookBroker):
+    def get_clock(self):
+        from trada.models import BrokerClock
+        return BrokerClock(self.inner.get_clock().timestamp, False)
+
+
+@pytest.mark.parametrize("mode,outcome", [(Mode.DRY_RUN, "DRY_RUN_BLOCKED"), (Mode.PAPER, "HALTED")])
+def test_broker_clock_closed_blocks_the_session(tmp_path, mode, outcome):
+    env = make_env(tmp_path)
+    result = env.runner(ClosedMarket(env.sim)).run(mode)
+    assert result.outcome == outcome and result.exit_code == 3
+    checks = {c["name"]: c for c in env.records("preflight")[0]["data"]["checks"]}
+    assert checks["broker_market_open"]["ok"] is False
+    assert checks["calendar"]["ok"] is True  # the weekday and window check still passes
+    assert env.sim.sim_order_count() == 0
+
+
+PACKAGE_DIR = Path(trada.__file__).resolve().parent
+
+
+def test_released_context_without_session_end_submits_nothing(tmp_path):
+    env = make_env(tmp_path)
+    runner = env.runner()
+    with runner.open_session(Mode.PAPER) as session:
+        dry = runner.dry_run(session)
+        assert dry.clean
+    assert env.records("session_end") == []
+    with pytest.raises(SubmissionRefused) as info:
+        runner.submit(session, dry.checked)
+    assert info.value.reason == "no_active_session"
+    assert env.sim.sim_order_count() == 0
+
+
+def test_claimed_mode_that_disagrees_with_the_journal_submits_nothing(tmp_path):
+    env = make_env(tmp_path)
+    runner = env.runner()
+    with runner.open_session(Mode.DRY_RUN) as session:
+        dry = runner.dry_run(session)
+        assert dry.clean
+        session.mode = Mode.PAPER  # the object claims paper; the journal says dry-run
+        with pytest.raises(SubmissionRefused) as info:
+            runner.submit(session, dry.checked)
+        assert info.value.reason == "not_paper_session"
+    assert env.sim.sim_order_count() == 0
+
+
+def test_another_runner_cannot_submit_for_a_session_it_does_not_hold(tmp_path):
+    env = make_env(tmp_path)
+    runner = env.runner()
+    other = env.runner()
+    with runner.open_session(Mode.PAPER) as session:
+        dry = runner.dry_run(session)
+        with pytest.raises(SubmissionRefused) as info:
+            other.submit(session, dry.checked)
+        assert info.value.reason == "no_active_session"
+    assert env.sim.sim_order_count() == 0
+
+
+def _calls(tree, predicate):
+    """(function name, line) of each call that matches, with the enclosing function."""
+    found = []
+
+    def walk(node, func):
+        for child in ast.iter_child_nodes(node):
+            name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else func
+            if isinstance(child, ast.Call) and predicate(child):
+                found.append((func, child.lineno))
+            walk(child, name)
+
+    walk(tree, None)
+    return found
+
+
+def _is_attr_call(name):
+    return lambda call: isinstance(call.func, ast.Attribute) and call.func.attr == name
+
+
+def test_submit_order_is_called_only_in_submit():
+    found = []
+    for path in sorted(PACKAGE_DIR.rglob("*.py")):
+        for func, line in _calls(ast.parse(path.read_text()), _is_attr_call("submit_order")):
+            found.append((path.name, func))
+    assert found == [("session.py", "submit")]
+
+
+def test_submit_one_has_one_caller_after_the_checked_plan_gate():
+    tree = ast.parse((PACKAGE_DIR / "session.py").read_text())
+    callers = _calls(tree, _is_attr_call("_submit_one"))
+    assert len(callers) == 1 and callers[0][0] == "submit"
+
+    def is_gate(call):
+        return (_is_attr_call("_append")(call) and len(call.args) >= 2
+                and isinstance(call.args[1], ast.Constant) and call.args[1].value == "submission_start")
+
+    gate = _calls(tree, is_gate)
+    assert len(gate) == 1 and gate[0][0] == "submit"
+    submit_call = _calls(tree, _is_attr_call("submit_order"))
+    assert gate[0][1] < callers[0][1] < submit_call[0][1]

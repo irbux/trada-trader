@@ -9,23 +9,46 @@ fails on 2dd7f54.
 from __future__ import annotations
 
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
 import trada
-from trada.config import SizingConfig, load_limits
-from trada.prereg import (PreregError, check_lineage, check_registration_names, load_registration,
-                          load_vintages, registration_paths)
-from trada.research.guard import (authorize_real_run, check_fetch_authorization, settings_digest,
-                                  source_tree_digest)
+from trada.cli import main
+from trada.clock import SystemClock
+from trada.config import load_limits, SizingConfig
+from trada.prereg import (
+    check_lineage,
+    check_registration_names,
+    load_registration,
+    load_vintages,
+    PreregError,
+    registration_paths,
+)
+from trada.research.guard import (
+    authorize_real_run,
+    check_fetch_authorization,
+    settings_digest,
+    source_tree_digest,
+)
+from trada.research.ledger import Ledger
+
+from tests.support.fetch_env import _accepted, _delivery, _fetch_env, _guarded, _refused_records
+
 
 REPO = Path(__file__).resolve().parent.parent
+
+
 PREREG = REPO / "prereg"
+
+
 PKG = Path(trada.__file__).resolve().parent
+
+
 BT1_FILES = ("base-trend-001.toml", "base-trend-001.evidence.md", "base-trend-001.resolutions.toml",
              "base-trend-001.approval.toml", "base-trend-001.build.toml")
+
+
 BT2_FILES = ("base-trend-002.toml", "base-trend-002.evidence.md", "base-trend-002.resolutions.toml",
              "base-trend-002.approval.toml")
 
@@ -68,8 +91,6 @@ def _fetch_errors(folder: Path, research: Path, registration_id="base-trend-002"
     return errors
 
 
-# --- test 7: registration_paths ------------------------------------------------------
-
 def test_7_registration_paths_give_the_6_names(tmp_path):
     paths = registration_paths(tmp_path, "base-trend-002")
     assert [p.name for p in (paths.registration, paths.evidence, paths.resolutions,
@@ -85,8 +106,6 @@ def test_7_registration_paths_refuse_a_bad_id(tmp_path, bad):
     with pytest.raises(PreregError, match="registration id"):
         registration_paths(tmp_path, bad)
 
-
-# --- test 8: the id base-trend-002 reads no base-trend-001 sidecar file ----------------
 
 def test_8_changed_base_trend_001_sidecars_change_no_result(tmp_path):
     folder = two_registration_folder(tmp_path)
@@ -105,8 +124,6 @@ def test_8_changed_base_trend_001_registration_fails_the_lineage(tmp_path):
     errors = _fetch_errors(folder, tmp_path / "research")
     assert any("lineage" in e and "predecessor SHA-256" in e for e in errors), errors
 
-
-# --- test 9: a file of another registration under the base-trend-002 name -------------
 
 @pytest.mark.parametrize("kind", ["approval", "resolutions", "build"])
 def test_9_a_base_trend_001_file_under_a_base_trend_002_name_is_refused(tmp_path, kind):
@@ -151,8 +168,6 @@ def test_9_a_vintages_file_with_2_sources_is_refused(tmp_path):
         load_vintages(path)
 
 
-# --- test 10: a --prereg file whose stem differs from its id --------------------------
-
 def test_10_real_backtest_refuses_a_prereg_whose_stem_is_not_its_id(tmp_path, monkeypatch, capsys):
     from trada.cli import main
     folder = two_registration_folder(tmp_path)
@@ -193,8 +208,6 @@ def test_research_init_starts_a_base_trend_002_ledger(tmp_path, monkeypatch, cap
     genesis = Ledger(research, SystemClock()).records()[0]["data"]
     assert genesis["registration"] == "base-trend-002"
 
-
-# --- test 11: a ledger with a base-trend-001 genesis ---------------------------------
 
 def test_11_a_base_trend_001_ledger_refuses_base_trend_002_fetch_and_run(tmp_path):
     from trada.clock import SystemClock
@@ -239,15 +252,11 @@ def test_fetch_selects_the_registration_by_its_id(tmp_path, monkeypatch, capsys)
     assert "registration id '../base-trend-001'" in out
 
 
-# --- test 12: no fixed registration name in the source --------------------------------
-
 def test_12_no_fixed_registration_name_in_the_source():
     hits = [str(path.relative_to(REPO)) for path in (REPO / "src").rglob("*.py")
             if "base-trend-" in path.read_text("utf-8")]
     assert hits == []
 
-
-# --- item d: the calendar identity and a renamed copy of the predecessor --------------
 
 def test_d_schema_8_loader_refuses_a_calendar_name_with_another_case(tmp_path):
     text = (PREREG / "base-trend-002.toml").read_text()
@@ -276,3 +285,82 @@ def test_d_a_renamed_copy_of_the_predecessor_is_not_the_named_predecessor(tmp_pa
     (folder / "old-draft.toml").unlink()
     shutil.copy(PREREG / "base-trend-001.toml", folder / "base-trend-001.toml")
     check_lineage(p2, folder)
+
+
+APPROVED = "base-trend-001.toml"
+
+
+def _sibling(repo, text):
+    path = repo / "prereg" / "sibling-draft.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _lookback_sibling(repo):
+    # The reviewer's valid sibling: variant 4 uses a 188-session lookback, not 189.
+    text = (repo / "prereg" / APPROVED).read_text()
+    text = text.replace("lookback_sessions = [252, 189, 126]",
+                        "lookback_sessions = [252, 189, 188, 126]")
+    text = text.replace("[189, 3]", "[188, 3]")
+    return _sibling(repo, text)
+
+
+def _five_variant_draft(repo):
+    # The SME's valid five-variant draft from the same directory.
+    text = (repo / "prereg" / APPROVED).read_text()
+    text = text.replace("order = [[252, 4], [252, 3], [189, 4], [189, 3], [126, 4], [126, 3]]",
+                        "order = [[252, 4], [252, 3], [189, 4], [189, 3], [126, 4]]")
+    text = text.replace("cumulative_trials = 6", "cumulative_trials = 5")
+    text = text.replace("\ntrials = 6", "\ntrials = 5")
+    return _sibling(repo, text)
+
+
+def test_sibling_lookback_registration_is_refused(tmp_path, monkeypatch, capsys):
+    p = load_registration(REPO / "prereg" / APPROVED)
+    repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
+    sibling = _lookback_sibling(repo)
+    load_registration(sibling)  # the draft itself is a valid registration
+    ledger = Ledger(research, SystemClock())
+    n = len(ledger.records())
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="4", reg=sibling)
+    assert code == 64, (code, o, e)
+    assert not books
+    refused, starts = _refused_records(ledger, n)
+    assert len(refused) == 1 and not starts
+    assert "score" not in o
+
+
+def test_five_variant_draft_runs_no_partial_grid(tmp_path, monkeypatch, capsys):
+    p = load_registration(REPO / "prereg" / APPROVED)
+    repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
+    draft = _five_variant_draft(repo)
+    load_registration(draft)
+    ledger = Ledger(research, SystemClock())
+    n = len(ledger.records())
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="all", reg=draft)
+    assert code == 64, (code, o, e)
+    assert not books
+    refused, starts = _refused_records(ledger, n)
+    assert len(refused) == 1 and not starts
+
+
+@pytest.mark.xdist_group("accepted-all-variants")
+def test_approved_file_runs_all_six(accepted_all_variants):
+    assert len(accepted_all_variants.orders) == 6
+    assert len(accepted_all_variants.doc["selection"]["variants"]) == 6
+
+
+def test_init_refuses_a_sibling_registration(tmp_path, monkeypatch, capsys):
+    repo, research = _fetch_env(tmp_path, monkeypatch, with_ledger=False)
+    sibling = _lookback_sibling(repo)
+    monkeypatch.chdir(repo)
+    cfg = str(repo / "config" / "trada.toml")
+    code = main(["--config", cfg, "research", "--prereg", str(sibling), "init"])
+    capsys.readouterr()
+    assert code == 64
+    assert not (research / "ledger" / "run-ledger.jsonl").exists()
+    # The approved file initializes the ledger (anchor).
+    code = main(["--config", cfg, "research", "--prereg", str(repo / "prereg" / APPROVED), "init"])
+    capsys.readouterr()
+    assert code == 0
+    assert (research / "ledger" / "run-ledger.jsonl").exists()

@@ -1,9 +1,4 @@
-"""PR B: run identity completeness and unfinished-attempt verification (items 3, 14).
-The identity records the image TRADA_CODE_COMMIT and binds the exact inputs the guard
-verified. Verification reports any start left unfinished after an interruption.
-"""
-
-from __future__ import annotations
+"""The run identity: its required inputs and the dated parameter schedule."""
 
 import json
 from dataclasses import replace
@@ -11,16 +6,36 @@ from pathlib import Path
 
 import trada
 from trada.canonical import sha256_hex
-from trada.cli import main, _run_identity
+from trada.cli import _run_identity, main
 from trada.clock import FixedClock
-from trada.config import SizingConfig, load_limits
+from trada.config import load_limits, SizingConfig
 from trada.prereg import load_approval, load_build
 from trada.research.guard import authorize_real_run
-from trada.research.ledger import Ledger, init_ledger
+from trada.research.ledger import Ledger
+
 from tests.support.backtest import calendar
-from tests.test_research_cli import _complete_scenario, _provenance, REPO, CONFIG, NOW
+from tests.support.bt002 import accept, git
+from tests.support.fetch_env import NOW
+from tests.test_research_cli import _complete_scenario, _provenance, CONFIG, REPO
+
+
+def test_the_run_identity_labels_the_first_shv_session(tmp_path, monkeypatch, capsys):
+    from tests.support.bt002 import passing_env
+    from tests.support.fetch_env import _guarded
+    env = passing_env(tmp_path, monkeypatch)
+    accept(env)
+    monkeypatch.setenv("TRADA_CODE_COMMIT", git(env.repo, "rev-parse", "HEAD"))
+    code, out, err, _ = _guarded(env.repo, monkeypatch, capsys, variant="1",
+                                 reg=env.prereg_dir / "base-trend-002.toml")
+    assert code == 0, err
+    identity = json.loads(out)["identity"]
+    assert identity["risk_free_proxy_first_session"] == "2007-01-11"
+    assert identity["risk_free_train1_convention"] == "rate_zero_before_proxy_inception"
+
 
 CAL = calendar()
+
+
 PKG = Path(trada.__file__).resolve().parent
 
 
@@ -84,35 +99,3 @@ def test_identity_has_the_dated_parameter_schedule(tmp_path, monkeypatch, capsys
     schedule = report["identity"]["param_schedule"]
     assert schedule and schedule[0][0] == "2006-02-01"
     assert schedule[0][1]["lookback_sessions"]
-
-
-def test_verify_refuses_an_unfinished_attempt(tmp_path):
-    clock = FixedClock(NOW)
-    init_ledger(tmp_path, clock, "base-trend-001", "sha256:reg")
-    ledger = Ledger(tmp_path, clock)
-    ledger.append("run_started", {"variant": 1})
-    ok, detail = ledger.verify_reports(tmp_path / "reports")
-    assert not ok and "unfinished" in detail
-
-
-def test_refused_real_run_is_recorded_as_failed(tmp_path, monkeypatch, capsys):
-    # item 14: a refused real-run request is recorded as failed without a score when the
-    # ledger is available.
-    repo, research, p = _complete_scenario(tmp_path)
-    _provenance(monkeypatch, repo)
-    bar_file = research / "snapshots" / "vintage-1" / "bars" / "SPY.csv"
-    bar_file.write_bytes(bar_file.read_bytes() + b"\n")
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
-    code = main(["--config", str(CONFIG), "backtest",
-                 "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
-                 "--window", "train-1", "--variant", "1"])
-    capsys.readouterr()
-    assert code == 64
-    ledger = Ledger(research, FixedClock(NOW))
-    refused = [r for r in ledger.records() if r["type"] == "run_failed" and r["data"].get("refused")]
-    assert refused and refused[-1]["data"]["sequence"] is None
-    assert not any(r["type"] == "run_completed" for r in ledger.records())
-    # The refused record does not break verification.
-    ok, _ = ledger.verify_reports(research / "reports")
-    assert ok

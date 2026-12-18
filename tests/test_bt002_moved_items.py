@@ -16,20 +16,28 @@ import os
 from dataclasses import replace
 from datetime import date, time
 from decimal import Decimal as D
-from pathlib import Path
 
 import pytest
 
 import trada_fetch
 from trada.data.cache import event_content_digest, events_to_rows
 from trada.data.events import Dividend, Split
-from trada.data.quality import (QualityThresholds, _check_events, _quotation_clock_times,
-                                quotation_number)
-from tests.test_prb_confirmations import _append, _issuer_copy
-from tests.test_prb_fetch_fixes import _completed_digest, _setup_split, _supply_toml, NOTICE
+from trada.data.quality import (
+    _check_events,
+    _quotation_clock_times,
+    QualityThresholds,
+    quotation_number,
+)
 
+from tests.support.fetch_env import (
+    _append,
+    _completed_digest,
+    _issuer_copy,
+    _setup_split,
+    _supply_toml,
+    NOTICE,
+)
 
-# --- item b: clock times in a split-notice quotation ----------------------------------------
 
 def _timed_supply(repo, research, issue, split, *, copy, quoted, kind="date_time", notice_time="16:30"):
     sha = _issuer_copy(research, copy.encode())
@@ -89,8 +97,6 @@ def test_b_a_date_only_supply_with_2_times_is_refused(tmp_path, monkeypatch, cap
     assert "a date-only quotation states 2 clock times" in out
 
 
-# --- item b: confirmations on the final rows ---------------------------------------------------
-
 def test_b_a_confirmation_of_a_flag_that_a_correction_creates_clears_it(tmp_path, monkeypatch):
     """A close correction creates a new check-3 flag on the next session. The confirmation
     names the digest of that flag on the corrected rows; fetch verifies it on those rows."""
@@ -120,8 +126,6 @@ def test_b_a_confirmation_of_a_flag_that_a_correction_creates_clears_it(tmp_path
     assert rc == 0, out
 
 
-# --- item b: the check-5 event digest -----------------------------------------------------------
-
 def test_b_check_5_binds_the_dividend_event_when_a_split_shares_the_date():
     ex = date(2006, 6, 1)
     split = Split("SPY", ex, D(1), D(2), announced_on=date(2006, 5, 1), evidence_kind="date_only")
@@ -136,8 +140,6 @@ def test_b_check_5_binds_the_dividend_event_when_a_split_shares_the_date():
     assert _unchanged_record_digest(five[0], None) != event_content_digest(events_to_rows((), (split,), ()))
 
 
-# --- item c: a JSON array --------------------------------------------------------------------------
-
 @pytest.mark.parametrize("quoted,text,value", [
     ("[99,100.25]", '"close":[99,100.25]', None),
     ("99,100.25", '"close":[99,100.25]', None),
@@ -150,8 +152,6 @@ def test_b_check_5_binds_the_dividend_event_when_a_split_shares_the_date():
 def test_c_a_json_array_separator_ends_a_number(quoted, text, value):
     assert quotation_number(quoted, text) == value
 
-
-# --- item e: 1 base folder for each test session -------------------------------------------------
 
 def test_e_each_session_has_its_own_base_folder(tmp_path):
     from tests.conftest import session_basetemp

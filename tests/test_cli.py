@@ -202,3 +202,22 @@ def test_internal_error_exits_1(run_cli, monkeypatch):
 def test_exit_code_2_is_not_used():
     from trada.models import ExitCode
     assert ExitCode.CERTIFY_RESERVED == 2
+
+
+def test_live_with_a_missing_config_file_exits_3(tmp_path, state_dir):
+    code = main(["--config", str(tmp_path / "missing.toml"), "--state-dir", str(state_dir),
+                 "run", "--mode", "live", "--inputs", str(BASIC_INPUTS)])
+    assert code == 3
+    assert list(state_dir.iterdir()) == []
+
+
+def test_live_with_a_missing_inputs_file_exits_3(tmp_path, state_dir):
+    code = main(["--config", str(FIXTURE_CONFIG), "--state-dir", str(state_dir),
+                 "run", "--mode", "live", "--inputs", str(tmp_path / "missing.json")])
+    assert code == 3
+    assert list(state_dir.iterdir()) == []
+
+
+def test_live_without_inputs_option_or_config_exits_3(state_dir):
+    assert main(["--state-dir", str(state_dir), "run", "--mode", "live"]) == 3
+    assert list(state_dir.iterdir()) == []

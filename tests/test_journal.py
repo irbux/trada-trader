@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import pathlib
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 
-from trada.canonical import CanonicalError, canonical_dumps
+import trada.journal as journal_module
+from trada.canonical import canonical_dumps, CanonicalError
+from trada.cli import main
 from trada.clock import FixedClock
-from trada.journal import GENESIS_HASH, Journal, JournalError, read_records, verify
+from trada.journal import GENESIS_HASH, HEAD_TMP_NAME, Journal, JournalError, read_records, verify
+from trada.killswitch import is_engaged
+
+from tests.support.builders import BASIC_INPUTS, FIXTURE_CONFIG
+
 
 DAY1 = datetime(2026, 12, 6, 23, 0, tzinfo=timezone.utc)
+
+
 DAY2 = datetime(2026, 12, 7, 14, 40, tzinfo=timezone.utc)
 
 
@@ -283,3 +296,286 @@ def test_append_fsyncs_the_record_and_head(jdir, fsync_counter):
     jdir.parent.mkdir(parents=True)
     Journal(jdir, FixedClock(DAY2)).append("alert", {"kind": "a", "message": "b"})
     assert fsync_counter.calls == 2
+
+
+@pytest.fixture
+def unreadable_day_files(monkeypatch):
+    """Make every journal day file raise PermissionError on read (no permission bits used)."""
+    real = pathlib.Path.read_bytes
+
+    def read_bytes(self):
+        if self.name.endswith(".jsonl"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    def enable():
+        monkeypatch.setattr(pathlib.Path, "read_bytes", read_bytes)
+    return enable
+
+
+def _cli(state_dir, *argv):
+    return main(["--config", str(FIXTURE_CONFIG), "--state-dir", str(state_dir), *argv])
+
+
+def test_verify_reports_an_unreadable_day_file_as_a_failure(state_dir, unreadable_day_files):
+    assert _cli(state_dir, "run", "--dry-run", "--inputs", str(BASIC_INPUTS)) == 0
+    unreadable_day_files()
+    result = verify(state_dir / "journal")
+    assert result.ok is False
+    assert result.failure.check == "unreadable"
+
+
+def test_kill_with_an_unreadable_journal_still_creates_kill(state_dir, unreadable_day_files):
+    assert _cli(state_dir, "run", "--dry-run", "--inputs", str(BASIC_INPUTS)) == 0
+    unreadable_day_files()
+    assert main(["--state-dir", str(state_dir), "kill", "--reason", "journal broken"]) == 0
+    assert is_engaged(state_dir / "KILL")
+
+
+def test_run_with_an_unreadable_journal_engages_kill_and_exits_5(state_dir, unreadable_day_files):
+    assert _cli(state_dir, "run", "--dry-run", "--inputs", str(BASIC_INPUTS)) == 0
+    unreadable_day_files()
+    assert _cli(state_dir, "run", "--mode", "paper", "--inputs", str(BASIC_INPUTS)) == 5
+    assert json.loads((state_dir / "KILL").read_text())["trigger"] == "journal_invalid"
+    assert not (state_dir / "sim-broker.json").exists()
+
+
+def test_verify_waits_for_a_concurrent_append(tmp_path):
+    jdir = tmp_path / "journal"
+    journal = Journal(jdir, FixedClock(NOW))
+    journal.append("alert", {"kind": "a", "message": "1"})
+    journal.append("alert", {"kind": "a", "message": "2"})
+    day = jdir / "2026-12-07.jsonl"
+    head = jdir / "HEAD"
+    before_day, before_head = day.read_bytes(), head.read_bytes()
+    journal.append("alert", {"kind": "a", "message": "3"})
+    after_day, after_head = day.read_bytes(), head.read_bytes()
+    day.write_bytes(before_day)
+    head.write_bytes(before_head)
+    new_line = after_day[len(before_day):]
+
+    # Act as a writer in the middle of the third append, holding the append lock.
+    fd = os.open(jdir / ".lock", os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    results = []
+    try:
+        with open(day, "ab") as handle:
+            handle.write(new_line[:20])
+        assert not journal_module._verify_snapshot(jdir).ok  # an unlocked read sees the partial state
+        thread = threading.Thread(target=lambda: results.append(verify(jdir)))
+        thread.start()
+        thread.join(0.3)
+        assert thread.is_alive() and results == []  # verify waits for the lock
+        with open(day, "ab") as handle:
+            handle.write(new_line[20:])
+        head.write_bytes(after_head)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    thread.join(5)
+    assert results and results[0].ok and results[0].warnings == [] and results[0].last_seq == 3
+
+
+def test_leftover_head_tmp_after_an_interrupted_replace_passes(tmp_path):
+    jdir = tmp_path / "journal"
+    journal = Journal(jdir, FixedClock(NOW))
+    journal.append("alert", {"kind": "a", "message": "1"})
+    (jdir / "HEAD.tmp").write_text('{"hash":"sha256:x","seq":9')
+    result = verify(jdir)
+    assert result.ok, result.failure
+    journal.append("alert", {"kind": "a", "message": "2"})
+    assert verify(jdir).ok
+
+
+def test_verify_creates_no_file(tmp_path):
+    jdir = tmp_path / "journal"
+    jdir.mkdir()
+    verify(jdir)
+    assert list(jdir.iterdir()) == []
+
+
+def test_two_first_appends_to_an_empty_folder(tmp_path):
+    jdir = tmp_path / "journal"
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def append(n):
+        try:
+            barrier.wait()
+            Journal(jdir, FixedClock(NOW)).append("alert", {"kind": "a", "message": str(n)})
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=append, args=(n,)) for n in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert errors == []
+    result = verify(jdir)
+    assert result.ok and result.records == 2
+
+
+def test_verify_retries_under_the_lock_when_a_first_append_appears(tmp_path, monkeypatch):
+    # The bytes of the first record, built in another folder with the same clock.
+    ref = tmp_path / "ref"
+    Journal(ref, FixedClock(NOW)).append("alert", {"kind": "a", "message": "1"})
+    line = (ref / "2026-12-07.jsonl").read_bytes()
+    head = (ref / "HEAD").read_bytes()
+    jdir = tmp_path / "journal"
+    jdir.mkdir()
+    real = journal_module._verify_snapshot
+    seen = []
+
+    def racing(directory):
+        if not seen:
+            # A first append starts while verify reads without a lock file.
+            fd = os.open(jdir / ".lock", os.O_RDWR | os.O_CREAT)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with open(jdir / "2026-12-07.jsonl", "ab") as handle:
+                handle.write(line[:20])
+
+            def finish():
+                time.sleep(0.2)
+                with open(jdir / "2026-12-07.jsonl", "ab") as handle:
+                    handle.write(line[20:])
+                (jdir / "HEAD").write_bytes(head)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+            threading.Thread(target=finish, daemon=True).start()
+        result = real(directory)
+        seen.append(result)
+        return result
+
+    monkeypatch.setattr(journal_module, "_verify_snapshot", racing)
+    result = verify(jdir)
+    assert not seen[0].ok  # the unlocked read saw the partial first append
+    assert len(seen) == 2
+    assert result.ok and result.records == 1
+
+
+def _one_record_journal(tmp_path):
+    jdir = tmp_path / "journal"
+    journal = Journal(jdir, FixedClock(NOW))
+    journal.append("alert", {"kind": "a", "message": "1"})
+    return jdir, journal
+
+
+def test_head_tmp_folder_fails_verify_and_blocks_append(tmp_path):
+    jdir, journal = _one_record_journal(tmp_path)
+    (jdir / "HEAD.tmp").mkdir()
+    result = verify(jdir)
+    assert not result.ok and result.failure.check == "unexpected_file"
+    day, head = jdir / "2026-12-07.jsonl", jdir / "HEAD"
+    day_before, head_before = day.read_bytes(), head.read_bytes()
+    with pytest.raises(JournalError):
+        journal.append("alert", {"kind": "a", "message": "2"})
+    # Round 3, item 3: a refused append changes nothing.
+    assert day.read_bytes() == day_before
+    assert head.read_bytes() == head_before
+    (jdir / "HEAD.tmp").rmdir()
+    result = verify(jdir)
+    assert result.ok and result.warnings == [] and result.last_seq == 1
+
+
+def test_head_tmp_symlink_fails_verify_and_is_never_written_through(tmp_path):
+    jdir, journal = _one_record_journal(tmp_path)
+    target = tmp_path / "target.txt"
+    target.write_text("keep me")
+    os.symlink(target, jdir / "HEAD.tmp")
+    result = verify(jdir)
+    assert not result.ok and result.failure.check == "unexpected_file"
+    day_before = (jdir / "2026-12-07.jsonl").read_bytes()
+    head_before = (jdir / "HEAD").read_bytes()
+    with pytest.raises(JournalError):
+        journal.append("alert", {"kind": "a", "message": "2"})
+    assert target.read_text() == "keep me"
+    assert (jdir / "2026-12-07.jsonl").read_bytes() == day_before
+    assert (jdir / "HEAD").read_bytes() == head_before
+
+
+def test_head_symlink_fails_verify(tmp_path):
+    jdir, _ = _one_record_journal(tmp_path)
+    real_head = tmp_path / "head-copy"
+    real_head.write_bytes((jdir / "HEAD").read_bytes())
+    (jdir / "HEAD").unlink()
+    os.symlink(real_head, jdir / "HEAD")
+    assert not verify(jdir).ok
+
+
+def test_ordinary_leftover_head_tmp_is_recovered(tmp_path):
+    jdir, journal = _one_record_journal(tmp_path)
+    (jdir / "HEAD.tmp").write_text("partial")
+    assert verify(jdir).ok
+    journal.append("alert", {"kind": "a", "message": "2"})
+    assert not (jdir / "HEAD.tmp").exists()
+    result = verify(jdir)
+    assert result.ok and result.last_seq == 2
+
+
+NOW = datetime(2026, 12, 7, 14, 40, tzinfo=timezone.utc)
+
+
+def _journal(tmp_path):
+    jdir = tmp_path / "journal"
+    journal = Journal(jdir, FixedClock(NOW))
+    journal.append("alert", {"kind": "a", "message": "1"})
+    return jdir, journal
+
+
+def _snapshot(jdir):
+    return {p.name: p.read_bytes() for p in sorted(jdir.iterdir()) if p.name != ".lock"}
+
+
+def _assert_refused_and_unchanged(jdir, journal, before, exc_type):
+    with pytest.raises(exc_type):
+        journal.append("alert", {"kind": "a", "message": "2"})
+    assert _snapshot(jdir) == before  # day file and HEAD byte-identical, no HEAD.tmp
+    assert not os.path.lexists(jdir / HEAD_TMP_NAME)
+
+
+def test_head_tmp_create_failure_leaves_journal_unchanged(tmp_path, monkeypatch):
+    jdir, journal = _journal(tmp_path)
+    before = _snapshot(jdir)
+    real_open = os.open
+
+    def failing_open(path, flags, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == HEAD_TMP_NAME:
+            raise PermissionError("injected: cannot create HEAD.tmp")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", failing_open)
+    _assert_refused_and_unchanged(jdir, journal, before, PermissionError)
+    monkeypatch.setattr(os, "open", real_open)
+    journal.append("alert", {"kind": "a", "message": "2"})
+    result = verify(jdir)
+    assert result.ok and result.warnings == [] and result.last_seq == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_read_only_journal_folder_leaves_journal_unchanged(tmp_path):
+    jdir, journal = _journal(tmp_path)
+    before = _snapshot(jdir)
+    os.chmod(jdir, 0o555)
+    try:
+        _assert_refused_and_unchanged(jdir, journal, before, PermissionError)
+    finally:
+        os.chmod(jdir, 0o755)
+    result = verify(jdir)
+    assert result.ok and result.warnings == [] and result.last_seq == 1
+
+
+def test_failed_day_file_write_removes_head_tmp(tmp_path, monkeypatch):
+    jdir, journal = _journal(tmp_path)
+    before = _snapshot(jdir)
+    real_write = os.write
+
+    def failing_write(fd, data):
+        raise OSError("injected: day file write failed")
+
+    monkeypatch.setattr(os, "write", failing_write)
+    _assert_refused_and_unchanged(jdir, journal, before, OSError)
+    monkeypatch.setattr(os, "write", real_write)
+    journal.append("alert", {"kind": "a", "message": "2"})
+    assert verify(jdir).ok

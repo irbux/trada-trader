@@ -6,8 +6,9 @@ import json
 
 from trada.cli import main
 from trada.models import Mode
+from trada.status import live_blockers
 
-from tests.support.builders import make_env
+from tests.support.builders import FIXTURE_CONFIG, make_env
 
 
 def status(env, capsys, *extra):
@@ -79,3 +80,43 @@ def test_status_with_damaged_journal(tmp_path, capsys):
     data = json.loads(out)
     assert code == 0 and data["journal"]["ok"] is False
     assert data["live"]["conditions"][2]["state"] == "blocked"
+
+
+CONDITIONS = ["certificate identity match", "20 clean paper sessions in a row from the same identity",
+              "kill switch",
+              "owner authorization file", "config plus environment switch", "live credentials"]
+
+
+def test_status_lists_the_6_live_conditions_in_json_and_text(state_dir, capsys):
+    base = ["--config", str(FIXTURE_CONFIG), "--state-dir", str(state_dir), "status"]
+    capsys.readouterr()
+    assert main([*base, "--json"]) == 0
+    conditions = json.loads(capsys.readouterr().out)["live"]["conditions"]
+    assert [c["name"] for c in conditions] == CONDITIONS
+    assert [c["state"] for c in conditions[3:]] == ["blocked"] * 3
+    assert conditions[1]["state"] == "blocked"  # clean_streak 0 of 20
+    assert main(base) == 0
+    text = capsys.readouterr().out
+    for number, name in enumerate(CONDITIONS, start=1):
+        assert f"{number}. {name}:" in text
+
+
+def test_status_says_same_identity_in_text_and_json(state_dir, capsys):
+    base = ["--config", str(FIXTURE_CONFIG), "--state-dir", str(state_dir), "status"]
+    capsys.readouterr()
+    assert main([*base, "--json"]) == 0
+    import json
+    condition = json.loads(capsys.readouterr().out)["live"]["conditions"][1]
+    assert "same identity" in condition["name"]
+    assert "same running identity" in condition["detail"]
+    assert condition["state"] == "blocked"
+    assert main(base) == 0
+    text = capsys.readouterr().out
+    assert "2. 20 clean paper sessions in a row from the same identity: blocked" in text
+    assert "same running identity" in text
+
+
+def test_condition_stays_blocked_with_a_long_streak():
+    conditions = live_blockers(certificate_status="ok", streak=25, kill_engaged=False, journal_ok=True)
+    assert conditions[1]["state"] == "blocked"
+    assert [c["state"] for c in conditions[3:]] == ["blocked"] * 3

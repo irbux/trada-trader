@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
+from types import SimpleNamespace
 
-import pytest
-
+from trada.backtest.engine import _pending_with_fees
+from trada.fees import buy_fees
 from trada.models import AccountSnapshot, Position
 from trada.prereg import Fees
-from trada.rules import FundingInputs, check_plan
-from trada.sizing import PendingIntent, cut_to_book, floor_step, size_plan
-from tests.support.backtest import D, make_limits, make_prereg
+from trada.rules import check_plan, FundingInputs
+from trada.sizing import cut_to_book, floor_step, PendingIntent, size_plan
+
+from tests.support.backtest import _acc, D, make_limits, make_prereg
+
 
 SESSION = date(2005, 2, 1)
+
+
 ZERO_FEES = Fees(D(0), D(0), D(0), "sha256:x", "2026-11-17")
 
 
@@ -166,3 +170,155 @@ def test_floor_step():
     assert floor_step(D("1.2345678"), D("0.000001")) == D("1.234567")
     assert floor_step(D("2.9"), D(1)) == D(2)
     assert floor_step(D("-1"), D(1)) == D(0)
+
+
+def _plan(target, marks, positions, *, equity="1000", cash=None, limits=None, sizing=None,
+          blocked=None, pending=()):
+    p = make_prereg()
+    return size_plan(session_date=date(2005, 2, 1), target_weights=target, marks=marks,
+                     stale=frozenset(), blocked=blocked or {}, account=_acc(equity, cash),
+                     positions=positions, pending=pending, limits=limits or make_limits(),
+                     sizing=sizing or p.sizing, share_mode=(sizing or p.sizing).share_mode,
+                     cost_per_side=D("0.001"), fee_model=p.fees, order_type="market",
+                     time_in_force="day", limits_hash="")
+
+
+def test_cap_and_scale_before_drift():
+    # A 100% target with a 35% symbol cap sizes to the headroom-adjusted ceiling
+    # 34.65%, not to a 49.50% position after the turnover cut (R11/S7).
+    limits = make_limits(max_weight_per_symbol="0.35")
+    result = _plan({"AAA": D(1)}, {"AAA": D(100)}, {}, equity="1000", cash="1000", limits=limits)
+    buys = [o for o in result.orders if o.side == "buy"]
+    assert buys and buys[0].qty == D("3.465")
+    assert result.sized_weights["AAA"] == D("0.3465")
+
+
+def test_blocked_symbol_recomputes_the_book():
+    # Blocking SPY leaves the other reference quantities unchanged, and the returned
+    # weights describe the real book (zero SPY), not the reference target (R24/S7).
+    target = {"AAA": D("0.3"), "BBB": D("0.3"), "CCC": D("0.3")}
+    marks = {"AAA": D(100), "BBB": D(100), "CCC": D(100)}
+    limits = make_limits(max_weight_per_symbol="0.35")
+    result = _plan(target, marks, {}, equity="1000", cash="1000", limits=limits,
+                   blocked={"CCC": "none"})
+    assert not any(o.symbol == "CCC" for o in result.orders)
+    assert result.sized_weights["CCC"] == D(0)
+    ref = _plan(target, marks, {}, equity="1000", cash="1000", limits=limits)
+    ref_qty = {o.symbol: o.qty for o in ref.orders}
+    for o in result.orders:
+        assert o.qty <= ref_qty[o.symbol]
+
+
+def test_stale_queued_buy_blocks_every_buy():
+    # A stale intended buy in AAA blocks the queued BBB buy too: the global rule
+    # evaluates the original queue, not the orders left after dropping AAA (R8/S8).
+    queued = (PendingIntent("AAA", "buy", D(1), D(100)),
+              PendingIntent("BBB", "buy", D("0.3"), D(30)))
+    marks = {"BBB": D(100)}  # AAA has no mark (stale)
+    result = cut_to_book(queued=queued, marks=marks, stale=frozenset({"AAA"}),
+                         account=_acc("300", "300"), positions={}, limits=make_limits(),
+                         sizing=make_prereg().sizing, fee_model=make_prereg().fees,
+                         cost_per_side=D("0.001"), order_type="market", time_in_force="day")
+    assert not any(o.side == "buy" for o in result.orders)
+
+
+def test_blocked_sale_above_cap_is_infeasible():
+    # A blocked holding at 50% against a 35% cap cannot be sold: the book is
+    # infeasible, not feasible (R13/S9).
+    p = make_prereg()
+    limits = make_limits(max_weight_per_symbol="0.35")
+    result = size_plan(session_date=date(2005, 2, 1), target_weights={"AAA": D("0.35")},
+                       marks={"AAA": D(100)}, stale=frozenset(), blocked={"AAA": "none"},
+                       account=_acc("300", "0"), positions={"AAA": D("1.5")}, pending=(),
+                       limits=limits, sizing=p.sizing, share_mode="fractional",
+                       cost_per_side=D("0.001"), fee_model=p.fees, order_type="market",
+                       time_in_force="day", limits_hash="")
+    assert result.infeasible
+
+
+def test_tiny_position_gets_an_exact_closing_sale():
+    # A zero target for a 0.0000005-share position is an eligible closing request at
+    # the exact quantity, not a order lost to rounding (R13/S9).
+    p = make_prereg()
+    result = size_plan(session_date=date(2005, 2, 1), target_weights={"AAA": D(0)},
+                       marks={"AAA": D(100)}, stale=frozenset(), blocked={},
+                       account=_acc("300", "300"), positions={"AAA": D("0.0000005")}, pending=(),
+                       limits=make_limits(), sizing=p.sizing, share_mode="fractional",
+                       cost_per_side=D("0.001"), fee_model=p.fees, order_type="market",
+                       time_in_force="day", limits_hash="")
+    sells = [o for o in result.orders if o.side == "sell"]
+    assert sells and sells[0].qty == D("0.0000005")
+
+
+def test_delayed_reservation_sums_to_principals_plus_exact_fee():
+    # The fee is allocated over actual dollar notionals, so all reservations sum to
+    # the reserved principals plus the exact rounded buy fee (SME3).
+    p = make_prereg()
+    limits = make_limits()
+    marks = {"AAA": D(10), "BBB": D(100)}
+    orders = (SimpleNamespace(symbol="AAA", side="buy", qty=D("4.5")),
+              SimpleNamespace(symbol="BBB", side="buy", qty=D("0.25")))
+    pending = _pending_with_fees(orders, marks, limits, D("0.001"), p.fees, D(1))
+    total_fee = buy_fees([(o.qty, o.qty * marks[o.symbol]) for o in orders], p.fees, D(1))
+    principals = sum((o.qty * marks[o.symbol] * (D(1) + limits.buy_reserve) * (D(1) + D("0.001"))
+                      for o in orders), D(0))
+    assert sum((pi.reserved_cost for pi in pending), D(0)) == principals + total_fee
+    # A single order reserves the whole fee, not a quantity-squared fraction.
+    single = _pending_with_fees((orders[0],), marks, limits, D("0.001"), p.fees, D(1))
+    base = D("4.5") * D(10) * (D(1) + limits.buy_reserve) * (D(1) + D("0.001"))
+    assert single[0].reserved_cost == base + buy_fees([(D("4.5"), D(45))], p.fees, D(1))
+
+
+def test_blocked_sales_make_the_cash_buffer_infeasible():
+    # Three holdings of 100 USD exhaust a 300 USD book, each below the 35% cap; all
+    # sales blocked. The final permitted book cannot restore the 6 USD buffer, so the
+    # plan is infeasible and the trace holds the three C.3 values (SME5).
+    p = make_prereg(symbols=("AAA", "BBB", "CCC"))
+    limits = make_limits(max_weight_per_symbol="0.35", min_cash_buffer="0.02")
+    marks = {"AAA": D(100), "BBB": D(100), "CCC": D(100)}
+    account = SimpleNamespace(equity=D(300), cash=D(0))
+    result = size_plan(session_date=date(2005, 2, 1),
+                       target_weights={"AAA": D("0.3"), "BBB": D("0.3"), "CCC": D("0.3")},
+                       marks=marks, stale=frozenset(),
+                       blocked={"AAA": "none", "BBB": "none", "CCC": "none"},
+                       account=account, positions={"AAA": D(1), "BBB": D(1), "CCC": D(1)},
+                       pending=(), limits=limits, sizing=p.sizing, share_mode="fractional",
+                       cost_per_side=D("0.001"), fee_model=p.fees, order_type="market",
+                       time_in_force="day", limits_hash="")
+    assert result.infeasible and result.reason == "cash_buffer_unsellable_holding"
+    reasons = {a.reason for a in result.adjustments}
+    assert {"foregone_target_weight", "confirmed_cash", "marked_residual_holding"} <= reasons
+
+
+def test_three_buy_reservations_sum_exactly_to_the_registered_fee():
+    # Three equal dollar notionals split the fee into repeating decimals. The final
+    # buy takes the remainder, so the sum is exact (N1).
+    p = make_prereg(symbols=("AAA", "BBB", "CCC"))
+    limits = make_limits()
+    marks = {"AAA": D(10), "BBB": D(10), "CCC": D(10)}
+    orders = tuple(SimpleNamespace(symbol=s, side="buy", qty=D(1)) for s in ("AAA", "BBB", "CCC"))
+    pending = _pending_with_fees(orders, marks, limits, D("0.001"), p.fees, D(1))
+    total_fee = buy_fees([(o.qty, o.qty * marks[o.symbol]) for o in orders], p.fees, D(1))
+    principals = sum((o.qty * marks[o.symbol] * (D(1) + limits.buy_reserve) * (D(1) + D("0.001"))
+                      for o in orders), D(0))
+    assert sum((pi.reserved_cost for pi in pending), D(0)) == principals + total_fee
+
+
+def test_four_buy_fee_allocations_are_never_negative():
+    # Four equal 30 USD buys of 1,000 shares incur a 2 cent fee. Rounding each equal
+    # share up gave 1, 1, 1 and -1 cents at ad4148c. Each reservation must stay at or
+    # above its principal, and the sum must equal the principals plus the fee (W4).
+    p = make_prereg(symbols=("AAA", "BBB", "CCC", "DDD"))
+    limits = make_limits()
+    marks = {s: D("0.03") for s in ("AAA", "BBB", "CCC", "DDD")}
+    orders = tuple(SimpleNamespace(symbol=s, side="buy", qty=D(1000))
+                   for s in ("AAA", "BBB", "CCC", "DDD"))
+    pending = _pending_with_fees(orders, marks, limits, D("0.001"), p.fees, D(1))
+    total_fee = buy_fees([(o.qty, o.qty * marks[o.symbol]) for o in orders], p.fees, D(1))
+    assert total_fee == D("0.02")
+    principals = sum((o.qty * marks[o.symbol] * (D(1) + limits.buy_reserve) * (D(1) + D("0.001"))
+                      for o in orders), D(0))
+    for pi in pending:
+        base = pi.qty * marks[pi.symbol] * (D(1) + limits.buy_reserve) * (D(1) + D("0.001"))
+        assert pi.reserved_cost >= base
+    assert sum((pi.reserved_cost for pi in pending), D(0)) == principals + total_fee

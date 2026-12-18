@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
 
@@ -18,16 +18,29 @@ import pytest
 import trada_fetch
 from trada.data.bars import Bar, History, regular_bar
 from trada.data.quality import check_fixed_close, check_second_source, gross_error
-from trada_fetch.second_source import SecondSourceError, load_second_source
-from tests.support.bt002 import (BT2, CAL, FIXED_CLOSE, FIXED_DAY, FIXED_SYMBOL, Bt2Source, accept,
-                                 bt2_repo, capture, confirm, correct, kibot_bytes, kibot_rows,
-                                 passing_env, receipt_for, required_symbols, sha, write_evidence,
-                                 write_kibot)
+from trada_fetch.second_source import load_second_source, SecondSourceError
+
+from tests.support.bt002 import (
+    accept,
+    CAL,
+    capture,
+    commit,
+    confirm,
+    correct,
+    FIXED_CLOSE,
+    FIXED_DAY,
+    FIXED_SYMBOL,
+    kibot_bytes,
+    passing_env,
+    receipt_for,
+    sha,
+    write_evidence,
+    write_kibot,
+)
+
 
 DAY = date(2006, 7, 12)  # a mid-year session with no event
 
-
-# --- criterion 18 and test 15: the measure ---------------------------------------------
 
 @pytest.mark.parametrize("source,second,flag", [
     ("101.00", "100.00", False), ("99.00", "100.00", False), ("100.00", "100.00", False),
@@ -49,8 +62,6 @@ def test_15_check_12_uses_exact_decimals_and_one_limit_for_open_and_close():
     assert [(i.inputs["field"], i.inputs["reason"]) for i in issues] == [("open", "price_gap")]
     assert counts["SPY"]["2006"]["in_band"] == 1 and counts["SPY"]["2006"]["price_gap"] == 1
 
-
-# --- test 14: the EEM control ----------------------------------------------------------
 
 def _eem(close):
     return History(calendar=CAL, start=FIXED_DAY, bars={FIXED_SYMBOL: (regular_bar(
@@ -127,8 +138,6 @@ def _kibot_close(env, symbol, day, close):
     env.monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(env.research, env.p, second)))
 
 
-# --- test 16: 1 bar with an open finding and a close finding ---------------------------
-
 def test_16_one_bar_carries_2_findings_with_2_digests_and_1_record(tmp_path, monkeypatch):
     env = passing_env(tmp_path, monkeypatch, fetch=False)
     bar = env.src.fetch_bars("SPY", DAY, DAY)[0]
@@ -147,8 +156,6 @@ def test_16_one_bar_carries_2_findings_with_2_digests_and_1_record(tmp_path, mon
     assert len(lines) == 2 and all("reason price_gap" in line for line in lines)
     assert str(bar.close) not in out and str(bar.open) not in out
 
-
-# --- test 22: the Kibot input ------------------------------------------------------------
 
 def _spec(tmp_path, *, rows=None, symbol="SPY", receipt=None, raw=None, name="kibot_unadjusted_daily"):
     acc = tmp_path / "acc"
@@ -271,8 +278,6 @@ def test_22_a_bad_kibot_file_stops_fetch_check_before_any_comparison(tmp_path, m
     assert "check 12" not in out
 
 
-# --- test 23: sealing ---------------------------------------------------------------------
-
 def test_23_a_changed_row_after_the_cutoff_changes_no_finding_and_no_report(tmp_path, monkeypatch):
     later = date(2011, 3, 1)
     reports = []
@@ -285,9 +290,9 @@ def test_23_a_changed_row_after_the_cutoff_changes_no_finding_and_no_report(tmp_
     assert reports[0] == reports[1]
 
 
-# --- the 2026-12-14 reviewer test, finding 2: no value after the cutoff in a message -----------
-
 SEALED = "second source SPY: the file has a row after the cutoff 2011-02-01"
+
+
 LATER_ROWS = {
     "good": "02/02/2011,123.45,125,120,124,1000",
     "dollar_price": "02/02/2011,$123.45,125,120,124,1000",
@@ -365,8 +370,6 @@ def test_review_2_preview_and_snapshot_print_the_same_refusal_for_each_later_row
     assert not (env.research / "snapshots" / "vintage-1").exists()
 
 
-# --- test 24: the reference counts ---------------------------------------------------------
-
 def test_24_the_report_reads_the_counts_from_the_verified_file(tmp_path, monkeypatch):
     env = passing_env(tmp_path, monkeypatch)
     other = {"gld_sponsor": {"agree": 1, "of": 1531}}
@@ -387,8 +390,6 @@ def test_24_a_missing_or_wrong_count_file_is_refused(tmp_path, monkeypatch, case
     assert rc == 64 and "reference" in out
 
 
-# --- tests 25 to 27: field evidence and the vendor -------------------------------------------
-
 def test_25_schema_8_refuses_field_evidence_schema_1(tmp_path, monkeypatch):
     env = passing_env(tmp_path, monkeypatch)
     second = json.loads(Path(env.research / "field-evidence.json").read_text())["second_source"]
@@ -408,7 +409,7 @@ def test_25_schema_8_refuses_a_close_form(tmp_path, monkeypatch):
 
 
 def test_25_schema_7_refuses_field_evidence_schema_2(tmp_path, monkeypatch, capsys):
-    from tests.test_review_round5_research import _passing_fetch_env
+    from tests.support.fetch_env import _passing_fetch_env
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
     path = Path(research / "field-evidence.json")
     doc = json.loads(path.read_text())
@@ -443,7 +444,7 @@ def test_26_the_schema_2_verifier_keeps_the_4_field_checks(tmp_path, monkeypatch
 
 
 def test_27_schema_7_refuses_a_source_that_is_not_registered(tmp_path, monkeypatch, capsys):
-    from tests.test_review_round5_research import _passing_fetch_env
+    from tests.support.fetch_env import _passing_fetch_env
     repo, research, src, p = _passing_fetch_env(tmp_path, monkeypatch)
     src.name = "othervendor"
     assert trada_fetch.main("bars", source_obj=src) == 64
@@ -490,8 +491,6 @@ def test_28_the_adapter_names_the_source_and_the_plan_everywhere(tmp_path, monke
     assert "named_by_the_accepted_vintage" not in text
     assert "EODHD field definitions" in json.dumps(report["source_facts"])
 
-
-# --- tests 29, 30 and 37: missing rows and a missing input ----------------------------------
 
 def test_29_a_kibot_file_with_0_matching_rows_gives_2_findings_for_each_bar(tmp_path, monkeypatch):
     env = passing_env(tmp_path, monkeypatch, fetch=False)
@@ -565,8 +564,6 @@ def test_37_run_quality_checks_never_skips_check_12():
                            gross_error_limit_bps=D("100"))
 
 
-# --- test 38: the counts --------------------------------------------------------------------
-
 def test_38_the_report_counts_compared_and_missing_fields_for_each_symbol_and_year(tmp_path, monkeypatch):
     drop = date(2009, 3, 4)
     env = passing_env(tmp_path, monkeypatch, kibot_drop={"LQD": (drop,)})
@@ -587,3 +584,43 @@ def test_38_the_report_counts_compared_and_missing_fields_for_each_symbol_and_ye
     shv_2007 = counts["SHV"]["2007"]
     first = date(2007, 1, 11)
     assert shv_2007["regular"] == len(CAL.sessions_between(first, date(2007, 12, 31)))
+
+
+def test_a_stale_check_12_confirmation_stops_preview_and_snapshot(tmp_path, monkeypatch):
+    """The reviewer's case: a confirmation made from final-row digests stays in the file
+    next to the valid raw confirmation. Both commands refuse and write nothing."""
+    from tests.support.bt002 import bar_digest, correct
+    from tests.test_bt002_quotations import DAY, SYM, _gap_env
+    env = _gap_env(tmp_path, monkeypatch, open_factor=D("1.05"))
+    found = {i.inputs["field"]: i for i in env.findings(reason="price_gap")}
+    bar = env.bar(SYM, DAY)
+    new = max(min((bar.close * D("0.95")).quantize(D("0.01")), bar.high), bar.low)
+    correct(env, found["close"].record_digest, SYM, DAY, "close", str(new))
+    res = env.result()
+    final = next(i for i in res["report"].issues if i.check == 12 and i.inputs["field"] == "open")
+    confirm(env, final, replacement=bar_digest(res["history"].bar_on(SYM, DAY)))
+    confirm(env, found["open"])
+    commit(env.repo, "entries")
+    ledger = env.research / "ledger" / "run-ledger.jsonl"
+    before = ledger.read_text()
+    for run in (env.check, env.snapshot):
+        rc, out, _ = run()
+        assert rc == 64, out
+        assert f"resolution {final.record_digest}: the committed check-12 confirmation is not applied" in out
+    assert not (env.research / "snapshots" / "vintage-1").exists()
+    assert ledger.read_text() == before  # no receipt
+
+
+def test_a_confirmation_whose_finding_disappeared_stops_preview(tmp_path, monkeypatch):
+    """The SME case: the reference changes after the confirmation, so the finding is gone
+    and the old entry is not applied."""
+    from tests.test_bt002_quotations import DAY, SYM, _gap_env
+    env = _gap_env(tmp_path, monkeypatch)
+    finding = env.findings(reason="price_gap")[0]
+    confirm(env, finding)
+    second = write_kibot(env.research, env.src, env.p)  # the refreshed reference agrees
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(env.research, env.p, second)))
+    assert env.findings(reason="price_gap") == []
+    rc, out, _ = env.check()
+    assert rc == 64
+    assert "the committed check-12 confirmation is not applied" in out

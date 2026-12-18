@@ -6,15 +6,27 @@ from pathlib import Path
 
 import pytest
 
-from tests import test_bt002_review2 as splits
-from tests import test_prb_fetch_fixes as legacy
-from tests import test_research_cli as cli
-from tests.support import bt002
 from trada.canonical import canonical_dumps, hash_canonical
 from trada.cli import main
-from trada.config import SizingConfig, load_limits
+from trada.config import load_limits, SizingConfig
 from trada.prereg import Prereg
-from trada.research.guard import GuardResult, authorize_real_run
+from trada.research.guard import authorize_real_run, GuardResult
+
+from tests import test_research_cli as cli
+from tests.support import bt002
+from tests.support.bt002 import _five_env, _supplies
+from tests.support.fetch_env import (
+    _append,
+    _authorize,
+    _CentCorrectSource,
+    _correct_toml,
+    _corrected_digest,
+    _good_supply,
+    _setup_correct,
+    _setup_split,
+    _snapshot,
+    _two_copies,
+)
 
 
 def _guard(repo: Path, research: Path, registration: Prereg) -> GuardResult:
@@ -42,30 +54,30 @@ def test_remove_entries_after_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     if case == "five supplies":
-        env, issues, events = splits._five_env(tmp_path, monkeypatch)
+        env, issues, events = _five_env(tmp_path, monkeypatch)
         repo, research, registration = env.repo, env.research, env.p
         path = repo / "prereg/base-trend-002.resolutions.toml"
         original = path.read_bytes()
-        env.append(splits._supplies(env, issues, events))
+        env.append(_supplies(env, issues, events))
         bt002.commit(repo, "Add five notices")
         bt002.accept(env)
     else:
-        setup = legacy._setup_correct if case == "legacy correction" else legacy._setup_split
-        options = {"source_cls": legacy._CentCorrectSource} if case == "legacy correction" else {}
+        setup = _setup_correct if case == "legacy correction" else _setup_split
+        options = {"source_cls": _CentCorrectSource} if case == "legacy correction" else {}
         repo, research, source, registration, issue, row = setup(tmp_path, monkeypatch, **options)
         path = repo / "prereg/base-trend-001.resolutions.toml"
         original = path.read_bytes()
         if case == "legacy correction":
-            first, second = legacy._two_copies(research, "23.34")
-            legacy._append(repo, legacy._correct_toml(
-                issue.record_digest, legacy._corrected_digest(row, Decimal("23.34")),
+            first, second = _two_copies(research, "23.34")
+            _append(repo, _correct_toml(
+                issue.record_digest, _corrected_digest(row, Decimal("23.34")),
                 corrected_close="23.34", sha1=first, sha2=second,
             ))
         else:
-            legacy._good_supply(repo, research, issue, row)
-        rc, out, err = legacy._snapshot(source)
+            _good_supply(repo, research, issue, row)
+        rc, out, err = _snapshot(source)
         assert rc == 0, err
-        legacy._authorize(repo, out)
+        _authorize(repo, out)
 
     report = research / "snapshots/vintage-1/report.json"
     files = (report, path.with_name(f"{registration.id}.vintages.toml"), research / "ledger/run-ledger.jsonl")
@@ -114,8 +126,8 @@ def test_invented_legacy_correction(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_duplicate_supply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
 ) -> None:
-    env, issues, events = splits._five_env(tmp_path, monkeypatch)
-    env.append(splits._supplies(env, issues, events))
+    env, issues, events = _five_env(tmp_path, monkeypatch)
+    env.append(_supplies(env, issues, events))
     bt002.commit(env.repo, "Add five notices")
     bt002.accept(env)
     assert bt002.guard(env).ok
