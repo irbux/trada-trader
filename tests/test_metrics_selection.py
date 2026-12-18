@@ -65,11 +65,15 @@ def test_t23_kill_cannot_win():
 
 
 def test_t23_funding_failure_cannot_win():
-    outcomes = [
-        VariantOutcome(1, [0.05, 0.05], kill_latched=False, funding_latched=True),
-        VariantOutcome(2, [0.01, 0.02], kill_latched=False, funding_latched=False),
-    ]
-    assert select_winner(outcomes).winner == 2
+    def outcomes(funding_latched):
+        return [
+            VariantOutcome(1, [0.05, 0.04, 0.06], kill_latched=False, funding_latched=funding_latched),
+            VariantOutcome(2, [0.01, 0.02, 0.01], kill_latched=False, funding_latched=False),
+        ]
+    assert select_winner(outcomes(False)).winner == 1  # the higher defined score wins
+    result = select_winner(outcomes(True))
+    assert result.winner == 2
+    assert result.scores[1] != UNDEFINED and not result.eligible[1]
 
 
 def test_t23_all_latched_cannot_certify():

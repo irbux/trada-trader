@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from trada.cli import main
 from trada.models import Mode
 from trada.status import live_blockers
@@ -120,3 +122,10 @@ def test_condition_stays_blocked_with_a_long_streak():
     conditions = live_blockers(certificate_status="ok", streak=25, kill_engaged=False, journal_ok=True)
     assert conditions[1]["state"] == "blocked"
     assert [c["state"] for c in conditions[3:]] == ["blocked"] * 3
+
+
+@pytest.mark.parametrize("certificate_status,state", [("missing", "blocked"), ("ok", "met")])
+def test_certificate_condition_follows_the_certificate_status(certificate_status, state):
+    conditions = live_blockers(certificate_status=certificate_status, streak=0, kill_engaged=False,
+                               journal_ok=True)
+    assert conditions[0]["state"] == state

@@ -112,7 +112,8 @@ class Env:
     certificate_check: Any = basic_certificate_check
     calendar: Any = field(default_factory=WeekdayCalendar)
 
-    def runner(self, broker: Any = None, inputs_path: Path | None = None) -> SessionRunner:
+    def runner(self, broker: Any = None, inputs_path: Path | None = None,
+               overlay: Any = None) -> SessionRunner:
         inputs = SessionInputsFile(inputs_path or self.inputs_path)
         market = StaticMarketData(inputs)
         self.sim.market_data = market
@@ -120,7 +121,7 @@ class Env:
             config=self.config, limits=self.limits, limits_hash=self.limits_hash,
             state=self.state, journal=self.journal,
             broker=broker or self.broker or self.sim, market_data=market,
-            signal_source=FileSignalSource(inputs), overlay=NullOverlay(),
+            signal_source=FileSignalSource(inputs), overlay=overlay or NullOverlay(),
             certificate_check=self.certificate_check, calendar=self.calendar, clock=self.clock,
             alerts=self.alerts, package_version=__version__, code_commit="test")
 
