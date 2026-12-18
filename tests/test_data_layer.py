@@ -4,29 +4,49 @@ T24, T41-T45, T49, T89)."""
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 import trada.data
-from trada.data.bars import Bar, DataError, History, carried_mark, regular_bar, total_return_series
-from trada.data.cache import (CACHE_SCHEMA, CacheError, GenerationMeta, PinnedReader,
-                              bar_content_digest, event_content_digest, read_current, write_generation)
-from trada.data.calendar import CalendarError, compute_folds, load_calendar, check_t24
-from trada.data.events import Dividend, EventError, Split, is_known_before_open
+from trada.data.bars import Bar, carried_mark, History, regular_bar, total_return_series
+from trada.data.cache import (
+    _csv_bytes,
+    BAR_COLUMNS,
+    bar_content_digest,
+    bar_to_row,
+    CACHE_SCHEMA,
+    CacheError,
+    event_content_digest,
+    events_to_rows,
+    generation_digest,
+    GenerationMeta,
+    PinnedReader,
+    read_current,
+    write_generation,
+)
+from trada.data.calendar import CalendarError, check_t24, compute_folds, load_calendar
+from trada.data.events import Dividend, EventError, is_known_before_open, Split
 from trada.data.quality import QualityThresholds, Resolution, run_quality_checks
-from trada.data.synthetic import build_synthetic_history, load_fixture
+from trada.data.synthetic import build_synthetic_history, load_fixture, SyntheticError
+
+from tests.support.backtest import calendar, make_prereg
+
 
 D = Decimal
+
+
 CAL_PATH = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
+
+
 TH = QualityThresholds(D("0.20"), D("0.10"), 5, D("0.01"), D("100"),
                        D("0.001"), D("0.002"), D("0.005"))
 
 
-@pytest.fixture(scope="module")
-def calendar():
+@pytest.fixture(scope="module", name="calendar")
+def calendar_fixture():
     return load_calendar(CAL_PATH)
 
 
@@ -351,3 +371,228 @@ def test_r22_reused_generation_id_refused(tmp_path, calendar):
     again = PinnedReader(tmp_path, "eodhd")
     assert again.bars("AAA") == pinned.bars("AAA")
     assert read_current(tmp_path, "eodhd") == "g1"
+
+
+CAL = calendar()
+
+
+def test_no_trade_event_day_raises_an_adjustment_issue():
+    # A dividend whose ex-date is a no_trade bar has no close to compare. The check
+    # must flag the missing vendor adjustment evidence, not pass silently (F-1).
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 31))
+    ex = date(2005, 1, 10)
+    bars = tuple(Bar(d, "no_trade") if d == ex else regular_bar(d, D(100), D(100), D(100), D(100))
+                 for d in days)
+    div = Dividend("AAA", ex, D(1), pay_date=date(2005, 1, 15),
+                   announced_on=date(2005, 1, 3), evidence_kind="date_only")
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": bars}, dividends={"AAA": (div,)})
+    report = run_quality_checks(hist, make_prereg().quality, required_start=days[0],
+                                required_end=days[-1], required_symbols=("AAA",))
+    assert any(i.check == 6 and i.day == ex for i in report.issues)
+
+
+def test_quality_requires_the_registered_universe():
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
+    # A SPY-only history must not pass when the universe requires more symbols.
+    hist = History(calendar=CAL, start=days[0], bars={"SPY": bars})
+    report = run_quality_checks(hist, TH, required_start=days[0], required_end=days[-1],
+                                required_symbols=("SPY", "IJR"))
+    assert any(i.check == 1 and i.symbol == "IJR" for i in report.issues)
+    # An empty history fails the full required window.
+    empty = History(calendar=CAL, start=days[0], bars={})
+    rep2 = run_quality_checks(empty, TH, required_start=days[0], required_end=days[-1],
+                              required_symbols=("SPY",))
+    assert not rep2.ok
+
+
+def test_public_synthetic_route_refuses_handcrafted_bars():
+    fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": ["AAA"],
+               "bars": {"AAA": [{"date": "2005-01-03", "open": "100", "high": "100",
+                                 "low": "100", "close": "100"}]}}
+    with pytest.raises(SyntheticError):
+        build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2005, 1, 10))
+    # An isolated unit test may still build a handcrafted history explicitly.
+    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2005, 1, 10),
+                                   allow_explicit=True)
+    assert hist.bars_of("AAA")[0].close == D(100)
+
+
+def test_runner_applies_a_reviewed_resolution():
+    from trada.research.runner import _quality
+    from trada.data.quality import Resolution
+    from trada.backtest.engine import BacktestError
+    from tests.support.backtest import make_prereg
+    p = make_prereg(symbols=("AAA",))
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 10))
+    bars = []
+    price = D(100)
+    for d in days:
+        if d == date(2005, 2, 2):
+            price = D(300)  # one close-to-close return flag (check 3)
+        bars.append(regular_bar(d, price, price, price, price, D(1000), price))
+        price += D("0.01")  # a small drift avoids an equal-closes run
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars)})
+    rep = run_quality_checks(hist, p.quality, required_start=days[0], required_end=days[-1],
+                             required_symbols=p.symbols)
+    flags = [i for i in rep.issues if i.is_flag and i.check == 3]
+    assert len(flags) == 1
+    res = Resolution("confirm_reported_value", flags[0].record_digest, "vendor", "qa",
+                     "sha256:rep", "irbux")
+    # Without the resolution the runner refuses the unresolved flag.
+    with pytest.raises(BacktestError):
+        _quality(hist, p, required_start=days[0], required_end=days[-1])
+    # With the reviewed resolution applied, the named flag is cleared.
+    _quality(hist, p, required_start=days[0], required_end=days[-1], resolutions=(res,))
+
+
+def test_factual_correction_does_not_clear_an_uncorrected_error():
+    # A correct_fact annotation with an unverified replacement must not clear a
+    # missing-instrument error: the correction has to appear in the new vintage
+    # (R9/S10). A documented termination still clears its error.
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    bars = tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)
+    hist = History(calendar=CAL, start=days[0], bars={"SPY": bars})
+    report = run_quality_checks(hist, make_prereg().quality, required_start=days[0],
+                                required_end=days[-1], required_symbols=("SPY", "IJR"))
+    missing = next(i for i in report.issues if i.check == 1 and i.symbol == "IJR")
+    res = Resolution("correct_fact", missing.record_digest, "issuer", "qa", "sha256:rep", "irbux")
+    assert any(i.symbol == "IJR" for i in report.unresolved((res,)))
+
+
+def test_no_eligible_price_bar_gives_a_quality_flag():
+    # A session with volume and no eligible price is a quality flag (C.2, T39, S10).
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    bars = (regular_bar(days[0], D(100), D(100), D(100), D(100)),
+            Bar(days[1], "no_eligible_price", volume=D(1000)),
+            regular_bar(days[2], D(100), D(100), D(100), D(100)))
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": bars})
+    report = run_quality_checks(hist, make_prereg().quality, required_start=days[0],
+                                required_end=days[-1], required_symbols=("AAA",))
+    assert any(i.is_flag and i.symbol == "AAA" and i.day == days[1] for i in report.issues)
+
+
+def test_synthetic_fixture_preserves_the_announcement_time():
+    # A timed notice in the synthetic fixture keeps its time and the split keeps its
+    # settlement fields (R22).
+    from trada.data.synthetic import build_synthetic_history
+    fixture = {"schema": "trada/synthetic/1", "seed": 7, "symbols": ["AAA"],
+               "base_price": "100", "drift_bps": "2", "vol_bps": "50",
+               "events": [{"symbol": "AAA", "kind": "dividend", "ex_date": "2005-01-05",
+                           "amount": "1", "pay_date": "2005-01-10",
+                           "announced_on": "2005-01-04", "announcement_evidence_kind": "date_time",
+                           "announcement_time": "11:00:00"}]}
+    hist = build_synthetic_history(fixture, CAL, start=date(2005, 1, 3), end=date(2005, 1, 10))
+    div = hist.dividends["AAA"][0]
+    assert div.announced_at == time(11, 0)
+
+
+def test_missing_event_day_adjustment_is_flagged():
+    # Removing only the dividend day's vendor adjusted close must not let checks 6/7
+    # pass: the event comparison needs that bar and its prior valid close (R12).
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:4]
+    bars = (regular_bar(days[0], D(100), D(100), D(100), D(100), D(1000), D(100)),
+            regular_bar(days[1], D(100), D(100), D(100), D(100), D(1000), None),
+            regular_bar(days[2], D(100), D(100), D(100), D(100), D(1000), D(100)),
+            regular_bar(days[3], D(100), D(100), D(100), D(100), D(1000), D(100)))
+    div = Dividend("AAA", days[1], D(1), pay_date=days[2], announced_on=days[0],
+                   evidence_kind="date_only")
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": bars}, dividends={"AAA": (div,)})
+    report = run_quality_checks(hist, make_prereg().quality, required_start=days[0],
+                                required_end=days[-1], required_symbols=("AAA",))
+    assert any(i.check == 6 and i.day == days[1] for i in report.issues)
+
+
+def test_intermediate_event_header_reads(tmp_path):
+    # A generation written with the 13-column intermediate header (e74a3ef) reads; the
+    # missing settlement notice fields stay unknown (R16).
+    from trada.data.cache import INTERMEDIATE_EVENT_COLUMNS
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 14))[:3]
+    bars = {"SPY": tuple(regular_bar(d, D(100), D(100), D(100), D(100)) for d in days)}
+    spl = Split("SPY", days[1], D(2), D(1), announced_on=days[0], evidence_kind="date_time",
+                cash_in_lieu=True, cash_in_lieu_pay_date=days[2], cash_in_lieu_amount=D("0.50"))
+    base = tmp_path / "v1" / "eodhd"
+    gen = base / "generations" / "g1"
+    (gen / "bars").mkdir(parents=True)
+    (gen / "events").mkdir(parents=True)
+    files = []
+    bar_rows = [bar_to_row(b) for b in bars["SPY"]]
+    bar_raw = _csv_bytes(BAR_COLUMNS, bar_rows)
+    (gen / "bars" / "SPY.csv").write_bytes(bar_raw)
+    files.append({"symbol": "SPY", "kind": "bars", "first_date": days[0].isoformat(),
+                  "last_date": days[-1].isoformat(), "row_count": len(bar_rows),
+                  "sha256": __import__("trada.canonical", fromlist=["sha256_hex"]).sha256_hex(bar_raw),
+                  "content_digest": bar_content_digest(bar_rows)})
+    ev_rows = events_to_rows((), (spl,), ())
+    ev_raw = _csv_bytes(INTERMEDIATE_EVENT_COLUMNS, ev_rows)
+    (gen / "events" / "SPY.csv").write_bytes(ev_raw)
+    files.append({"symbol": "SPY", "kind": "events", "first_date": days[1].isoformat(),
+                  "last_date": days[1].isoformat(), "row_count": len(ev_rows),
+                  "sha256": __import__("trada.canonical", fromlist=["sha256_hex"]).sha256_hex(ev_raw),
+                  "content_digest": event_content_digest(ev_rows, INTERMEDIATE_EVENT_COLUMNS)})
+    manifest = {"schema": "trada/price-cache/1", "source": "eodhd", "plan": "p",
+                "terms_version": "1", "retrieval_time": "2005-01-01T00:00:00Z",
+                "cutoff_session": days[-1].isoformat(), "calendar_name": "xnys",
+                "calendar_version": 1, "calendar_sha256": "x", "generation_id": "g1",
+                "files": files}
+    manifest["generation_digest"] = generation_digest(manifest)
+    (gen / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+    (base / "CURRENT").write_text("g1")
+    reader = PinnedReader(tmp_path, "eodhd")
+    _, rspl, _ = reader.events("SPY")
+    assert rspl[0].cash_in_lieu is True
+    assert rspl[0].cash_in_lieu_amount == D("0.50")
+    assert rspl[0].cash_in_lieu_announced_on is None  # missing evidence stays unknown
+
+
+def test_confirmation_does_not_cross_clear_changed_prices():
+    # Five equal closes at 100 and five at 80 give the same flag text but different
+    # records; a confirmation for the 100 USD record must not clear the 80 USD flag
+    # (SME8).
+    def flag_at(price):
+        days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 31))[:6]
+        bars = tuple(regular_bar(d, price, price, price, price) for d in days)
+        hist = History(calendar=CAL, start=days[0], bars={"AAA": bars})
+        report = run_quality_checks(hist, make_prereg().quality, required_start=days[0],
+                                    required_end=days[-1], required_symbols=("AAA",))
+        issue = next(i for i in report.issues if i.is_flag and i.detail == "5 equal closes in a row")
+        return report, issue
+
+    report_a, issue_a = flag_at(D(100))
+    report_b, issue_b = flag_at(D(80))
+    assert issue_a.record_digest != issue_b.record_digest
+    res = Resolution("confirm_reported_value", issue_a.record_digest, "issuer", "qa",
+                     "sha256:rep", "irbux")
+    assert any(i.record_digest == issue_b.record_digest for i in report_b.unresolved((res,)))
+
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def test_changed_open_invalidates_the_confirmation():
+    # The flagged bar's close stays 100 USD but its open changes to 99 USD. The open
+    # sets a simulated fill, so the record digest must change (S5, C.2).
+    def flag(open_price):
+        days = CAL.sessions_between(date(2005, 1, 3), date(2005, 1, 31))[:6]
+        bars = tuple(regular_bar(d, open_price if i == 4 else D(100), D(100),
+                                 min(open_price, D(100)) if i == 4 else D(100), D(100))
+                     for i, d in enumerate(days))
+        hist = History(calendar=CAL, start=days[0], bars={"AAA": bars})
+        report = run_quality_checks(hist, make_prereg().quality, required_start=days[0],
+                                    required_end=days[-1], required_symbols=("AAA",))
+        issue = next(i for i in report.issues if i.is_flag and i.detail == "5 equal closes in a row")
+        return report, issue
+
+    report_a, issue_a = flag(D(100))
+    report_b, issue_b = flag(D(99))
+    assert issue_a.record_digest != issue_b.record_digest
+    res = Resolution("confirm_reported_value", issue_a.record_digest, "issuer", "qa",
+                     "sha256:rep", "irbux")
+    assert any(i.record_digest == issue_b.record_digest for i in report_b.unresolved((res,)))
+
+
+def test_cache_document_states_the_rate_units():
+    text = (REPO / "docs" / "price-cache.md").read_text()
+    assert "USD for each NEW share on the\n  ex-date basis" in text
+    assert "USD for each share on the termination-day share basis" in text
+    assert "rounded half up to the cent" in text

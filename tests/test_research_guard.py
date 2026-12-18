@@ -1,10 +1,4 @@
-"""PR B: the simplified guard (addendum items 2, 3, 5). It binds the approved hashes,
-the running build and settings, the newest vintage entry to the snapshot/report/ledger,
-the window and pair, and the same bounded quality checks as acceptance. The git proofs,
-read-only mount and approval-commit forensics are removed.
-"""
-
-from __future__ import annotations
+"""The guard of a real run: approved hashes, vintage receipt, resolutions and source checks."""
 
 import shutil
 import subprocess
@@ -15,14 +9,28 @@ import pytest
 
 import trada
 from trada.clock import FixedClock
-from trada.config import SizingConfig, load_limits
+from trada.config import load_limits, SizingConfig
 from trada.prereg import load_registration
 from trada.research.guard import authorize_real_run, settings_digest, source_tree_digest
-from trada.research.ledger import Ledger, init_ledger
-from tests.support.backtest import calendar
-from tests.test_research_cli import _complete_scenario, _bounded_bars, _provenance, REPO, PREREG, NOW
+from trada.research.ledger import init_ledger, Ledger
+
+from tests.support.backtest import calendar, D
+from tests.support.fetch_env import (
+    _accepted,
+    _bars,
+    _delivery,
+    _env,
+    _guarded,
+    _snapshot,
+    NOW,
+    REPO,
+)
+from tests.test_research_cli import _bounded_bars, _complete_scenario, _provenance, PREREG
+
 
 CAL = calendar()
+
+
 PKG = Path(trada.__file__).resolve().parent
 
 
@@ -177,4 +185,138 @@ def test_later_reviewed_build_does_not_invalidate_an_unchanged_vintage(tmp_path,
     _commit(repo, "reviewed build update after the vintage")
     _provenance(monkeypatch, repo)
     result = _auth(repo, research, p, limits=limits, sizing=sizing)
+    assert result.ok, result.errors
+
+
+def test_build_file_supports_a_reviewed_update(tmp_path):
+    from trada.prereg import load_build
+    f = tmp_path / "build.toml"
+    f.write_text(
+        'schema = "trada/prereg-build/1"\nregistration = "base-trend-001"\n'
+        '[[entry]]\ncode_commit = "aaa"\nsource_tree_digest = "sha256:1"\nsettings_digest = "sha256:2"\n'
+        'review_references = ["qa"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-08"\n'
+        '[[entry]]\ncode_commit = "bbb"\nsource_tree_digest = "sha256:3"\nsettings_digest = "sha256:4"\n'
+        'review_references = ["qa2"]\nauthorized_by = "irbux"\nauthorized_on = "2026-12-09"\n')
+    assert load_build(f).code_commit == "bbb"
+
+
+def test_printed_vintage_template_is_refused(tmp_path, monkeypatch, capsys):
+    repo, research, p = _env(tmp_path, monkeypatch)
+    rc, out, err = _bars(_delivery(p))
+    assert rc == 0, (rc, out, err)
+    rc, out, err = _snapshot(_delivery(p))
+    assert rc == 0, (rc, out, err)
+    vf = repo / "prereg" / "base-trend-001.vintages.toml"
+    # The printed template, unchanged: <owner>, <YYYY-MM-DD>, <owner reason>.
+    vf.write_text('schema = "trada/prereg-vintages/1"\nregistration = "base-trend-001"\n'
+                  + out[out.index("[[entry]]"):])
+    _commit(repo, "template vintage")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                          text=True, check=True).stdout.strip()
+    monkeypatch.setenv("TRADA_CODE_COMMIT", head)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
+    assert code == 64, (code, o, e)
+    assert "template" in e or "accepted_on" in e or "accepted_by" in e
+
+
+def test_report_registration_must_match_the_run(tmp_path, monkeypatch, capsys):
+    import trada_fetch.acceptance as acc
+    p = load_registration(REPO / "prereg" / "base-trend-001.toml")
+    true_build = acc.build_acceptance_report
+
+    def wrong_registration(*a, **kw):
+        doc = true_build(*a, **kw)
+        # Name another registration's hash. The report, the vintage entry and the ledger
+        # receipt are all sealed over this same doc, so only the registration check catches it.
+        doc["registration"] = {"id": doc["registration"]["id"], "sha256": "0" * 64}
+        return doc
+
+    monkeypatch.setattr(acc, "build_acceptance_report", wrong_registration)
+    repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
+    assert code == 64, (code, o, e)
+    assert "different registration" in e
+
+
+def test_real_run_requires_the_image_commit(tmp_path, monkeypatch, capsys):
+    p = load_registration(REPO / "prereg" / "base-trend-001.toml")
+    repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
+    monkeypatch.delenv("TRADA_CODE_COMMIT", raising=False)
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
+    assert code == 64, (code, o, e)
+    assert "image commit" in e
+
+
+APPROVED = "base-trend-001.toml"
+
+
+def test_whitespace_owner_or_reason_is_refused(tmp_path, monkeypatch, capsys):
+    p = load_registration(REPO / "prereg" / APPROVED)
+    repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
+    vf = repo / "prereg" / "base-trend-001.vintages.toml"
+    base = vf.read_text()
+    for old, new in [('accepted_by = "irbux"', 'accepted_by = "   "'),
+                     ('accepted_by = "irbux"', 'accepted_by = " <owner> "'),
+                     ('reason = "owner acceptance"', 'reason = "   "')]:
+        vf.write_text(base.replace(old, new))
+        code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
+        assert code == 64, (old, new, code, o, e)
+        assert not books
+
+
+def test_whitespace_image_commit_is_refused(tmp_path, monkeypatch, capsys):
+    p = load_registration(REPO / "prereg" / APPROVED)
+    repo, research, p, head = _accepted(tmp_path, monkeypatch, _delivery(p))
+    monkeypatch.setenv("TRADA_CODE_COMMIT", "   ")
+    code, o, e, books = _guarded(repo, monkeypatch, capsys, variant="1")
+    assert code == 64, (code, o, e)
+    assert "image commit" in e
+    assert not books
+
+
+def test_guard_returns_the_authorized_registration(tmp_path, monkeypatch):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    result = _auth(repo, research, p)
+    assert result.ok, result.errors
+    assert result.registration is not None
+    assert result.registration.sha256 == p.sha256
+    assert result.files
+
+
+def test_guard_refuses_a_tampered_snapshot_file(tmp_path, monkeypatch):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    bar_file = research / "snapshots" / "vintage-1" / "bars" / "SPY.csv"
+    bar_file.write_bytes(bar_file.read_bytes() + b"\n")
+    result = _auth(repo, research, p)
+    assert not result.ok
+    assert any("digest" in e for e in result.errors)
+
+
+def test_guard_refuses_changed_effective_settings(tmp_path, monkeypatch):
+    from trada.config import load_limits
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    object.__setattr__(limits, "buy_reserve", D("0.06"))
+    result = _auth(repo, research, p, limits=limits)
+    assert not result.ok
+
+
+def test_guard_accepts_a_valid_confirmation_addition(tmp_path, monkeypatch):
+    repo, research, p = _complete_scenario(tmp_path)
+    # Append a confirm_reported_value entry; the frozen initial bytes stay a prefix.
+    # It matches no flag, so it has no effect (T43) and does not break the guard.
+    res = repo / "prereg" / "base-trend-001.resolutions.toml"
+    res.write_text(res.read_text() +
+                   '\n[[entry]]\nkind = "confirm_reported_value"\nrecord_digest = "sha256:rec"\n'
+                   'independent_source = "https://issuer.example 2026-12-08 sha256:' + "0" * 64 + '"\n'
+                   'reviewer = "qa"\nreplacement_digest = "sha256:rep"\nauthor = "irbux"\n',
+                   encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "resolution"], cwd=repo, check=True, capture_output=True)
+    _provenance(monkeypatch, repo)
+    result = _auth(repo, research, p)
     assert result.ok, result.errors

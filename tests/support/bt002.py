@@ -21,30 +21,52 @@ from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
-from types import SimpleNamespace
 
 import trada
 import trada_fetch
 from trada.canonical import canonical_dumps
 from trada.clock import FixedClock
-from trada.config import SizingConfig, load_limits
+from trada.config import load_limits, SizingConfig
 from trada.data.cache import bar_content_digest, bar_to_row
+from trada.data.events import Split
 from trada.prereg import load_registration
 from trada.research.guard import settings_digest, source_tree_digest
 from trada.research.ledger import init_ledger
+
 from tests.support.backtest import calendar
-from tests.test_review_round5_research import _SyntheticSource
+from tests.support.fetch_env import _SyntheticSource
+
 
 REPO = Path(__file__).resolve().parents[2]
+
+
 PREREG = REPO / "prereg"
+
+
 PKG = Path(trada.__file__).resolve().parent
+
+
 CAL = calendar()
+
+
 SEAL = date(2011, 2, 1)
+
+
 FIXED_SYMBOL = "EEM"
+
+
 FIXED_DAY = date(2008, 10, 28)
+
+
 FIXED_CLOSE = D("23.34")
+
+
 BT2 = "base-trend-002"
+
+
 NOW = __import__("datetime").datetime(2026, 12, 12, 12, tzinfo=__import__("datetime").timezone.utc)
+
+
 Q = D("0.0001")
 
 
@@ -297,8 +319,6 @@ def passing_env(tmp_path, monkeypatch, *, source_kwargs=None, kibot_changes=None
     return env
 
 
-# --- private files and entries ---------------------------------------------------------
-
 def issuer_copy(research: Path, body: str) -> str:
     raw = body.encode()
     digest = sha(raw)
@@ -402,7 +422,7 @@ def correct(env: Env, record_digest, symbol, day, field, new_value, *, quoted_va
 
 
 def authorize(repo: Path, out: str) -> str:
-    from tests.test_prb_sealing import _entry_block
+    from tests.support.fetch_env import _entry_block
     vf = repo / "prereg" / "base-trend-002.vintages.toml"
     head = vf.read_text() if vf.exists() else 'schema = "trada/prereg-vintages/1"\nregistration = "base-trend-002"\n'
     vf.write_text(head + _entry_block(out))
@@ -483,3 +503,112 @@ def rewrite_bound_bars(env: Env, change) -> None:
         prev = rec["hash"]
         out.append(canonical_dumps(rec))
     ledger.write_text("\n".join(out) + "\n")
+
+
+EX_2005 = date(2005, 6, 9)
+
+
+EX_2008 = date(2008, 7, 24)
+
+
+SPLITS = {("EEM", EX_2005): 3, ("IJR", EX_2005): 3, ("EFA", EX_2005): 3, ("IYR", EX_2005): 2,
+          ("EEM", EX_2008): 3}
+
+
+RELEASE_2005 = (
+    "For Immediate Release\n"
+    "Example Funds Announce Share Splits\n"
+    "San Francisco, May 25, 2005 - The boards authorized a three-for-one or two-for-one split "
+    "of the funds listed below for holders of record on June 6, 2005, payable on June 8, 2005. "
+    "Fund shares will begin trading on a split-adjusted basis on June 9, 2005.\n"
+    "EEM 3.0\nIJR 3.0\nEFA 3.0\nIYR 2.0\n")
+
+
+SUPPLEMENT_2008 = (
+    "Example Inc. Supplement dated July 11, 2008 to the Prospectus dated January 1, 2008 for the "
+    "Example Emerging Markets Fund\n"
+    "The board authorized a 3 for 1 split of the shares of the Fund for holders of record on "
+    "July 21, 2008, effective after the close of trading on July 23, 2008. Fund shares will begin "
+    "trading on a split-adjusted basis on July 24, 2008.\n")
+
+
+NOTICES = {
+    "release_2005": dict(copy=RELEASE_2005, heading="Example Funds Announce Share Splits\nSan Francisco, ",
+                         quoted="May 25, 2005", announced_on=date(2005, 5, 25),
+                         effective="Fund shares will begin trading on a split-adjusted basis on June 9, 2005."),
+    "supplement_2008": dict(copy=SUPPLEMENT_2008, heading="Example Inc. Supplement dated ",
+                            quoted="July 11, 2008", announced_on=date(2008, 7, 11),
+                            effective="Fund shares will begin trading on a split-adjusted basis on July 24, 2008."),
+}
+
+
+class _FiveSplitsSource(Bt2Source):
+    """The 5 registered split events with no notice date. Prices before an ex-date are
+    the unadjusted prices: the post-split price times the split factor."""
+
+    def fetch_bars(self, symbol, start, end):
+        bars = super().fetch_bars(symbol, start, end)
+        out = []
+        for b in bars:
+            factor = D(1)
+            for (sym, ex), f in SPLITS.items():
+                if sym == symbol and b.day < ex:
+                    factor *= f
+            if factor != 1 and b.close is not None:
+                b = replace(b, open=b.open * factor, high=b.high * factor, low=b.low * factor,
+                            close=b.close * factor)
+            out.append(b)
+        return tuple(out)
+
+    def fetch_events(self, symbol, start, end):
+        splits = tuple(Split(sym, ex, D(f), D(1), announced_on=None, evidence_kind=None)
+                       for (sym, ex), f in sorted(SPLITS.items()) if sym == symbol and start <= ex <= end)
+        return (), splits
+
+
+def _five_env(tmp_path, monkeypatch, *, source=_FiveSplitsSource, notices=tuple(SPLITS), others=()):
+    """The five-split fixture. ``source`` makes the vendor source from the registration.
+    ``notices`` are the splits with no notice date (check 11). ``others`` lists the
+    (check, symbol, day) of each other issue that a variant expects; the default is none."""
+    repo, research, p = bt2_repo(tmp_path, monkeypatch)
+    src = source(p)
+    second = write_kibot(research, src, p)
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(write_evidence(research, p, second)))
+    env = Env(repo, research, p, src, monkeypatch)
+    rc, out, err = capture(trada_fetch.main, "bars", source_obj=src)
+    assert rc == 0, out + err
+    res = env.result()
+    issues = {(i.symbol, i.day): i for i in res["report"].issues
+              if i.check == 11 and i.detail.startswith("split not known")}
+    assert set(issues) == set(notices), [(i.check, i.symbol, i.day, i.detail) for i in res["report"].issues]
+    found = [i for i in res["report"].issues if i.check != 11]
+    assert sorted((i.check, i.symbol, i.day) for i in found) == sorted(others), \
+        [(i.check, i.symbol, i.day, i.detail) for i in found]
+    splits = {(s.symbol, s.ex_date): s for sym in res["history"].splits for s in res["history"].splits[sym]}
+    return env, issues, splits
+
+
+def _entry(env, issue, split, notice):
+    from trada.data.cache import event_content_digest, events_to_rows
+    n = NOTICES[notice]
+    sha = issuer_copy(env.research, n["copy"])
+    completed = replace(split, announced_on=n["announced_on"], evidence_kind="date_only", announced_at=None)
+    qsha = quotation_file(env.research, {
+        "schema": "trada/quotation/1", "finding_digest": issue.record_digest, "field": "split_notice_date",
+        "notice": {"copy_sha256": sha, "quoted": n["quoted"], "heading": n["heading"],
+                   "effective_quoted": n["effective"]}})
+    return entry_toml(kind="supply_missing_fact", record_digest=issue.record_digest,
+                      source_url="https://issuer.example/notice",
+                      independent_source=f"https://issuer.example/notice 2026-12-12 sha256:{sha}",
+                      reviewer="qa",
+                      replacement_digest=event_content_digest(events_to_rows((), (completed,), ())),
+                      author="irbux", announced_on=n["announced_on"].isoformat(),
+                      announcement_evidence_kind="date_only", quotation_sha256=qsha)
+
+
+def _supplies(env, issues, splits, *, eem_2008="supplement_2008"):
+    text = ""
+    for key in sorted(SPLITS):
+        notice = eem_2008 if key == ("EEM", EX_2008) else "release_2005"
+        text += _entry(env, issues[key], splits[key], notice)
+    return text

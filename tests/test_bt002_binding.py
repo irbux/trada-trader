@@ -20,34 +20,37 @@ import pytest
 import trada.cli as cli
 import trada_fetch
 from trada.canonical import canonical_dumps, decimal_str, hash_canonical
-from trada.config import SizingConfig, load_limits
+from trada.config import load_limits, SizingConfig
 from trada.data.bars import Bar, regular_bar
 from trada.data.cache import PinnedReader
 from trada.data.quality import (
-    REASON_PRICE_GAP,
     check_second_source,
     large_move_flags,
     parse_report_price,
+    REASON_PRICE_GAP,
     second_source_bar_findings,
     second_source_finding,
 )
 from trada.journal import GENESIS_HASH, record_hash
 from trada.research.guard import authorize_real_run
 from trada.research.ledger import Ledger
+
 from tests.support.bt002 import (
-    FIXED_DAY,
-    FIXED_SYMBOL,
-    PKG,
-    REPO,
+    _five_env,
+    _supplies,
     accept,
     bar_digest,
     capture,
     commit,
     confirm,
     correct,
+    FIXED_DAY,
+    FIXED_SYMBOL,
+    git,
     guard,
     passing_env,
-    receipt_for,
+    PKG,
+    REPO,
     rewrite_bound_bars,
     rewrite_report,
     sha,
@@ -62,8 +65,7 @@ from tests.test_bt002_guard import (
     _missing_env,
     _small_correction,
 )
-from tests.test_bt002_quotations import DAY, SYM, _check3_digest, _gap_env, _move_env
-from tests.test_bt002_review2 import _five_env, _supplies
+from tests.test_bt002_quotations import _check3_digest, _gap_env, _move_env, DAY, SYM
 
 
 def _accepted_receipt(env) -> dict:
@@ -175,8 +177,6 @@ def _two_day_confirmed_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return env
 
 
-# --- T1: genuine fixtures, bound_bars count, no second-source opens during guard ---
-
 @pytest.mark.parametrize("name,expected_rows", [
     ("passing", 0),
     ("confirmed", 1),
@@ -279,8 +279,6 @@ def test_t1_genuine_fixtures_bind_bars_without_opening_second_source(
     assert result.ok, result.errors
 
 
-# --- Risk 4 (SME finding 4): consecutive corrected closes restore previous close together ---
-
 def test_risk4_verify_correct_facts_join_equals_guard_large_move_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -337,8 +335,6 @@ def test_risk4_verify_correct_facts_join_equals_guard_large_move_flags(
     assert result.ok, result.errors
 
 
-# --- T2: A1 (check-3-first order and check-12-first order) ---
-
 @pytest.mark.parametrize("order", ["check3_first", "check12_first"])
 def test_t2_a1_rewritten_check12_digest_in_all_three_copies_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str
@@ -361,8 +357,6 @@ def test_t2_a1_rewritten_check12_digest_in_all_three_copies_is_refused(
     _restore(env, original)
     assert guard(env).ok
 
-
-# --- T3: P1 variant (changed check-3 digest, old_value, and delivered bar digest) ---
 
 def test_t3_p1_rewritten_old_close_delivered_digest_and_check3_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -390,8 +384,6 @@ def test_t3_p1_rewritten_old_close_delivered_digest_and_check3_is_refused(
     _restore(env, original)
     assert guard(env).ok
 
-
-# --- T4: visible check-12 and check-3 issues including is_flag ---
 
 @pytest.mark.parametrize("case", [
     "changed_digest",
@@ -439,8 +431,6 @@ def test_t4_visible_check3_is_flag_rewrite_is_refused(
     assert guard(env).ok
 
 
-# --- T5: fixed_close.outcome ---
-
 def test_t5_fixed_close_outcome_must_match_corrections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -458,8 +448,6 @@ def test_t5_fixed_close_outcome_must_match_corrections(
     _restore(env2, orig2)
     assert guard(env2).ok
 
-
-# --- T6: precision (second_source trailing zero + smallest valid Price round-trip) ---
 
 def test_t6_second_source_trailing_zero_on_gap_field_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -486,8 +474,6 @@ def test_t6_smallest_valid_price_round_trip_preserves_scale() -> None:
     assert [i.record_digest for i in i1] == [i.record_digest for i in i2]
 
 
-# --- T7: complete join in both orders ---
-
 @pytest.mark.parametrize("order", ["check12_first", "check3_first"])
 @pytest.mark.parametrize("drop_kind", ["check3", "check12"])
 def test_t7_removing_either_joined_digest_from_both_lists_is_refused(
@@ -509,8 +495,6 @@ def test_t7_removing_either_joined_digest_from_both_lists_is_refused(
     _restore(env, original)
     assert guard(env).ok
 
-
-# --- T8: full rewrite with rewrite_bound_bars and rewrite_report ---
 
 def test_t8_a_full_rewrite_of_p1_with_bound_bars_fails_on_committed_record_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -598,8 +582,6 @@ def test_t8_d_changed_second_source_close_on_confirmed_finding_fails_on_committe
     assert not result.ok
     assert any("record digest" in e or "committed" in e for e in result.errors), result.errors
 
-
-# --- T9: malformed bound_bars ---
 
 @pytest.mark.parametrize("case", [
     "missing_key",
@@ -797,8 +779,6 @@ def test_malformed_run_started_identity_refuses_before_run_starts(
     assert "malformed run_started" in failed[-1]["data"]["error"]
 
 
-# --- T10: one ledger read during authorize_real_run ---
-
 def test_t10_guard_reads_ledger_exactly_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -816,8 +796,6 @@ def test_t10_guard_reads_ledger_exactly_once(
     assert result.ok, result.errors
     assert calls == 1
 
-
-# --- T11: extreme second-source and vendor prices ---
 
 @pytest.mark.parametrize("bad_price", ["1E+1000000", "1E+2"])
 def test_t11_extreme_second_source_price_refused_with_exit_64(
@@ -940,9 +918,9 @@ def test_cache_digest_mismatch_preserves_exit_code_and_message(
     fetch_command: str,
 ) -> None:
     if schema_version == "schema7":
-        from tests import test_review_round5_research as legacy_fetch
+        from tests.support.fetch_env import _passing_fetch_env
 
-        repo, research, src, prereg = legacy_fetch._passing_fetch_env(tmp_path, monkeypatch)
+        repo, research, src, prereg = _passing_fetch_env(tmp_path, monkeypatch)
         rc_bars, out_bars, err_bars = capture(
             trada_fetch.main, "bars", source_obj=src, registration=prereg.id
         )
@@ -993,9 +971,9 @@ def _env_with_bar_mutation(
     mutate_bar: Callable[[Bar], Bar],
 ) -> tuple[Path, Path, str]:
     if schema_version == "schema7":
-        from tests import test_review_round5_research as legacy_fetch
+        from tests.support.fetch_env import _passing_fetch_env
 
-        repo, research, src, prereg = legacy_fetch._passing_fetch_env(tmp_path, monkeypatch)
+        repo, research, src, prereg = _passing_fetch_env(tmp_path, monkeypatch)
         orig_fetch_bars = src.fetch_bars
 
         def wrapped_fetch_bars(symbol: str, start: date, end: date) -> tuple[Bar, ...]:
@@ -1087,8 +1065,6 @@ def test_non_limit_csv_error_preserves_exit_1_in_schema8(
         _assert_no_vintage_written(env.research)
 
 
-# --- T12: schema-7 ledger passes with no bound_bars key ---
-
 def test_t12_schema7_ledger_passes_without_bound_bars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1116,8 +1092,6 @@ def test_t12_schema7_ledger_passes_without_bound_bars(
     )
     assert result.ok, result.errors
 
-
-# --- T13: check_second_source refactor matches pre-refactor recorded digests and counts ---
 
 def test_t13_check_second_source_matches_pre_refactor_baseline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1186,8 +1160,6 @@ def test_t13_check_second_source_matches_pre_refactor_baseline(
     }
     assert hash_canonical(counts) == "sha256:ba40c404aa15195a29ef70850ecc20f56c00251c14e83dbc6ddd2f2015fa99b5"
 
-
-# --- T14: privacy across fetch check, fetch snapshot, refused backtest, logs, run_failed.error ---
 
 def test_t14_no_bound_or_delivered_prices_in_outputs_logs_or_run_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -1275,3 +1247,18 @@ def test_t14_no_bound_or_delivered_prices_in_outputs_logs_or_run_failed(
         assert rc_m == 64
         for text in (out_m, err_m, caplog.text):
             assert sentinel not in text and "987.65" not in text, text
+
+
+def test_a_guarded_schema_8_run_records_the_source_and_the_plan(tmp_path, monkeypatch, capsys):
+    from tests.support.bt002 import passing_env
+    from tests.support.fetch_env import _guarded
+    env = passing_env(tmp_path, monkeypatch)
+    accept(env)
+    monkeypatch.setenv("TRADA_CODE_COMMIT", git(env.repo, "rev-parse", "HEAD"))
+    code, out, err, _ = _guarded(env.repo, monkeypatch, capsys, variant="1",
+                                 reg=env.prereg_dir / "base-trend-002.toml")
+    assert code == 0, err
+    doc = json.loads(out)
+    for part in (doc, doc["identity"]):
+        assert (part["source"], part["plan"]) == ("eodhd", "EOD Historical Data: All World")
+    assert set(doc["identity"]["series_sources"].values()) == {"eodhd"}

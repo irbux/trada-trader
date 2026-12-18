@@ -9,23 +9,32 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import date
-from decimal import Decimal
 from pathlib import Path
 from typing import NoReturn
 
 import pytest
 
+import trada_fetch
 from trada.cli import main
 from trada.clock import FixedClock
-from trada.research.ledger import Ledger, LedgerError, init_ledger
-from tests.support.backtest import D, calendar
+from trada.prereg import load_registration
+from trada.research import runner
+from trada.research.ledger import init_ledger, Ledger, LedgerError
+
+from tests.support.backtest import calendar
+from tests.support.fetch_env import _fetch_env, _field_evidence, _SyntheticSource, CUTOFF, NOW
+
 
 REPO = Path(__file__).resolve().parent.parent
+
+
 CONFIG = REPO / "config" / "trada.toml"
+
+
 PREREG = REPO / "prereg" / "base-trend-001.toml"
+
+
 CAL = calendar()
-UTC = __import__("datetime").timezone.utc
-NOW = __import__("datetime").datetime(2026, 12, 9, 12, tzinfo=UTC)
 
 
 def _fixture(tmp_path):
@@ -435,3 +444,181 @@ def test_guarded_backtest_refuses_missing_final_newline(
         assert [r["type"] for r in ledger.records()] == [
             "genesis", "vintage_accepted", "run_started",
         ]
+
+
+def test_real_all_reports_the_selection(tmp_path, monkeypatch, capsys):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code = main(["--config", str(CONFIG), "backtest",
+                 "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                 "--window", "train-1", "--variant", "all", "--json"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    lines = [l for l in out.splitlines() if l.strip()]
+    selection = json.loads(lines[-1])["selection"]
+    assert selection["baseline_pair"] == [1, 0]
+    assert len(selection["variants"]) == 6
+    assert "winner" in selection and "cannot_certify" in selection
+    assert all("eligible" in v and "score" in v for v in selection["variants"])
+
+
+def test_real_all_text_prints_the_winner(tmp_path, monkeypatch, capsys):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code = main(["--config", str(CONFIG), "backtest",
+                 "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                 "--window", "train-1", "--variant", "all"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "selection: baseline pair (1, 0)" in out
+    assert "winner:" in out
+
+
+def _commit(repo, msg):
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", msg], cwd=repo, check=True, capture_output=True)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def _entry_block(out: str) -> str:
+    block = out[out.index("[[entry]]"):]
+    return (block.replace('accepted_by = "<owner>"', 'accepted_by = "irbux"')
+            .replace('accepted_on = "<YYYY-MM-DD>"', 'accepted_on = "2026-12-09"')
+            .replace('reason = "<owner reason>"', 'reason = "owner acceptance"'))
+
+
+def _provenance_at_head(monkeypatch, repo):
+    head = _commit_head(repo)
+    monkeypatch.setenv("TRADA_CODE_COMMIT", head)
+    return head
+
+
+def _commit_head(repo):
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def _guarded_all(monkeypatch, repo, research, capsys):
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code = main(["--config", str(CONFIG), "backtest",
+                 "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                 "--window", "train-1", "--variant", "all", "--json"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    return json.loads(out)
+
+
+def test_end_to_end_handoff_two_vintages_and_failed_snapshot(tmp_path, monkeypatch, capsys):
+    repo, research = _fetch_env(tmp_path, monkeypatch)
+    p = load_registration(repo / "prereg" / "base-trend-001.toml")
+    src = _SyntheticSource(p)
+    monkeypatch.setenv("TRADA_FIELD_EVIDENCE", str(_field_evidence(research, p)))
+
+    # Vintage 1: fetch, preview check, snapshot, owner commit, guarded run.
+    assert trada_fetch.main("bars", source_obj=src) == 0
+    assert trada_fetch.main("check", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    out = capsys.readouterr().out
+    header = 'schema = "trada/prereg-vintages/1"\nregistration = "base-trend-001"\n'
+    (repo / "prereg" / "base-trend-001.vintages.toml").write_text(header + _entry_block(out))
+    _commit(repo, "vintage 1")
+    _provenance_at_head(monkeypatch, repo)
+    doc = _guarded_all(monkeypatch, repo, research, capsys)
+    assert len(doc["results"]) == 6
+    assert doc["selection"]["winner"] is not None
+    assert all(r["vintage"] == 1 for r in doc["results"])
+    ident = doc["results"][0]["identity"]
+    assert ident["series_sources"]["SHV"] == "eodhd"
+    assert ident["risk_free_train1_convention"] == "rate_zero_before_proxy_inception"
+
+    # A failed snapshot on bad data: a training spike is an unresolved flag, so the
+    # snapshot refuses and writes no vintage (item 4).
+    bad = _SyntheticSource(p, spike_day=date(2006, 1, 10))
+    assert trada_fetch.main("bars", source_obj=bad) == 0
+    capsys.readouterr()
+    assert trada_fetch.main("snapshot", source_obj=bad) == 64
+    assert not (research / "snapshots" / "vintage-2").exists()
+
+    # Vintage 2: a clean new generation, a second accepted snapshot, owner commit, run.
+    assert trada_fetch.main("bars", source_obj=src) == 0
+    assert trada_fetch.main("snapshot", source_obj=src) == 0
+    out = capsys.readouterr().out
+    vfile = repo / "prereg" / "base-trend-001.vintages.toml"
+    vfile.write_text(vfile.read_text() + _entry_block(out))
+    _commit(repo, "vintage 2")
+    _provenance_at_head(monkeypatch, repo)
+    doc2 = _guarded_all(monkeypatch, repo, research, capsys)
+    assert all(r["vintage"] == 2 for r in doc2["results"])
+    ledger = Ledger(research, FixedClock(NOW))
+    accepted = [r["data"]["number"] for r in ledger.records() if r["type"] == "vintage_accepted"]
+    assert accepted == [1, 2]
+
+
+def test_programmatic_real_window_is_unlabeled(tmp_path):
+    p = load_registration(REPO / "prereg" / "base-trend-001.toml")
+    from trada.config import load_limits
+    from trada.data.bars import History
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    fake = _SyntheticSource(p)
+    hist = History(calendar=runner.load_default_calendar(), start=p.history_start,
+                   bars={s: fake.fetch_bars(s, p.history_start, CUTOFF)
+                         for s in (*p.symbols, p.risk_free_proxy)})
+    doc, _ = runner.run_real_window(p, limits, p.sizing, hist.calendar, history=hist, variant=1)
+    assert doc["source"] != "eodhd"
+    assert doc.get("real_data") is False
+
+
+def test_real_cli_run_completes_and_records(tmp_path, monkeypatch, capsys):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code = main(["--config", str(CONFIG), "backtest", "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                 "--window", "train-1", "--variant", "4"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    ledger = Ledger(research, FixedClock(NOW))
+    types = [r["type"] for r in ledger.records()]
+    assert "run_started" in types and "run_completed" in types
+    completed = [r for r in ledger.records() if r["type"] == "run_completed"]
+    seq = completed[-1]["data"]["sequence"]
+    report_path = research / "reports" / str(seq) / "report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text())
+    assert report["variant"] == 4
+    assert report["vintage"] == 1
+    assert "snapshot_digest" in report and "retrieval_time" in report
+    from trada.canonical import hash_canonical
+    assert hash_canonical(report) == completed[-1]["data"]["report_digest"]
+    assert main(["research", "verify"]) == 0
+
+
+def test_real_cli_all_runs_six_variants(tmp_path, monkeypatch, capsys):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code = main(["--config", str(CONFIG), "backtest", "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                 "--window", "train-1", "--variant", "all"])
+    capsys.readouterr()
+    assert code == 0
+    ledger = Ledger(research, FixedClock(NOW))
+    started = [r for r in ledger.records() if r["type"] == "run_started"]
+    assert len(started) == 6
+    assert sorted(r["data"]["variant"] for r in started) == [1, 2, 3, 4, 5, 6]
+
+
+def test_real_cli_refuses_date_overrides(tmp_path, monkeypatch, capsys):
+    repo, research, p = _complete_scenario(tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code = main(["--config", str(CONFIG), "backtest", "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                 "--window", "train-1", "--start", "2006-02-01", "--end", "2011-02-01"])
+    capsys.readouterr()
+    assert code == 64

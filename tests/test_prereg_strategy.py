@@ -2,24 +2,41 @@
 
 from __future__ import annotations
 
-import shutil
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from trada.data.calendar import load_calendar
-from trada.prereg import (PreregError, check_calendar, check_fold_dates, evidence_sha256,
-                          load_approval, load_registration, load_resolutions)
-from trada.strategy.base import StrategyError, WarmupError, compute_weights, get_strategy
-from trada.strategy.trend_rank import TrendRank
-from trada.data.bars import HistoryView
 import trada.data
+from trada.data.bars import History, HistoryView, regular_bar
+from trada.data.calendar import load_calendar
+from trada.prereg import (
+    check_calendar,
+    check_fold_dates,
+    check_limits_and_sizing,
+    evidence_sha256,
+    load_approval,
+    load_registration,
+    load_resolutions,
+    load_vintages,
+    PreregError,
+)
+from trada.strategy.base import compute_weights, get_strategy, StrategyError, WarmupError
+from trada.strategy.trend_rank import TrendRank
+
+from tests.support.backtest import calendar, make_limits
+
 
 REPO = Path(__file__).resolve().parent.parent
+
+
 PREREG = REPO / "prereg"
+
+
 CAL_PATH = Path(trada.data.__file__).resolve().parent / "calendars" / "xnys-v1.json"
+
+
 D = Decimal
 
 
@@ -28,8 +45,8 @@ def prereg():
     return load_registration(PREREG / "base-trend-001.toml")
 
 
-@pytest.fixture(scope="module")
-def calendar():
+@pytest.fixture(scope="module", name="calendar")
+def calendar_fixture():
     return load_calendar(CAL_PATH)
 
 
@@ -184,6 +201,7 @@ def test_registry():
     with pytest.raises(StrategyError):
         get_strategy("nope")
 
+
 def test_t75_trial_count_invariant(tmp_path):
     text = (PREREG / "base-trend-001.toml").read_text()
     # A successor with 6 prior trials and 6 variants needs cumulative_trials = 12.
@@ -197,3 +215,111 @@ def test_t75_trial_count_invariant(tmp_path):
     path2.write_text(good)
     p = load_registration(path2)
     assert p.cumulative_trials == 12
+
+
+PREREG_FILE = REPO / "prereg" / "base-trend-001.toml"
+
+
+def test_decimal_field_rejects_an_integer(tmp_path):
+    text = PREREG_FILE.read_text()
+    bad = text.replace('initial_equity_usd = "300"', "initial_equity_usd = 300", 1)
+    path = tmp_path / "bad.toml"
+    path.write_text(bad)
+    with pytest.raises(PreregError, match="decimal string"):
+        load_registration(path)
+
+
+def test_limits_compare_buy_reserve_and_price_deviation():
+    prereg = load_registration(PREREG_FILE)
+    from trada.config import SizingConfig
+    sizing = SizingConfig(prereg.sizing.headroom, prereg.sizing.rebalance_band,
+                          prereg.sizing.min_order_notional_usd, prereg.sizing.share_mode,
+                          prereg.sizing.quantity_step)
+    # A stricter 6% buy reserve against the registered 5% is refused (S4).
+    base = dict(allowed_symbols=prereg.symbols, max_weight_per_symbol="0.35")
+    stricter = make_limits(**base, buy_reserve="0.06")
+    with pytest.raises(PreregError, match="buy_reserve"):
+        check_limits_and_sizing(prereg, stricter, sizing, prereg.symbols)
+    deviant = make_limits(**base, max_price_deviation="0.02")
+    with pytest.raises(PreregError, match="max_price_deviation"):
+        check_limits_and_sizing(prereg, deviant, sizing, prereg.symbols)
+    # The registered values pass.
+    check_limits_and_sizing(prereg, make_limits(**base), sizing, prereg.symbols)
+
+
+def _vintage_text(number=1, predecessor=0):
+    return ('schema = "trada/prereg-vintages/1"\nregistration = "base-trend-001"\n'
+            '[[entry]]\n'
+            f'number = {number}\nsnapshot_digest = "sha256:x"\nsource = "eodhd"\nplan = "p"\n'
+            'schema = "trada/price-cache/1"\nretrieval_time = "2026-12-09T00:00:00Z"\n'
+            'calendar_hash = "sha256:c"\nscope = "train-1"\nledger_identity = "sha256:l"\n'
+            'acceptance_report_digest = "sha256:a"\naccepted_by = "irbux"\n'
+            f'accepted_on = "2026-12-09"\nreason = "r"\npredecessor = {predecessor}\n')
+
+
+def test_vintage_requires_predecessor(tmp_path):
+    text = _vintage_text().replace("predecessor = 0\n", "")
+    path = tmp_path / "v.toml"
+    path.write_text(text)
+    with pytest.raises(PreregError, match="predecessor"):
+        load_vintages(path)
+
+
+def test_vintage_numbers_must_be_sequential(tmp_path):
+    path = tmp_path / "v.toml"
+    path.write_text(_vintage_text(number=2, predecessor=1))  # first entry must be number 1
+    with pytest.raises(PreregError, match="sequential"):
+        load_vintages(path)
+
+
+CAL = calendar()
+
+
+def test_mid_month_view_uses_the_month_end_anchor():
+    # A mid-month decision uses the same calendar anchor (the last session of the
+    # prior month) as the month-end decision, so the weights match. The view date is
+    # not the anchor (S14, A.1, D.6). The old code used the view date and reversed.
+    from trada.strategy.base import compute_weights, get_strategy
+    strat = get_strategy("trend_rank")
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 28))
+    anchor = date(2005, 1, 31)
+    bars_a, bars_b = [], []
+    for i, d in enumerate(days):
+        if d <= anchor:
+            a, b = D(100) + D(i), D(120) - D(i)      # AAA up, BBB down in January
+        else:
+            a, b = D(120) - D(2) * i, D(100) + D(2) * i  # reverse in February
+        bars_a.append(regular_bar(d, a, a, a, a))
+        bars_b.append(regular_bar(d, b, b, b, b))
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars_a), "BBB": tuple(bars_b)})
+    params = {"lookback_sessions": 15, "top_k": 1}
+    month_end = hist.as_of(anchor, ("AAA", "BBB"))
+    mid = hist.as_of(date(2005, 2, 15), ("AAA", "BBB"))
+    w_end = compute_weights(strat, month_end, CAL.session_after(anchor), params)
+    w_mid = compute_weights(strat, mid, CAL.session_after(date(2005, 2, 15)), params)
+    assert w_end["AAA"] == D(1) and w_end["BBB"] == D(0)
+    assert dict(w_mid) == dict(w_end)
+
+
+def test_terminated_fund_gets_weight_zero():
+    # A fund with a documented termination known by the decision gets weight 0 even
+    # when its last bar is at the anchor and its trend is the strongest (S14). The old
+    # code ranked it and bought it.
+    from trada.data.events import Termination
+    from trada.strategy.base import compute_weights, get_strategy
+    strat = get_strategy("trend_rank")
+    days = CAL.sessions_between(date(2005, 1, 3), date(2005, 2, 28))
+    anchor = date(2005, 1, 31)
+    bars_a, bars_b = [], []
+    for i, d in enumerate(days):
+        bars_a.append(regular_bar(d, D(100) + D(i), D(100) + D(i), D(100) + D(i), D(100) + D(i)))
+        if d <= anchor:
+            b = D(100) + D(3) * i
+            bars_b.append(regular_bar(d, b, b, b, b))
+    hist = History(calendar=CAL, start=days[0], bars={"AAA": tuple(bars_a), "BBB": tuple(bars_b)},
+                   terminations={"BBB": Termination("BBB", anchor)})
+    view = hist.as_of(anchor, ("AAA", "BBB"))
+    weights = compute_weights(strat, view, CAL.session_after(anchor),
+                              {"lookback_sessions": 15, "top_k": 1})
+    assert weights["BBB"] == D(0)
+    assert weights["AAA"] == D(1)

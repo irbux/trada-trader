@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from trada.rules import check_account, check_plan
-from trada.models import Position
+from trada.models import OrderIntent, Position
+from trada.rules import check_account, check_plan, FundingInputs
 
-from tests.support.builders import D, account, fixture_limits, order, position
+from tests.support.backtest import _acc, make_limits, make_prereg
+from tests.support.builders import account, D, fixture_limits, order, position
+
 
 P100 = {"AAA": D(100), "BBB": D(100), "CCC": D(100), "DDD": D(100)}
 
@@ -300,3 +302,11 @@ def test_a2_negative_peak_breaches():
     report = check_account(account("-500", last_close="1000"), D(-100), fixture_limits())
     breach = _breach(report, "A2", "max_drawdown_from_peak")
     assert breach.observed is None
+
+
+def test_rejects_a_buy_with_no_reserved_mark():
+    limits = make_limits(max_turnover_per_session="2.0")
+    funding = FundingInputs(D(300), {}, D(0), make_prereg().fees)  # no reserved mark
+    buy = OrderIntent("AAA", "buy", D(1), "market", "day", None, D(100))
+    report = check_plan([buy], _acc("300", "300"), {}, {"AAA": D(100)}, limits, funding)
+    assert any(b.rule == "R12" for b in report.breaches)

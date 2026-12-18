@@ -90,3 +90,23 @@ class HookBroker:
         if self.after_submit is not None:
             self.after_submit(self.submitted, order)
         return order
+
+
+class FailAfterFirstSubmit(FaultInjectingBroker):
+    """The first submit_order succeeds; every later one fails with BrokerUnavailable."""
+
+    def __init__(self, inner, fail_reconcile_listing=False):
+        super().__init__(inner)
+        self.submits = 0
+        self.fail_reconcile_listing = fail_reconcile_listing
+
+    def submit_order(self, request):
+        self.submits += 1
+        if self.submits > 1:
+            raise BrokerUnavailable("injected")
+        return self.inner.submit_order(request)
+
+    def list_orders(self, *, since, open_only=False):
+        if self.fail_reconcile_listing and not open_only:
+            raise BrokerUnavailable("injected listing failure")
+        return self.inner.list_orders(since=since, open_only=open_only)
