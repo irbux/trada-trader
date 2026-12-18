@@ -8,8 +8,12 @@ import os
 # (an order dependence). The guard still blocks every socket a test opens.
 import ssl  # noqa: F401
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from tests.support.fetch_env import Handoff
 
 from tests.support.isolation import (
     FsyncCounter,
@@ -119,7 +123,7 @@ def state_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(scope="session")
-def accepted_all_variants(tmp_path_factory: pytest.TempPathFactory):
+def accepted_all_variants(tmp_path_factory: pytest.TempPathFactory) -> Handoff:
     """One clean delivery of every registered series, fetched, snapshotted and accepted
     as vintage 1, then all 6 variants of train-1 run with --json. Tests that read it
     must carry ``@pytest.mark.xdist_group("accepted-all-variants")``."""

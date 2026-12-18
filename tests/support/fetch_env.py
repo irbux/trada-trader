@@ -11,7 +11,9 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
-from typing import NamedTuple
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, NamedTuple
 from unittest.mock import patch
 
 import trada_fetch
@@ -580,18 +582,25 @@ def _passing_fetch_env(tmp_path, monkeypatch, *, spike_day=None):
     return repo, research, src, p
 
 
+Order = tuple[str, str, str, str]
+"""One submitted order: session, symbol, side and quantity."""
+
+
 class Handoff(NamedTuple):
-    file_digests: list
-    visible_issues: list
-    orders: list
-    doc: dict
+    """The read-only result of one real all-variants run. Shared fixtures hand the
+    same instance to several tests, so every collection is a tuple or a mapping proxy."""
+
+    file_digests: tuple[tuple[str, str, str], ...]
+    visible_issues: tuple[Mapping[str, Any], ...]
+    orders: tuple[tuple[tuple[Order, ...], tuple[Order, ...]], ...]
+    doc: Mapping[str, Any]
 
 
-def _orders(book):
+def _orders(book: Any) -> tuple[tuple[Order, ...], tuple[Order, ...]]:
     """The submitted orders of one variant: filled and unfilled, by session, symbol,
     side and quantity (review 14 / SME 13)."""
-    filled = [(str(t.day), t.symbol, t.side, str(t.qty)) for t in book.trades]
-    unfilled = [(r["day"], r["symbol"], r["side"], str(r["qty"])) for r in book.unfilled_orders]
+    filled = tuple((str(t.day), t.symbol, t.side, str(t.qty)) for t in book.trades)
+    unfilled = tuple((r["day"], r["symbol"], r["side"], str(r["qty"])) for r in book.unfilled_orders)
     return filled, unfilled
 
 
@@ -626,5 +635,8 @@ def handoff(tmp_path, monkeypatch, src, *, damage_later=None) -> Handoff:
                                          "--window", "train-1", "--variant", "all", "--json"])
     assert code == 0, out + err
     # The training file bytes (not the retrieval timestamp) bind the training input.
-    file_digests = sorted((f["symbol"], f["kind"], f["sha256"]) for f in snap_manifest["files"])
-    return Handoff(file_digests, report["visible_issues"], [_orders(b) for b in books], json.loads(out))
+    file_digests = tuple(sorted((f["symbol"], f["kind"], f["sha256"]) for f in snap_manifest["files"]))
+    return Handoff(file_digests=file_digests,
+                   visible_issues=tuple(MappingProxyType(i) for i in report["visible_issues"]),
+                   orders=tuple(_orders(b) for b in books),
+                   doc=MappingProxyType(json.loads(out)))

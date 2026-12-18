@@ -10,7 +10,9 @@ import json
 import subprocess
 from datetime import date
 from pathlib import Path
-from typing import NoReturn
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, NamedTuple, NoReturn
 
 import pytest
 
@@ -448,19 +450,37 @@ def test_guarded_backtest_refuses_missing_final_newline(
         ]
 
 
-@pytest.mark.xdist_group("accepted-all-variants")
-def test_real_all_reports_the_selection(accepted_all_variants):
-    selection = accepted_all_variants.doc["selection"]
+def test_real_all_reports_the_selection(tmp_path, monkeypatch, capsys):
+    repo, research, p = _complete_scenario(tmp_path)
+    _provenance(monkeypatch, repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRADA_RESEARCH_DIR", str(research))
+    code = main(["--config", str(CONFIG), "backtest",
+                 "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
+                 "--window", "train-1", "--variant", "all", "--json"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    lines = [l for l in out.splitlines() if l.strip()]
+    selection = json.loads(lines[-1])["selection"]
     assert selection["baseline_pair"] == [1, 0]
     assert len(selection["variants"]) == 6
     assert "winner" in selection and "cannot_certify" in selection
     assert all("eligible" in v and "score" in v for v in selection["variants"])
 
 
+class TextRun(NamedTuple):
+    """The exit code, stdout, stderr and ledger records of one text-mode run."""
+
+    code: int
+    out: str
+    err: str
+    records: tuple[Mapping[str, Any], ...]
+
+
 @pytest.fixture(scope="module")
-def all_variants_text_run(tmp_path_factory):
-    """train-1 with --variant all and text output on the complete scenario: the exit
-    code, the output and the ledger records after the run."""
+def all_variants_text_run(tmp_path_factory: pytest.TempPathFactory) -> TextRun:
+    """train-1 with --variant all and text output on the complete scenario. Tests that
+    read it must carry ``@pytest.mark.xdist_group("all-variants-text-run")``."""
     with pytest.MonkeyPatch.context() as mp:
         isolate(mp)
         repo, research, p = _complete_scenario(tmp_path_factory.mktemp("all-variants-text"))
@@ -470,15 +490,17 @@ def all_variants_text_run(tmp_path_factory):
         code, out, err = _capture(main, ["--config", str(CONFIG), "backtest",
                                          "--prereg", str(repo / "prereg" / "base-trend-001.toml"),
                                          "--window", "train-1", "--variant", "all"])
-        return code, out + err, Ledger(research, FixedClock(NOW)).records()
+        records = tuple(MappingProxyType(r) for r in Ledger(research, FixedClock(NOW)).records())
+        return TextRun(code, out, err, records)
 
 
 @pytest.mark.xdist_group("all-variants-text-run")
 def test_real_all_text_prints_the_winner(all_variants_text_run):
-    code, out, _ = all_variants_text_run
-    assert code == 0, out
-    assert "selection: baseline pair (1, 0)" in out
-    assert "winner:" in out
+    run = all_variants_text_run
+    assert run.code == 0, run.err
+    # The selection must be on stdout: a user who saves stdout keeps the winner.
+    assert "selection: baseline pair (1, 0)" in run.out, run.err
+    assert "winner:" in run.out, run.err
 
 
 def _commit(repo, msg):
@@ -604,9 +626,9 @@ def test_real_cli_run_completes_and_records(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.xdist_group("all-variants-text-run")
 def test_real_cli_all_runs_six_variants(all_variants_text_run):
-    code, out, records = all_variants_text_run
-    assert code == 0, out
-    started = [r for r in records if r["type"] == "run_started"]
+    run = all_variants_text_run
+    assert run.code == 0, run.err
+    started = [r for r in run.records if r["type"] == "run_started"]
     assert len(started) == 6
     assert sorted(r["data"]["variant"] for r in started) == [1, 2, 3, 4, 5, 6]
 
