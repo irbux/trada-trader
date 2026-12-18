@@ -2163,3 +2163,109 @@ def test_normal_publication_and_ledger_appends_keep_link_count_one(
     assert os.lstat(lock_path).st_nlink == 1
     assert (snapshots_dir / "vintage-1").is_dir()
     assert (snapshots_dir / "vintage-2").is_dir()
+
+
+@pytest.mark.parametrize("timing", ["pre_check", "under_lock"])
+def test_fetch_snapshot_refuses_ledger_missing_final_newline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+) -> None:
+    monkeypatch.delenv("TRADA_CONFIG", raising=False)
+    env = passing_env(tmp_path, monkeypatch)
+    snapshots_dir = env.research / "snapshots"
+    ledger = Ledger(env.research, FixedClock(NOW))
+    ledger_path = ledger.path
+    assert ledger.verify() == (True, "")
+    assert not snapshots_dir.exists()
+
+    def strip_final_newline() -> bytes:
+        raw = ledger_path.read_bytes()
+        assert raw.endswith(b"\n")
+        unterminated = raw.removesuffix(b"\n")
+        ledger_path.write_bytes(unterminated)
+        assert ledger.verify() == (True, "")
+        return unterminated
+
+    research_st = env.research.lstat()
+    research_id = (research_st.st_dev, research_st.st_ino)
+    real_flock = fcntl.flock
+    observed: dict[str, object] = {}
+    fd_count_before = _open_fd_count()
+
+    def is_research_fd(fd: object) -> bool:
+        if isinstance(fd, int):
+            fd_num = fd
+        else:
+            fileno = getattr(fd, "fileno", None)
+            if not callable(fileno):
+                return False
+            fd_num = int(fileno())
+        st = os.fstat(fd_num)
+        return (st.st_dev, st.st_ino) == research_id
+
+    if timing == "pre_check":
+        observed["ledger_before"] = strip_final_newline()
+        observed["tree_before"] = _research_tree_state(env.research)
+        observed["waited_for_lock"] = False
+        hold_fd = os.open(env.research, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            real_flock(hold_fd, fcntl.LOCK_EX)
+
+            def flock_must_not_wait(fd: int, operation: int) -> None:
+                if is_research_fd(fd) and (operation & fcntl.LOCK_EX):
+                    try:
+                        real_flock(fd, operation | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        observed["waited_for_lock"] = True
+                        raise
+                    return
+                real_flock(fd, operation)
+
+            monkeypatch.setattr(fcntl, "flock", flock_must_not_wait)
+            rc, out, err = _run_fetch_snapshot_cli(env)
+        finally:
+            real_flock(hold_fd, fcntl.LOCK_UN)
+            os.close(hold_fd)
+    else:
+        def flock_with_late_strip(fd: int, operation: int) -> None:
+            if (
+                is_research_fd(fd)
+                and (operation & fcntl.LOCK_EX)
+                and "ledger_before" not in observed
+            ):
+                observed["ledger_before"] = strip_final_newline()
+                observed["tree_before"] = _research_tree_state(env.research)
+                real_flock(fd, operation)
+                observed["research_locked"] = _is_research_dir_locked(env.research)
+                return
+            real_flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", flock_with_late_strip)
+        rc, out, err = _run_fetch_snapshot_cli(env)
+
+    assert _open_fd_count() == fd_count_before
+    if timing == "pre_check":
+        assert observed["waited_for_lock"] is False, observed
+    else:
+        assert observed.get("research_locked") is True, observed
+
+    assert rc == 64, (timing, rc, out, err)
+    assert not snapshots_dir.exists()
+    assert ledger_path.read_bytes() == observed["ledger_before"]
+    assert _research_tree_state(env.research) == observed["tree_before"]
+    assert not any(r["type"] == "vintage_accepted" for r in ledger.records())
+
+    combined = out + err
+    assert "refused:" in out, combined
+    assert "newline" in out, combined
+    assert "Traceback" not in combined
+    head = ledger.head()
+    assert head is not None
+    for forbidden in (
+        str(env.research),
+        "run-ledger.jsonl",
+        "vintage-1",
+        str(head["hash"]),
+    ):
+        assert forbidden not in combined, (timing, forbidden, combined)

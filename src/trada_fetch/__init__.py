@@ -519,6 +519,7 @@ _SYMLINK_REFUSAL = "the research directory must not contain symbolic links"
 _SCAN_ERROR_REFUSAL = "cannot scan the research directory for symbolic links"
 _HARDLINK_REFUSAL = "the ledger file and lock must not have hard links"
 _LEDGER_INSPECT_REFUSAL = "cannot inspect the ledger file or lock"
+_LEDGER_NEWLINE_REFUSAL = "the ledger file does not end with a newline"
 
 
 def _rename_noreplace(src: Path, dst: Path) -> None:
@@ -666,6 +667,44 @@ def _check_ledger_no_hardlinks(ledger: Ledger) -> RefuseSnapshot | None:
     return None
 
 
+def _check_ledger_final_newline(ledger: Ledger) -> RefuseSnapshot | None:
+    """Refuse a non-empty ledger file whose final byte is not a newline."""
+    try:
+        dir_fd = os.open(ledger.dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and ledger.dir.is_symlink():
+            return RefuseSnapshot(_SYMLINK_REFUSAL)
+        return RefuseSnapshot(_LEDGER_INSPECT_REFUSAL)
+    try:
+        try:
+            fd = os.open(ledger.path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return RefuseSnapshot(_SYMLINK_REFUSAL)
+            return RefuseSnapshot(_LEDGER_INSPECT_REFUSAL)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if st.st_nlink > 1:
+            return RefuseSnapshot(_HARDLINK_REFUSAL)
+        if not stat.S_ISREG(st.st_mode):
+            return RefuseSnapshot(_LEDGER_INSPECT_REFUSAL)
+        if st.st_size > 0:
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) != b"\n":
+                return RefuseSnapshot(_LEDGER_NEWLINE_REFUSAL)
+    except OSError:
+        return RefuseSnapshot(_LEDGER_INSPECT_REFUSAL)
+    finally:
+        os.close(fd)
+    return None
+
+
 def _evaluate_snapshot_decision(
     research: Path,
     prereg: Prereg,
@@ -685,6 +724,10 @@ def _evaluate_snapshot_decision(
     hardlink_refusal = _check_ledger_no_hardlinks(ledger)
     if hardlink_refusal is not None:
         return hardlink_refusal
+
+    newline_refusal = _check_ledger_final_newline(ledger)
+    if newline_refusal is not None:
+        return newline_refusal
 
     try:
         records = ledger.records()
