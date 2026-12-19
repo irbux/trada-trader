@@ -15,10 +15,10 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from trada.canonical import decimal_str, hash_canonical, sha256_hex
 from trada.data.bars import Bar
@@ -48,7 +48,15 @@ class CacheError(ValueError):
     """The cache generation is missing, corrupt or has an unknown schema."""
 
 
-class BarPriceFormatError(CacheError):
+class CacheRowFormatError(CacheError):
+    """A training row has an invalid date or price."""
+
+
+class CacheDateFormatError(CacheRowFormatError):
+    """A training row lacks a usable session or ex-date."""
+
+
+class BarPriceFormatError(CacheRowFormatError):
     """A non-empty bar price is outside the Price form."""
 
 
@@ -359,6 +367,79 @@ def read_current(cache_dir: str | Path, source: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
+def _classify_row_date(
+    raw: str, cutoff_date: date
+) -> Literal["train", "later", "malformed_train", "undatable"]:
+    """Use a recoverable date only to seal later rows, never to repair training data."""
+    try:
+        day = date.fromisoformat(raw)
+    except ValueError:
+        stripped = raw.strip()
+    else:
+        return "train" if day <= cutoff_date else "later"
+
+    if not stripped:
+        return "undatable"
+    try:
+        day = date.fromisoformat(stripped)
+    except ValueError:
+        try:
+            day = datetime.fromisoformat(stripped).date()
+        except ValueError:
+            return _classify_date_prefix(stripped, cutoff_date)
+    return "later" if day > cutoff_date else "malformed_train"
+
+
+def _classify_date_prefix(
+    text: str, cutoff_date: date
+) -> Literal["later", "malformed_train", "undatable"]:
+    """An impossible calendar date can still identify a row beyond the cutoff."""
+    prefix = re.match(r"^([0-9]{4})[-/]([0-9]{2})[-/]([0-9]{2})(?:$|[^0-9])", text)
+    if not prefix:
+        prefix = re.match(r"^([0-9]{4})([0-9]{2})([0-9]{2})(?:$|[^0-9])", text)
+    if not prefix:
+        return "undatable"
+    parts = tuple(map(int, prefix.groups()))
+    cutoff = (cutoff_date.year, cutoff_date.month, cutoff_date.day)
+    return "later" if parts > cutoff else "malformed_train"
+
+
+_EVENT_DATES = (
+    "pay_date",
+    "record_date",
+    "announced_on",
+    "cash_in_lieu_pay_date",
+    "cash_in_lieu_announced_on",
+)
+
+
+def _training_rows(
+    rows: list[dict[str, str]], symbol: str, kind: str, cutoff_date: date | None
+) -> list[dict[str, str]]:
+    date_key = "date" if kind == "bars" else "ex_date"
+    if cutoff_date is None:
+        return [row for row in rows if row.get(date_key)]
+
+    train = []
+    for row in rows:
+        status = _classify_row_date(row.get(date_key) or "", cutoff_date)
+        if status == "train":
+            train.append(row)
+        elif status == "later":
+            continue
+        elif kind == "bars":
+            if status == "malformed_train":
+                raise CacheDateFormatError(f"invalid training bar date for {symbol}")
+        elif status == "malformed_train" or any(
+            row.get(key)
+            and _classify_row_date(row[key], cutoff_date)
+            in ("train", "malformed_train")
+            for key in _EVENT_DATES
+        ):
+            raise CacheDateFormatError(f"invalid training event date for {symbol}")
+    return train
+
+
 class PinnedReader:
     """Reads one pinned generation, read-only. It verifies every file digest."""
 
@@ -401,16 +482,7 @@ class PinnedReader:
             # Convert only the training partition (ruling L-7). In an older-format file
             # that mixes rows, later rows stay unread and unconverted; their content
             # (malformed or not) never reaches a quality check or an output.
-            date_key = "date" if kind == "bars" else "ex_date"
-            train = [
-                r
-                for r in rows
-                if r.get(date_key)
-                and (
-                    cutoff_date is None
-                    or date.fromisoformat(r[date_key]) <= cutoff_date
-                )
-            ]
+            train = _training_rows(rows, symbol, kind, cutoff_date)
             if kind == "bars":
                 self._bars[symbol] = tuple(row_to_bar(r, symbol=symbol) for r in train)
             else:

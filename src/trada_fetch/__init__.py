@@ -156,7 +156,7 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
     For a schema-8 registration it also verifies the generation against the adapter, the
     field evidence schema 2 and the second-source input, runs check 12 on every vendor
     bar and the fixed-close (EEM) control on the final rows (draft 1.5, the flow)."""
-    from trada.data.cache import BarPriceFormatError, PinnedReader, read_current
+    from trada.data.cache import CacheRowFormatError, PinnedReader, read_current
     from trada.data.bars import History
     from trada.data.calendar import load_calendar
     from trada.data.quality import (run_quality_checks, verify_confirmations,
@@ -206,7 +206,7 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
                 "messages": [f"generation {gen_id}: its source or plan differs from the adapter {source_name!r}"]}
     try:
         reader = PinnedReader(cache, source_name, gen_id)
-    except BarPriceFormatError as exc:
+    except CacheRowFormatError as exc:
         return {"ok": False, "blocking": (), "messages": [str(exc)]}
     gen_digest = reader.manifest["generation_digest"]
     cutoff = SEAL_AFTER

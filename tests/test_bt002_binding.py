@@ -1445,3 +1445,127 @@ def test_noncanonical_cutoff_refuses_before_market_data(
             assert rc == 64
             assert capsys.readouterr() == (expected, "")
             _assert_no_vintage_written(research)
+
+
+@pytest.mark.parametrize("schema", ["schema7", "schema8"])
+@pytest.mark.parametrize("bad_price", [False, True])
+def test_later_date_errors_preserve_fetch_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    bad_price: bool,
+) -> None:
+    from shutil import copytree
+
+    from tests.test_data_layer import _append_cache_rows
+
+    repo, research, registration = _env_with_bar_mutation(
+        tmp_path, monkeypatch, schema, lambda b: b
+    )
+    (current,) = (Path(os.environ["TRADA_CACHE_DIR"]) / "v1").glob("*/CURRENT")
+    folder = current.parent / "generations" / current.read_text().strip()
+    if bad_price:
+        day, _ = _rewrite_bar_price(folder, "open", "0100.00")
+
+    def run(root: Path) -> tuple[list[tuple[str, str]], dict[Path, bytes]]:
+        monkeypatch.setenv("TRADA_RESEARCH_DIR", str(root))
+        outputs = []
+        for command in ("check", "snapshot"):
+            rc = cli.main(
+                [
+                    "--config",
+                    str(repo / "config" / "trada.toml"),
+                    "fetch",
+                    command,
+                    "--registration",
+                    registration,
+                ]
+            )
+            out, err = capsys.readouterr()
+            assert err == ""
+            if bad_price:
+                assert rc == 64
+                assert out == f"refused: invalid delivered price for SPY {day} open\n"
+                _assert_no_vintage_written(root)
+            else:
+                assert rc == 0, out
+            outputs.append((out, err))
+        snap = root / "snapshots" / "vintage-1"
+        files = {
+            p.relative_to(snap): p.read_bytes() for p in snap.rglob("*") if p.is_file()
+        }
+        assert bool(files) == (not bad_price)
+        return outputs, files
+
+    expected = run(copytree(research, tmp_path / "control"))
+    dates = ("2011-02-02 ", "2011-02-02T00:00:00Z", "2011-02-30", "not-a-date")
+    _append_cache_rows(
+        folder,
+        "bars",
+        [{"date": raw, "bar_class": "regular", "high": "0100.00"} for raw in dates],
+    )
+    _append_cache_rows(
+        folder,
+        "events",
+        [
+            {
+                "kind": "dividend",
+                "ex_date": raw,
+                "amount": "1",
+                "announced_on": "2011-01-25" if raw != "not-a-date" else "",
+            }
+            for raw in dates
+        ],
+    )
+    actual = run(research)
+    assert actual == expected
+    for out, err in actual[0]:
+        for value in ("2011-02-02", "2011-02-30", "not-a-date", "0100.00"):
+            assert value not in out + err
+
+
+@pytest.mark.parametrize("schema", ["schema7", "schema8"])
+@pytest.mark.parametrize(
+    "kind,row",
+    [
+        ("bars", {"date": "2006-03-15 "}),
+        ("bars", {"date": "2011-02-01T00:00:00Z"}),
+        ("events", {"ex_date": "2006-03-15 "}),
+        ("events", {"ex_date": "", "pay_date": "2006-03-30"}),
+        ("events", {"ex_date": "not-a-date", "pay_date": "2006-03-30"}),
+    ],
+)
+def test_fetch_refuses_bad_training_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    kind: str,
+    row: dict[str, str],
+) -> None:
+    from tests.test_data_layer import _append_cache_rows
+
+    repo, research, registration = _env_with_bar_mutation(
+        tmp_path, monkeypatch, schema, lambda b: b
+    )
+    (current,) = (Path(os.environ["TRADA_CACHE_DIR"]) / "v1").glob("*/CURRENT")
+    folder = current.parent / "generations" / current.read_text().strip()
+    _append_cache_rows(folder, kind, [row])
+    for command in ("check", "snapshot"):
+        rc = cli.main(
+            [
+                "--config",
+                str(repo / "config" / "trada.toml"),
+                "fetch",
+                command,
+                "--registration",
+                registration,
+            ]
+        )
+        assert rc == 64
+        assert capsys.readouterr() == (
+            f"refused: invalid training {kind[:-1]} date for SPY\n",
+            "",
+        )
+        _assert_no_vintage_written(research)
