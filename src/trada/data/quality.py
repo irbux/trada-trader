@@ -16,6 +16,7 @@ from typing import Mapping
 
 from trada.canonical import hash_canonical
 from trada.data.bars import Bar, History
+from trada.data.cache import parse_price
 from trada.data.calendar import ExchangeCalendar
 from trada.data.events import Dividend, Split, is_known_before_open
 
@@ -114,6 +115,7 @@ def entry_digest(res: "Resolution") -> str:
 
 QUOTATION_SCHEMA = "trada/quotation/1"
 _CENT = Decimal("0.01")
+parse_report_price = parse_price
 
 
 def to_cent(value: Decimal) -> Decimal:
@@ -122,16 +124,6 @@ def to_cent(value: Decimal) -> Decimal:
     the active decimal context."""
     from decimal import ROUND_HALF_UP
     return value.quantize(_CENT, rounding=ROUND_HALF_UP)
-
-
-def parse_report_price(text: str) -> Decimal:
-    """Keep the delivered scale within the 28 digits used by the quality checks."""
-    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,18})?", text):
-        raise ValueError("invalid price form")
-    price = Decimal(text)
-    if price <= ZERO:
-        raise ValueError("expected a positive price")
-    return price
 
 
 def check_report_price(value: Decimal) -> Decimal:

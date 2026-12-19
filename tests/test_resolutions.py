@@ -768,7 +768,8 @@ def test_dividend_confirmation_binds_the_event_row(tmp_path, monkeypatch):
             if s != "SPY":
                 return bars
             factor = 1 + self.event_amount / next(b.close for b in bars if b.day == ex)
-            return tuple(replace(b, vendor_adj_close=b.close * (factor if b.day >= ex else 1))
+            return tuple(replace(b, vendor_adj_close=(b.close * factor).quantize(D("0.000001")))
+                         if b.day >= ex else replace(b, vendor_adj_close=b.close)
                          for b in bars)
 
     repo, research, p = _env(tmp_path, monkeypatch)
@@ -835,7 +836,8 @@ def test_second_distribution_cannot_supply_the_replacement_digest(tmp_path, monk
             if s != "SPY":
                 return bars
             factor = 1 + D("20.20") / next(b.close for b in bars if b.day == ex)
-            return tuple(replace(b, vendor_adj_close=b.close * (factor if b.day >= ex else 1))
+            return tuple(replace(b, vendor_adj_close=(b.close * factor).quantize(D("0.000001")))
+                         if b.day >= ex else replace(b, vendor_adj_close=b.close)
                          for b in bars)
 
     repo, research, p = _env(tmp_path, monkeypatch)
@@ -890,7 +892,8 @@ def test_two_equal_distributions_need_their_own_confirmations(tmp_path, monkeypa
             if s != "SPY":
                 return bars
             factor = 1 + D(40) / next(b.close for b in bars if b.day == ex)
-            return tuple(replace(b, vendor_adj_close=b.close * (factor if b.day >= ex else 1))
+            return tuple(replace(b, vendor_adj_close=(b.close * factor).quantize(D("0.000001")))
+                         if b.day >= ex else replace(b, vendor_adj_close=b.close)
                          for b in bars)
 
     repo, research, p = _env(tmp_path, monkeypatch)

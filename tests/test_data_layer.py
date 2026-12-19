@@ -204,7 +204,7 @@ def test_t43_resolution_needs_source_reviewer_digest(calendar):
         assert any(i.record_digest == flag.record_digest for i in rep.unresolved((bad,)))
 
 
-def _meta(source="eodhd"):
+def _meta(source: str = "eodhd") -> GenerationMeta:
     return GenerationMeta(source, "All World", "2026-12-08", "2026-12-09T00:00:00Z",
                           "2026-12-04", "XNYS", 1, "ce1edb44")
 
@@ -596,3 +596,208 @@ def test_cache_document_states_the_rate_units():
     assert "USD for each NEW share on the\n  ex-date basis" in text
     assert "USD for each share on the termination-day share basis" in text
     assert "rounded half up to the cent" in text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1e300000000",
+        "1E+1000000",
+        "0",
+        "0.00",
+        "Infinity",
+        "10000000000",
+        "１２",
+        "1.1234567890123456789",
+    ],
+)
+def test_invalid_bar_price_before_decimal(text: str) -> None:
+    from trada.data.cache import BarPriceFormatError, row_to_bar
+
+    row = bar_to_row(Bar(date(2010, 1, 4), "regular"))
+    row["open"] = text
+    with pytest.raises(
+        BarPriceFormatError, match="^invalid delivered price for 2010-01-04 open$"
+    ):
+        row_to_bar(row)
+
+
+def test_invalid_bar_price_leaves_decimal_flags_clear() -> None:
+    from decimal import InvalidOperation, localcontext
+
+    from trada.data.cache import BarPriceFormatError, row_to_bar
+
+    text = "1e99999999999999999999999999"
+    row = bar_to_row(Bar(date(2010, 1, 4), "regular"))
+    row["open"] = text
+    with localcontext() as ctx:
+        ctx.traps[InvalidOperation] = False
+        ctx.clear_flags()
+        with pytest.raises(BarPriceFormatError):
+            row_to_bar(row)
+        assert not ctx.flags[InvalidOperation]
+        Decimal(text)
+        assert ctx.flags[InvalidOperation]
+
+
+@pytest.mark.parametrize("kind", ["no_trade", "no_eligible_price"])
+def test_empty_bar_prices_and_zero_volume(kind: str) -> None:
+    from trada.data.cache import row_to_bar
+
+    bar = Bar(date(2010, 1, 4), kind, volume=D(0))
+    assert row_to_bar(bar_to_row(bar)) == bar
+
+
+def test_bar_price_limits_and_optional_adjusted_close() -> None:
+    from trada.data.cache import row_to_bar
+
+    bar = Bar(
+        date(2010, 1, 4),
+        "regular",
+        D("1"),
+        D("9999999999.999999999999999999"),
+        D("0.000000000000000001"),
+        D("1.5"),
+        D(10),
+    )
+    assert row_to_bar(bar_to_row(bar)) == bar
+
+
+@pytest.mark.parametrize("cutoff", ["20110201", "2011-W05-2"])
+def test_pinned_reader_compares_cutoff_dates(tmp_path: Path, cutoff: str) -> None:
+    from trada.data.cache import _file_entry
+
+    last = regular_bar(date(2011, 2, 1), D(100), D(100), D(100), D(100))
+    later = date(2011, 2, 2)
+    manifest = write_generation(
+        tmp_path,
+        "g1",
+        _meta(),
+        bars={"IEF": (last,)},
+        splits={"IEF": (Split("IEF", later, D(2), D(1)),)},
+    )
+    folder = tmp_path / "v1" / "eodhd" / "generations" / "g1"
+    rows = [
+        bar_to_row(last),
+        dict(bar_to_row(last), date=later.isoformat(), high="0100.00"),
+    ]
+    raw = _csv_bytes(BAR_COLUMNS, rows)
+    (folder / "bars" / "IEF.csv").write_bytes(raw)
+    entry = next(e for e in manifest["files"] if e["kind"] == "bars")
+    entry.update(_file_entry("IEF", "bars", rows, raw, BAR_COLUMNS))
+    manifest["cutoff_session"] = cutoff
+    manifest["generation_digest"] = generation_digest(manifest)
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+
+    reader = PinnedReader(tmp_path, "eodhd")
+    assert reader.bars("IEF") == (last,)
+    assert reader.events("IEF") == ((), (), ())
+
+
+@pytest.mark.parametrize("cutoff", ["2011-02-30", 20110201])
+def test_pinned_reader_rejects_invalid_cutoff(tmp_path: Path, cutoff: object) -> None:
+    manifest = write_generation(tmp_path, "g1", _meta(), bars={})
+    manifest["cutoff_session"] = cutoff
+    manifest["generation_digest"] = generation_digest(manifest)
+    path = tmp_path / "v1" / "eodhd" / "generations" / "g1" / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(CacheError, match="cutoff"):
+        PinnedReader(tmp_path, "eodhd")
+
+
+def _append_cache_rows(folder: Path, kind: str, extra: list[dict[str, str]]) -> None:
+    import csv
+
+    from trada.data.cache import EVENT_COLUMNS, _file_entry
+
+    path = folder / kind / "SPY.csv"
+    columns = BAR_COLUMNS if kind == "bars" else EVENT_COLUMNS
+    with path.open(newline="") as source:
+        rows = list(csv.DictReader(source))
+    rows.extend({key: row.get(key, "") for key in columns} for row in extra)
+    raw = _csv_bytes(columns, rows)
+    path.chmod(0o644)
+    path.write_bytes(raw)
+    manifest = folder / "manifest.json"
+    doc = json.loads(manifest.read_bytes())
+    entry = next(e for e in doc["files"] if e["kind"] == kind and e["symbol"] == "SPY")
+    entry.update(_file_entry("SPY", kind, rows, raw, columns))
+    doc["generation_digest"] = generation_digest(doc)
+    manifest.chmod(0o644)
+    manifest.write_text(json.dumps(doc))
+
+
+def _dated_cache(tmp_path: Path) -> tuple[Path, Bar]:
+    from dataclasses import replace
+
+    last = regular_bar(date(2011, 2, 1), D(100), D(100), D(100), D(100))
+    meta = replace(_meta(), cutoff_session=last.day.isoformat())
+    write_generation(tmp_path, "g1", meta, bars={"SPY": (last,)})
+    return tmp_path / "v1" / "eodhd" / "generations" / "g1", last
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "2011-02-02 ",
+        " 20110202",
+        "2011-W05-3 ",
+        "2011-02-02T00:00:00Z",
+        "2011-02-02 16:00:00",
+        "20110202T000000Z",
+        "2011-02-30",
+        "2011/02/02",
+        "2011-02-02Z",
+        "20110230",
+        "not-a-date",
+    ],
+)
+def test_reader_skips_unusable_later_dates(tmp_path: Path, raw: str) -> None:
+    folder, last = _dated_cache(tmp_path)
+    _append_cache_rows(
+        folder, "bars", [dict(bar_to_row(last), date=raw, high="0100.00")]
+    )
+    _append_cache_rows(
+        folder,
+        "events",
+        [
+            {
+                "kind": "dividend",
+                "ex_date": raw,
+                "amount": "1",
+                "announced_on": "2011-01-25" if raw != "not-a-date" else "",
+            }
+        ],
+    )
+    reader = PinnedReader(tmp_path, "eodhd")
+    assert reader.bars("SPY") == (last,)
+    assert reader.events("SPY") == ((), (), ())
+
+
+@pytest.mark.parametrize(
+    "kind,row",
+    [
+        ("bars", {"date": "2006-03-15 "}),
+        ("bars", {"date": "2011-02-01T00:00:00Z"}),
+        ("bars", {"date": "20060230"}),
+        ("events", {"ex_date": "2006-03-15 "}),
+        ("events", {"ex_date": "", "pay_date": "2006-03-30"}),
+        ("events", {"ex_date": "not-a-date", "pay_date": "2006-03-30"}),
+        ("events", {"ex_date": " ", "record_date": "2006-03-15 "}),
+        ("events", {"ex_date": "?", "announced_on": "2011-01-25"}),
+        ("events", {"ex_date": "?", "cash_in_lieu_pay_date": "2006-03-30"}),
+        ("events", {"ex_date": "?", "cash_in_lieu_announced_on": "2006/03/15"}),
+    ],
+)
+def test_reader_refuses_bad_training_date(
+    tmp_path: Path, kind: str, row: dict[str, str]
+) -> None:
+    from trada.data import cache
+
+    folder, _ = _dated_cache(tmp_path)
+    _append_cache_rows(folder, kind, [row])
+    with pytest.raises(
+        CacheError, match=f"^invalid training {kind[:-1]} date for SPY$"
+    ) as exc:
+        PinnedReader(tmp_path, "eodhd")
+    assert isinstance(exc.value, cache.CacheDateFormatError)
