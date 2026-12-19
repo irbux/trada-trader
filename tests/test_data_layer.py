@@ -596,3 +596,56 @@ def test_cache_document_states_the_rate_units():
     assert "USD for each NEW share on the\n  ex-date basis" in text
     assert "USD for each share on the termination-day share basis" in text
     assert "rounded half up to the cent" in text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1e300000000",
+        "1E+1000000",
+        "0",
+        "0.00",
+        "Infinity",
+        "10000000000",
+        "１２",
+        "1.1234567890123456789",
+    ],
+)
+def test_invalid_bar_price_before_decimal(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trada.data import cache
+
+    row = bar_to_row(Bar(date(2010, 1, 4), "regular"))
+    row["open"] = text
+
+    def checked_decimal(value: str) -> Decimal:
+        assert value != text, "invalid bar price reached Decimal"
+        return Decimal(value)
+
+    monkeypatch.setattr(cache, "Decimal", checked_decimal)
+    with pytest.raises(CacheError, match="^invalid delivered price for 2010-01-04 open$"):
+        cache.row_to_bar(row)
+
+
+@pytest.mark.parametrize("kind", ["no_trade", "no_eligible_price"])
+def test_empty_bar_prices_and_zero_volume(kind: str) -> None:
+    from trada.data.cache import row_to_bar
+
+    bar = Bar(date(2010, 1, 4), kind, volume=D(0))
+    assert row_to_bar(bar_to_row(bar)) == bar
+
+
+def test_bar_price_limits_and_optional_adjusted_close() -> None:
+    from trada.data.cache import row_to_bar
+
+    bar = Bar(
+        date(2010, 1, 4),
+        "regular",
+        D("1"),
+        D("9999999999.999999999999999999"),
+        D("0.000000000000000001"),
+        D("1.5"),
+        D(10),
+    )
+    assert row_to_bar(bar_to_row(bar)) == bar

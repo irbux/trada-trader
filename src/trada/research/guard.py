@@ -30,7 +30,7 @@ from typing import Any, NewType, TypeGuard
 from trada.canonical import hash_canonical, sha256_hex
 from trada.config import Limits, SizingConfig
 from trada.data.bars import Bar, History
-from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, bar_content_digest, bar_to_row,
+from trada.data.cache import (BAR_COLUMNS, EVENT_COLUMNS, BarPriceFormatError, bar_content_digest, bar_to_row,
                               event_content_digest, generation_digest, _parse_csv_bytes,
                               row_to_bar, rows_to_events)
 from trada.data.calendar import ExchangeCalendar
@@ -214,7 +214,10 @@ def _verify_snapshot(snapshot_dir: Path, vintage: Any, calendar: ExchangeCalenda
                 if row[date_key] > cutoff:
                     raise GuardError(f"{symbol} {kind}: a row after the cutoff is present")
         if kind == "bars":
-            bars[symbol] = tuple(row_to_bar(r) for r in rows)
+            try:
+                bars[symbol] = tuple(row_to_bar(r, symbol=symbol) for r in rows)
+            except BarPriceFormatError as exc:
+                raise GuardError(str(exc)) from exc
         else:
             divs, spl, terms = rows_to_events(symbol, rows)
             dividends[symbol], splits[symbol] = divs, spl

@@ -12,6 +12,7 @@ import csv
 import io
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from datetime import date, time
@@ -45,6 +46,19 @@ EVENT_HEADER_FORMS = (EVENT_COLUMNS, INTERMEDIATE_EVENT_COLUMNS, LEGACY_EVENT_CO
 
 class CacheError(ValueError):
     """The cache generation is missing, corrupt or has an unknown schema."""
+
+
+class BarPriceFormatError(CacheError):
+    """A non-empty bar price is outside the Price form."""
+
+
+def parse_price(text: str) -> Decimal:
+    """Keep the delivered scale within the 28 digits used by the quality checks."""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,18})?", text):
+        raise ValueError("invalid price form")
+    if not text.strip("0."):
+        raise ValueError("expected a positive price")
+    return Decimal(text)
 
 
 def _d(value: Decimal | None) -> str:
@@ -82,10 +96,29 @@ def bar_to_row(bar: Bar) -> dict[str, str]:
             "vendor_adj_close": _d(bar.vendor_adj_close)}
 
 
-def row_to_bar(row: Mapping[str, str]) -> Bar:
-    return Bar(date.fromisoformat(row["date"]), row["bar_class"],
-               _parse_d(row["open"]), _parse_d(row["high"]), _parse_d(row["low"]),
-               _parse_d(row["close"]), _parse_d(row["volume"]), _parse_d(row["vendor_adj_close"]))
+def row_to_bar(row: Mapping[str, str], *, symbol: str = "") -> Bar:
+    day = date.fromisoformat(row["date"])
+
+    def price(field: str) -> Decimal | None:
+        text = row[field]
+        if text == "":
+            return None
+        try:
+            return parse_price(text)
+        except ValueError as exc:
+            session = f"{symbol} {day}" if symbol else str(day)
+            raise BarPriceFormatError(f"invalid delivered price for {session} {field}") from exc
+
+    return Bar(
+        day,
+        row["bar_class"],
+        price("open"),
+        price("high"),
+        price("low"),
+        price("close"),
+        _parse_d(row["volume"]),
+        price("vendor_adj_close"),
+    )
 
 
 def events_to_rows(dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
@@ -368,7 +401,7 @@ class PinnedReader:
             train = [r for r in rows
                      if r.get(date_key) and (cutoff is None or r[date_key] <= cutoff)]
             if kind == "bars":
-                self._bars[symbol] = tuple(row_to_bar(r) for r in train)
+                self._bars[symbol] = tuple(row_to_bar(r, symbol=symbol) for r in train)
             else:
                 self._events[symbol] = rows_to_events(symbol, train)
         # The training reader never opens or hashes the later files (ruling L-7). They
