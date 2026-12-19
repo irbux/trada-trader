@@ -378,6 +378,10 @@ class PinnedReader:
         self._bars: dict[str, tuple[Bar, ...]] = {}
         self._events: dict[str, tuple[tuple[Dividend, ...], tuple[Split, ...], tuple[Termination, ...]]] = {}
         cutoff = manifest.get("cutoff_session")
+        try:
+            cutoff_date = date.fromisoformat(cutoff) if cutoff is not None else None
+        except (TypeError, ValueError) as exc:
+            raise CacheError("invalid cutoff session") from exc
         for entry in manifest["files"]:
             symbol, kind = entry["symbol"], entry["kind"]
             path = self.gen / kind / f"{symbol}.csv"
@@ -398,8 +402,15 @@ class PinnedReader:
             # that mixes rows, later rows stay unread and unconverted; their content
             # (malformed or not) never reaches a quality check or an output.
             date_key = "date" if kind == "bars" else "ex_date"
-            train = [r for r in rows
-                     if r.get(date_key) and (cutoff is None or r[date_key] <= cutoff)]
+            train = [
+                r
+                for r in rows
+                if r.get(date_key)
+                and (
+                    cutoff_date is None
+                    or date.fromisoformat(r[date_key]) <= cutoff_date
+                )
+            ]
             if kind == "bars":
                 self._bars[symbol] = tuple(row_to_bar(r, symbol=symbol) for r in train)
             else:

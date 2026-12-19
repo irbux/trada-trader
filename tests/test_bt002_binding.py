@@ -1274,7 +1274,12 @@ _BAD_BAR_PRICES = (
 
 
 def _rewrite_bar_price(
-    folder: Path, field: str, text: str, *, sealed: bool = False
+    folder: Path,
+    field: str,
+    text: str | None,
+    *,
+    sealed: bool = False,
+    cutoff: str | None = None,
 ) -> tuple[str, str]:
     from trada.data.cache import BAR_COLUMNS, _csv_bytes, _file_entry, generation_digest
 
@@ -1287,7 +1292,10 @@ def _rewrite_bar_price(
     rows = list(csv.DictReader(io.StringIO(path.read_text())))
     if sealed:
         rows.append(dict(rows[-1], date="2011-02-02"))
-    rows[-1][field] = text
+    if cutoff is not None:
+        doc["cutoff_session"] = cutoff
+    if text is not None:
+        rows[-1][field] = text
     raw = _csv_bytes(BAR_COLUMNS, rows)
     path.chmod(0o644)
     path.write_bytes(raw)
@@ -1404,3 +1412,36 @@ def test_snapshot_bar_price_refusal(
         failed = _ledger_records(env)[-1]
         assert failed["type"] == "run_failed"
         assert failed["data"]["error"] == reason
+
+
+@pytest.mark.parametrize("schema", ["schema7", "schema8"])
+@pytest.mark.parametrize("cutoff", ["20110201", "2011-W05-2"])
+def test_noncanonical_cutoff_refuses_before_market_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    cutoff: str,
+) -> None:
+    repo, research, registration = _env_with_bar_mutation(
+        tmp_path, monkeypatch, schema, lambda b: b
+    )
+    (current,) = (Path(os.environ["TRADA_CACHE_DIR"]) / "v1").glob("*/CURRENT")
+    folder = current.parent / "generations" / current.read_text().strip()
+    expected = f"refused: generation {folder.name} is a legacy mixed generation; fetch a new generation\n"
+    for high in (None, "0100.00"):
+        _rewrite_bar_price(folder, "high", high, sealed=high is None, cutoff=cutoff)
+        for command in ("check", "snapshot"):
+            rc = cli.main(
+                [
+                    "--config",
+                    str(repo / "config" / "trada.toml"),
+                    "fetch",
+                    command,
+                    "--registration",
+                    registration,
+                ]
+            )
+            assert rc == 64
+            assert capsys.readouterr() == (expected, "")
+            _assert_no_vintage_written(research)

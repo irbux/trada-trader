@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import shutil
 import stat
 from collections.abc import Collection, Mapping, Sequence
@@ -188,8 +189,12 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
     try:
         manifest_doc = json.loads(manifest_path.read_text("utf-8"))
         cutoff_text = manifest_doc.get("cutoff_session")
-        legacy = cutoff_text is None or date.fromisoformat(cutoff_text) > SEAL_AFTER
-    except (OSError, ValueError):
+        legacy = not (
+            isinstance(cutoff_text, str)
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", cutoff_text)
+            and date.fromisoformat(cutoff_text) <= SEAL_AFTER
+        )
+    except (OSError, ValueError, TypeError):
         manifest_doc, legacy = {}, True
     if legacy:
         return {"ok": False, "blocking": (),
