@@ -55,21 +55,27 @@ def test_t26_round_half_even_6dp():
 
 
 def test_t23_kill_cannot_win():
-    outcomes = [
-        VariantOutcome(1, [0.05, 0.05, 0.05], kill_latched=True, funding_latched=False),
-        VariantOutcome(2, [0.01, 0.02, 0.01], kill_latched=False, funding_latched=False),
-    ]
-    result = select_winner(outcomes)
-    assert result.winner == 2  # variant 1 has the higher score but latched
-    assert not result.eligible[1]
+    def outcomes(kill_latched):
+        return [
+            VariantOutcome(1, [0.05, 0.04, 0.06], kill_latched=kill_latched, funding_latched=False),
+            VariantOutcome(2, [0.01, 0.02, 0.01], kill_latched=False, funding_latched=False),
+        ]
+    assert select_winner(outcomes(False)).winner == 1  # the higher defined score wins
+    result = select_winner(outcomes(True))
+    assert result.winner == 2
+    assert result.scores[1] != UNDEFINED and not result.eligible[1]
 
 
 def test_t23_funding_failure_cannot_win():
-    outcomes = [
-        VariantOutcome(1, [0.05, 0.05], kill_latched=False, funding_latched=True),
-        VariantOutcome(2, [0.01, 0.02], kill_latched=False, funding_latched=False),
-    ]
-    assert select_winner(outcomes).winner == 2
+    def outcomes(funding_latched):
+        return [
+            VariantOutcome(1, [0.05, 0.04, 0.06], kill_latched=False, funding_latched=funding_latched),
+            VariantOutcome(2, [0.01, 0.02, 0.01], kill_latched=False, funding_latched=False),
+        ]
+    assert select_winner(outcomes(False)).winner == 1  # the higher defined score wins
+    result = select_winner(outcomes(True))
+    assert result.winner == 2
+    assert result.scores[1] != UNDEFINED and not result.eligible[1]
 
 
 def test_t23_all_latched_cannot_certify():

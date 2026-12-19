@@ -5,9 +5,10 @@ from __future__ import annotations
 import ast
 import dataclasses
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Mapping, Sequence
 
 import pytest
 
@@ -17,7 +18,7 @@ from trada.broker.simulated import SimulatedBroker
 from trada.canonical import canonical_dumps, hash_canonical
 from trada.clock import FixedClock
 from trada.journal import verify
-from trada.models import Mode, OrderRequest, Outcome
+from trada.models import Mode, OrderRequest, Outcome, OverlayResult
 from trada.session import CheckedPlan, PlanStale, SubmissionRefused
 from trada.signals import SessionInputsFile, StaticMarketData
 from trada.state import StateLocked
@@ -140,6 +141,77 @@ def test_drawdown_breach_engages_the_kill_switch(tmp_path, mode):
     snapshot = env.records("account_snapshot")[-1]["data"]
     assert snapshot["peak_equity"] == "100000.00"
     assert env.sim.sim_order_count() == 0
+
+
+def _mark_down_after_third_fill(env, symbol, price):
+    def hook(n, order):
+        if n == 3:
+            env.sim.sim_set_price(symbol, D(price))
+    return HookBroker(env.sim, after_submit=hook)
+
+
+def test_daily_loss_after_fills_engages_the_kill_switch(tmp_path):
+    env = make_env(tmp_path)
+    broker = _mark_down_after_third_fill(env, "AAA", "85")
+    result = env.runner(broker).run(Mode.PAPER)
+    assert result.outcome == "HALTED" and result.exit_code == 3
+    assert env.sim.sim_order_count() == 3
+    assert env.records("reconciliation")[0]["data"] == {"matched": True, "differences": []}
+    post = [r["data"] for r in env.records("account_snapshot") if r["data"]["phase"] == "post_session"]
+    assert post[0]["equity"] == "96798.75"  # 197 AAA marked from 101.25 to 85
+    assert [b["data"]["limit"] for b in env.records("limit_breach")] == ["daily_loss_limit"]
+    assert env.kill_engaged
+    assert kill_triggers(env) == ["daily_loss_limit"]
+    assert halts(env) == ["daily_loss_limit", "kill_switch_engaged"]  # then the end-of-session kill check
+
+
+def test_drawdown_after_fills_engages_the_kill_switch(tmp_path):
+    env = make_env(tmp_path)
+    assert env.runner().run(Mode.DRY_RUN).outcome == "DRY_RUN_CLEAN"  # peak 100000 in the journal
+    env.sim.sim_adjust_cash(Decimal("-14000"))
+    env.sim.sim_roll_day()  # 14 % below the peak, no daily loss before the session
+    broker = _mark_down_after_third_fill(env, "AAA", "92")
+    result = env.runner(broker).run(Mode.PAPER)
+    assert result.outcome == "HALTED" and result.exit_code == 3
+    assert env.sim.sim_order_count() == 3
+    assert env.records("reconciliation")[0]["data"]["matched"] is True
+    assert [b["data"]["limit"] for b in env.records("limit_breach")] == ["max_drawdown_from_peak"]
+    assert env.kill_engaged
+    assert kill_triggers(env) == ["max_drawdown"]
+    assert halts(env) == ["max_drawdown", "kill_switch_engaged"]  # then the end-of-session kill check
+
+
+class FixedOverlay:
+    """Multiplier 1 for each symbol, except the symbols in ``values``."""
+
+    mode: str = "fixed"
+
+    def __init__(self, values: Mapping[str, str]) -> None:
+        self.values = {s: D(v) for s, v in values.items()}
+
+    def multipliers(self, session_date: date, symbols: Sequence[str],
+                    now: datetime) -> Mapping[str, OverlayResult]:
+        return {s: OverlayResult(self.values.get(s, Decimal(1)), "run-test", "fixed", None)
+                for s in symbols}
+
+
+def test_overlay_multiplier_1_trades_the_base_plan(tmp_path):
+    env = make_env(tmp_path)
+    result = env.runner(overlay=FixedOverlay({"BBB": "1"})).run(Mode.PAPER)
+    assert result.outcome == "CLEAN"
+    assert env.sim.sim_order_count() == 3
+
+
+@pytest.mark.parametrize("multiplier", ["1.1", "0.9"])
+def test_overlay_multiplier_other_than_1_halts_before_submission(tmp_path, multiplier):
+    env = make_env(tmp_path)
+    result = env.runner(overlay=FixedOverlay({"BBB": multiplier})).run(Mode.PAPER)
+    assert result.outcome == "HALTED" and result.exit_code == 3
+    assert halts(env) == ["preflight_failed"]
+    preflight = {c["name"]: c for c in env.records("preflight")[0]["data"]["checks"]}
+    assert preflight["inputs"]["ok"] is False
+    assert env.sim.sim_order_count() == 0
+    assert env.records("submission_start") == []
 
 
 def _mismatch(kind):

@@ -157,10 +157,10 @@ def test_release_needs_operator_and_reason(kit, operator, reason):
         release(state_dir / "KILL", journal=journal, operator=operator, reason=reason, verify_ok=True)
 
 
-def _clean_session(journal, sid):
+def _clean_session(journal, sid, outcome="CLEAN", orders=1):
     journal.append("session_start", {"session_date": sid[:10], "mode": "paper"}, session_id=sid)
-    journal.append("session_end", {"outcome": "CLEAN", "exploratory": False, "orders_planned": 1,
-                                   "orders_filled": 1}, session_id=sid)
+    journal.append("session_end", {"outcome": outcome, "exploratory": False, "orders_planned": orders,
+                                   "orders_filled": orders}, session_id=sid)
 
 
 def test_release_resets_the_clean_streak(kit):
@@ -174,6 +174,18 @@ def test_release_resets_the_clean_streak(kit):
     assert clean_streak(journal.records()) == 0
     _clean_session(journal, "2026-12-09-paper-01")
     assert clean_streak(journal.records()) == 1
+
+
+def test_halted_session_resets_the_clean_streak(kit):
+    _, _, journal, _ = kit
+    # NO_CHANGE has an empty plan; the halt is a preflight halt before any plan.
+    _clean_session(journal, "2026-12-07-paper-01", "CLEAN", orders=3)
+    _clean_session(journal, "2026-12-08-paper-01", "NO_CHANGE", orders=0)
+    _clean_session(journal, "2026-12-09-paper-01", "HALTED", orders=0)
+    assert clean_streak(journal.records()) == 0
+    _clean_session(journal, "2026-12-10-paper-01", "CLEAN", orders=1)
+    _clean_session(journal, "2026-12-11-paper-01", "NO_CHANGE", orders=0)
+    assert clean_streak(journal.records()) == 2
 
 
 def test_recovery_lookup_that_raises_still_leaves_kill_engaged(tmp_path):
