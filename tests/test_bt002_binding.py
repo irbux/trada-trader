@@ -1262,3 +1262,310 @@ def test_a_guarded_schema_8_run_records_the_source_and_the_plan(tmp_path, monkey
     for part in (doc, doc["identity"]):
         assert (part["source"], part["plan"]) == ("eodhd", "EOD Historical Data: All World")
     assert set(doc["identity"]["series_sources"].values()) == {"eodhd"}
+
+
+_BAD_BAR_PRICES = (
+    ("open", ("1E+2", "1e300000000", "+100")),
+    ("high", ("01.5", "1.", "1E+1000000")),
+    ("low", ("NaN", "-1", "0")),
+    ("close", ("0.00", "1.1234567890123456789")),
+    ("vendor_adj_close", (" 100", "100 ")),
+)
+
+
+def _rewrite_bar_price(
+    folder: Path,
+    field: str,
+    text: str | None,
+    *,
+    sealed: bool = False,
+    cutoff: str | None = None,
+) -> tuple[str, str]:
+    from trada.data.cache import BAR_COLUMNS, _csv_bytes, _file_entry, generation_digest
+
+    manifest = folder / "manifest.json"
+    doc = json.loads(manifest.read_bytes())
+    entry = next(
+        e for e in doc["files"] if e["symbol"] == "SPY" and e["kind"] == "bars"
+    )
+    path = folder / "bars" / "SPY.csv"
+    rows = list(csv.DictReader(io.StringIO(path.read_text())))
+    if sealed:
+        rows.append(dict(rows[-1], date="2011-02-02"))
+    if cutoff is not None:
+        doc["cutoff_session"] = cutoff
+    if text is not None:
+        rows[-1][field] = text
+    raw = _csv_bytes(BAR_COLUMNS, rows)
+    path.chmod(0o644)
+    path.write_bytes(raw)
+    entry.update(_file_entry("SPY", "bars", rows, raw, BAR_COLUMNS))
+    doc["generation_digest"] = generation_digest(doc)
+    manifest.chmod(0o644)
+    manifest.write_text(canonical_dumps(doc))
+    return rows[-1]["date"], doc["generation_digest"]
+
+
+@pytest.mark.parametrize("schema", ["schema7", "schema8"])
+@pytest.mark.parametrize("field,prices", _BAD_BAR_PRICES)
+def test_cache_bar_price_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    field: str,
+    prices: tuple[str, ...],
+) -> None:
+    repo, research, registration = _env_with_bar_mutation(
+        tmp_path, monkeypatch, schema, lambda b: b
+    )
+    (current,) = (Path(os.environ["TRADA_CACHE_DIR"]) / "v1").glob("*/CURRENT")
+    folder = current.parent / "generations" / current.read_text().strip()
+    caplog.set_level(logging.DEBUG)
+    for price in prices:
+        day, _ = _rewrite_bar_price(folder, field, price)
+        for command in ("check", "snapshot"):
+            rc = cli.main(
+                [
+                    "--config",
+                    str(repo / "config" / "trada.toml"),
+                    "fetch",
+                    command,
+                    "--registration",
+                    registration,
+                ]
+            )
+            out, err = capsys.readouterr()
+            assert rc == 64
+            assert out == f"refused: invalid delivered price for SPY {day} {field}\n"
+            assert err == caplog.text == ""
+            _assert_no_vintage_written(research)
+
+
+def test_sealed_bar_price_is_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = passing_env(tmp_path, monkeypatch)
+    reader = PinnedReader(env.cache, env.src.name)
+    _rewrite_bar_price(reader.gen, "open", "1e300000000", sealed=True)
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(env.repo / "config" / "trada.toml"),
+                "fetch",
+                "check",
+                "--registration",
+                "base-trend-002",
+            ]
+        )
+        == 0
+    )
+    accept(env)
+    assert guard(env).ok
+
+
+@pytest.mark.parametrize("field,prices", _BAD_BAR_PRICES)
+def test_snapshot_bar_price_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+    prices: tuple[str, ...],
+) -> None:
+    from tests.support.bt002 import CAL
+    from trada.prereg import load_vintages
+    from trada.research.guard import GuardError, _verify_snapshot
+
+    env = passing_env(tmp_path, monkeypatch)
+    accept(env)
+    folder = env.research / "snapshots" / "vintage-1"
+    vf = env.prereg_dir / "base-trend-002.vintages.toml"
+    caplog.set_level(logging.DEBUG)
+    for price in prices:
+        day, generation = _rewrite_bar_price(folder, field, price)
+        digest = hash_canonical(
+            {"generation_digest": generation, "calendar_sha256": CAL.sha256}
+        )
+        old = _accepted_receipt(env)["data"]["snapshot_digest"]
+        vf.write_text(vf.read_text().replace(old, digest))
+        rewrite_report(env, lambda doc, value=digest: doc.update(snapshot_digest=value))
+        _rewrite_ledger_records(
+            env,
+            lambda records, value=digest: next(
+                r["data"] for r in records if r["type"] == "vintage_accepted"
+            ).update(snapshot_digest=value),
+        )
+
+        message = f"invalid delivered price for SPY {day} {field}"
+        with pytest.raises(GuardError) as exc:
+            _verify_snapshot(folder, load_vintages(vf).newest, CAL)
+        assert str(exc.value) == message
+        result = guard(env)
+        reason = f"vintage check failed: {message}"
+        assert not result.ok and list(result.errors) == [reason]
+        rc, out, err = _run_backtest(env, monkeypatch, tmp_path / "state")
+        assert rc == 64
+        assert out == caplog.text == ""
+        assert err == f"guard: {reason}\nrefused: {reason}\n"
+        failed = _ledger_records(env)[-1]
+        assert failed["type"] == "run_failed"
+        assert failed["data"]["error"] == reason
+
+
+@pytest.mark.parametrize("schema", ["schema7", "schema8"])
+@pytest.mark.parametrize("cutoff", ["20110201", "2011-W05-2"])
+def test_noncanonical_cutoff_refuses_before_market_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    cutoff: str,
+) -> None:
+    repo, research, registration = _env_with_bar_mutation(
+        tmp_path, monkeypatch, schema, lambda b: b
+    )
+    (current,) = (Path(os.environ["TRADA_CACHE_DIR"]) / "v1").glob("*/CURRENT")
+    folder = current.parent / "generations" / current.read_text().strip()
+    expected = f"refused: generation {folder.name} is a legacy mixed generation; fetch a new generation\n"
+    for high in (None, "0100.00"):
+        _rewrite_bar_price(folder, "high", high, sealed=high is None, cutoff=cutoff)
+        for command in ("check", "snapshot"):
+            rc = cli.main(
+                [
+                    "--config",
+                    str(repo / "config" / "trada.toml"),
+                    "fetch",
+                    command,
+                    "--registration",
+                    registration,
+                ]
+            )
+            assert rc == 64
+            assert capsys.readouterr() == (expected, "")
+            _assert_no_vintage_written(research)
+
+
+@pytest.mark.parametrize("schema", ["schema7", "schema8"])
+@pytest.mark.parametrize("bad_price", [False, True])
+def test_later_date_errors_preserve_fetch_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    bad_price: bool,
+) -> None:
+    from shutil import copytree
+
+    from tests.test_data_layer import _append_cache_rows
+
+    repo, research, registration = _env_with_bar_mutation(
+        tmp_path, monkeypatch, schema, lambda b: b
+    )
+    (current,) = (Path(os.environ["TRADA_CACHE_DIR"]) / "v1").glob("*/CURRENT")
+    folder = current.parent / "generations" / current.read_text().strip()
+    if bad_price:
+        day, _ = _rewrite_bar_price(folder, "open", "0100.00")
+
+    def run(root: Path) -> tuple[list[tuple[str, str]], dict[Path, bytes]]:
+        monkeypatch.setenv("TRADA_RESEARCH_DIR", str(root))
+        outputs = []
+        for command in ("check", "snapshot"):
+            rc = cli.main(
+                [
+                    "--config",
+                    str(repo / "config" / "trada.toml"),
+                    "fetch",
+                    command,
+                    "--registration",
+                    registration,
+                ]
+            )
+            out, err = capsys.readouterr()
+            assert err == ""
+            if bad_price:
+                assert rc == 64
+                assert out == f"refused: invalid delivered price for SPY {day} open\n"
+                _assert_no_vintage_written(root)
+            else:
+                assert rc == 0, out
+            outputs.append((out, err))
+        snap = root / "snapshots" / "vintage-1"
+        files = {
+            p.relative_to(snap): p.read_bytes() for p in snap.rglob("*") if p.is_file()
+        }
+        assert bool(files) == (not bad_price)
+        return outputs, files
+
+    expected = run(copytree(research, tmp_path / "control"))
+    dates = ("2011-02-02 ", "2011-02-02T00:00:00Z", "2011-02-30", "not-a-date")
+    _append_cache_rows(
+        folder,
+        "bars",
+        [{"date": raw, "bar_class": "regular", "high": "0100.00"} for raw in dates],
+    )
+    _append_cache_rows(
+        folder,
+        "events",
+        [
+            {
+                "kind": "dividend",
+                "ex_date": raw,
+                "amount": "1",
+                "announced_on": "2011-01-25" if raw != "not-a-date" else "",
+            }
+            for raw in dates
+        ],
+    )
+    actual = run(research)
+    assert actual == expected
+    for out, err in actual[0]:
+        for value in ("2011-02-02", "2011-02-30", "not-a-date", "0100.00"):
+            assert value not in out + err
+
+
+@pytest.mark.parametrize("schema", ["schema7", "schema8"])
+@pytest.mark.parametrize(
+    "kind,row",
+    [
+        ("bars", {"date": "2006-03-15 "}),
+        ("bars", {"date": "2011-02-01T00:00:00Z"}),
+        ("events", {"ex_date": "2006-03-15 "}),
+        ("events", {"ex_date": "", "pay_date": "2006-03-30"}),
+        ("events", {"ex_date": "not-a-date", "pay_date": "2006-03-30"}),
+    ],
+)
+def test_fetch_refuses_bad_training_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    kind: str,
+    row: dict[str, str],
+) -> None:
+    from tests.test_data_layer import _append_cache_rows
+
+    repo, research, registration = _env_with_bar_mutation(
+        tmp_path, monkeypatch, schema, lambda b: b
+    )
+    (current,) = (Path(os.environ["TRADA_CACHE_DIR"]) / "v1").glob("*/CURRENT")
+    folder = current.parent / "generations" / current.read_text().strip()
+    _append_cache_rows(folder, kind, [row])
+    for command in ("check", "snapshot"):
+        rc = cli.main(
+            [
+                "--config",
+                str(repo / "config" / "trada.toml"),
+                "fetch",
+                command,
+                "--registration",
+                registration,
+            ]
+        )
+        assert rc == 64
+        assert capsys.readouterr() == (
+            f"refused: invalid training {kind[:-1]} date for SPY\n",
+            "",
+        )
+        _assert_no_vintage_written(research)

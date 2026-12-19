@@ -12,12 +12,13 @@ import csv
 import io
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from trada.canonical import decimal_str, hash_canonical, sha256_hex
 from trada.data.bars import Bar
@@ -45,6 +46,27 @@ EVENT_HEADER_FORMS = (EVENT_COLUMNS, INTERMEDIATE_EVENT_COLUMNS, LEGACY_EVENT_CO
 
 class CacheError(ValueError):
     """The cache generation is missing, corrupt or has an unknown schema."""
+
+
+class CacheRowFormatError(CacheError):
+    """A training row has an invalid date or price."""
+
+
+class CacheDateFormatError(CacheRowFormatError):
+    """A training row lacks a usable session or ex-date."""
+
+
+class BarPriceFormatError(CacheRowFormatError):
+    """A non-empty bar price is outside the Price form."""
+
+
+def parse_price(text: str) -> Decimal:
+    """Keep the delivered scale within the 28 digits used by the quality checks."""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,18})?", text):
+        raise ValueError("invalid price form")
+    if not text.strip("0."):
+        raise ValueError("expected a positive price")
+    return Decimal(text)
 
 
 def _d(value: Decimal | None) -> str:
@@ -82,10 +104,29 @@ def bar_to_row(bar: Bar) -> dict[str, str]:
             "vendor_adj_close": _d(bar.vendor_adj_close)}
 
 
-def row_to_bar(row: Mapping[str, str]) -> Bar:
-    return Bar(date.fromisoformat(row["date"]), row["bar_class"],
-               _parse_d(row["open"]), _parse_d(row["high"]), _parse_d(row["low"]),
-               _parse_d(row["close"]), _parse_d(row["volume"]), _parse_d(row["vendor_adj_close"]))
+def row_to_bar(row: Mapping[str, str], *, symbol: str = "") -> Bar:
+    day = date.fromisoformat(row["date"])
+
+    def price(field: str) -> Decimal | None:
+        text = row[field]
+        if text == "":
+            return None
+        try:
+            return parse_price(text)
+        except ValueError as exc:
+            session = f"{symbol} {day}" if symbol else str(day)
+            raise BarPriceFormatError(f"invalid delivered price for {session} {field}") from exc
+
+    return Bar(
+        day,
+        row["bar_class"],
+        price("open"),
+        price("high"),
+        price("low"),
+        price("close"),
+        _parse_d(row["volume"]),
+        price("vendor_adj_close"),
+    )
 
 
 def events_to_rows(dividends: tuple[Dividend, ...], splits: tuple[Split, ...],
@@ -326,6 +367,79 @@ def read_current(cache_dir: str | Path, source: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
+def _classify_row_date(
+    raw: str, cutoff_date: date
+) -> Literal["train", "later", "malformed_train", "undatable"]:
+    """Use a recoverable date only to seal later rows, never to repair training data."""
+    try:
+        day = date.fromisoformat(raw)
+    except ValueError:
+        stripped = raw.strip()
+    else:
+        return "train" if day <= cutoff_date else "later"
+
+    if not stripped:
+        return "undatable"
+    try:
+        day = date.fromisoformat(stripped)
+    except ValueError:
+        try:
+            day = datetime.fromisoformat(stripped).date()
+        except ValueError:
+            return _classify_date_prefix(stripped, cutoff_date)
+    return "later" if day > cutoff_date else "malformed_train"
+
+
+def _classify_date_prefix(
+    text: str, cutoff_date: date
+) -> Literal["later", "malformed_train", "undatable"]:
+    """An impossible calendar date can still identify a row beyond the cutoff."""
+    prefix = re.match(r"^([0-9]{4})[-/]([0-9]{2})[-/]([0-9]{2})(?:$|[^0-9])", text)
+    if not prefix:
+        prefix = re.match(r"^([0-9]{4})([0-9]{2})([0-9]{2})(?:$|[^0-9])", text)
+    if not prefix:
+        return "undatable"
+    parts = tuple(map(int, prefix.groups()))
+    cutoff = (cutoff_date.year, cutoff_date.month, cutoff_date.day)
+    return "later" if parts > cutoff else "malformed_train"
+
+
+_EVENT_DATES = (
+    "pay_date",
+    "record_date",
+    "announced_on",
+    "cash_in_lieu_pay_date",
+    "cash_in_lieu_announced_on",
+)
+
+
+def _training_rows(
+    rows: list[dict[str, str]], symbol: str, kind: str, cutoff_date: date | None
+) -> list[dict[str, str]]:
+    date_key = "date" if kind == "bars" else "ex_date"
+    if cutoff_date is None:
+        return [row for row in rows if row.get(date_key)]
+
+    train = []
+    for row in rows:
+        status = _classify_row_date(row.get(date_key) or "", cutoff_date)
+        if status == "train":
+            train.append(row)
+        elif status == "later":
+            continue
+        elif kind == "bars":
+            if status == "malformed_train":
+                raise CacheDateFormatError(f"invalid training bar date for {symbol}")
+        elif status == "malformed_train" or any(
+            row.get(key)
+            and _classify_row_date(row[key], cutoff_date)
+            in ("train", "malformed_train")
+            for key in _EVENT_DATES
+        ):
+            raise CacheDateFormatError(f"invalid training event date for {symbol}")
+    return train
+
+
 class PinnedReader:
     """Reads one pinned generation, read-only. It verifies every file digest."""
 
@@ -345,6 +459,10 @@ class PinnedReader:
         self._bars: dict[str, tuple[Bar, ...]] = {}
         self._events: dict[str, tuple[tuple[Dividend, ...], tuple[Split, ...], tuple[Termination, ...]]] = {}
         cutoff = manifest.get("cutoff_session")
+        try:
+            cutoff_date = date.fromisoformat(cutoff) if cutoff is not None else None
+        except (TypeError, ValueError) as exc:
+            raise CacheError("invalid cutoff session") from exc
         for entry in manifest["files"]:
             symbol, kind = entry["symbol"], entry["kind"]
             path = self.gen / kind / f"{symbol}.csv"
@@ -364,11 +482,9 @@ class PinnedReader:
             # Convert only the training partition (ruling L-7). In an older-format file
             # that mixes rows, later rows stay unread and unconverted; their content
             # (malformed or not) never reaches a quality check or an output.
-            date_key = "date" if kind == "bars" else "ex_date"
-            train = [r for r in rows
-                     if r.get(date_key) and (cutoff is None or r[date_key] <= cutoff)]
+            train = _training_rows(rows, symbol, kind, cutoff_date)
             if kind == "bars":
-                self._bars[symbol] = tuple(row_to_bar(r) for r in train)
+                self._bars[symbol] = tuple(row_to_bar(r, symbol=symbol) for r in train)
             else:
                 self._events[symbol] = rows_to_events(symbol, train)
         # The training reader never opens or hashes the later files (ruling L-7). They

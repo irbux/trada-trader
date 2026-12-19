@@ -233,15 +233,19 @@ class _CentCorrectSource(_SyntheticSource):
         if symbol != "SPY":
             return bars
         prior = next(b.close for b in bars if b.day == date(2006, 1, 9))
-        scale = D("19.30") / prior
+        scale: D = D("19.30") / prior
+
+        def scaled(price: D) -> D:
+            return (price * scale).quantize(D("0.000001"))
+
         out = []
         for b in bars:
             if b.day == CORRECT_DAY:
                 out.append(regular_bar(b.day, D("20.64"), D("24.24"), D("20.10"), D("24.24"),
                                        b.volume, D("24.24")))
             else:
-                out.append(regular_bar(b.day, b.open * scale, b.high * scale, b.low * scale,
-                                       b.close * scale, b.volume, b.vendor_adj_close * scale))
+                out.append(regular_bar(b.day, scaled(b.open), scaled(b.high), scaled(b.low),
+                                       scaled(b.close), b.volume, scaled(b.vendor_adj_close)))
         return tuple(out)
 
 

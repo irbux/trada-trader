@@ -230,7 +230,8 @@ class _UndatedCashDividend(_SyntheticSource):
         if symbol != "SPY":
             return bars
         factor = 1 + D("0.08") / next(b.close for b in bars if b.day == self.ex)
-        return tuple(replace(b, vendor_adj_close=b.close * (factor if b.day >= self.ex else 1))
+        return tuple(replace(b, vendor_adj_close=(b.close * factor).quantize(D("0.000001")))
+                     if b.day >= self.ex else replace(b, vendor_adj_close=b.close)
                      for b in bars)
 
 

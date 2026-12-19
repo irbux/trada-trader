@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import shutil
 import stat
 from collections.abc import Collection, Mapping, Sequence
@@ -155,7 +156,7 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
     For a schema-8 registration it also verifies the generation against the adapter, the
     field evidence schema 2 and the second-source input, runs check 12 on every vendor
     bar and the fixed-close (EEM) control on the final rows (draft 1.5, the flow)."""
-    from trada.data.cache import PinnedReader, read_current
+    from trada.data.cache import CacheRowFormatError, PinnedReader, read_current
     from trada.data.bars import History
     from trada.data.calendar import load_calendar
     from trada.data.quality import (run_quality_checks, verify_confirmations,
@@ -188,8 +189,12 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
     try:
         manifest_doc = json.loads(manifest_path.read_text("utf-8"))
         cutoff_text = manifest_doc.get("cutoff_session")
-        legacy = cutoff_text is None or date.fromisoformat(cutoff_text) > SEAL_AFTER
-    except (OSError, ValueError):
+        legacy = not (
+            isinstance(cutoff_text, str)
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", cutoff_text)
+            and date.fromisoformat(cutoff_text) <= SEAL_AFTER
+        )
+    except (OSError, ValueError, TypeError):
         manifest_doc, legacy = {}, True
     if legacy:
         return {"ok": False, "blocking": (),
@@ -199,7 +204,10 @@ def _check_generation(prereg, prereg_dir: Path, cache: Path, research: Path, *,
         # the command before it reads a row.
         return {"ok": False, "blocking": (),
                 "messages": [f"generation {gen_id}: its source or plan differs from the adapter {source_name!r}"]}
-    reader = PinnedReader(cache, source_name, gen_id)
+    try:
+        reader = PinnedReader(cache, source_name, gen_id)
+    except CacheRowFormatError as exc:
+        return {"ok": False, "blocking": (), "messages": [str(exc)]}
     gen_digest = reader.manifest["generation_digest"]
     cutoff = SEAL_AFTER
     acceptance_dir = research / "acceptance"
