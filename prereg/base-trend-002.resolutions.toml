@@ -7,3 +7,12 @@
 # a new linked registration with trial accounting.
 schema = "trada/prereg-resolutions/1"
 registration = "base-trend-002"
+
+[[entry]]
+kind = "confirm_reported_value"
+record_digest = "sha256:311e1f17b7aa10201955d6187d94fcee3728984e3968c2b380f9a75da9776a73"
+replacement_digest = "sha256:fe811eadbe992930e0e1080a3e1169d0d242529b909b358d38017c4bcacf94db"
+source_url = "https://query1.finance.yahoo.com/v8/finance/chart/EEM?period1=1223596800&period2=1223942400&interval=1d"
+independent_source = "Yahoo Finance chart API, retrieved 2026-12-11, sha256:4b7fa988cb41aa1ef1edf85ae58535bc81bb7c8a10e7528400e4b48f59020392"
+author = "trada-sme"
+reviewer = "trada-reviewer"
