@@ -9,15 +9,29 @@ of the frozen resolutions file, which passes on both heads by design.
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal as D
+from pathlib import Path
 
 import pytest
 
 import trada_fetch
+from trada.canonical import sha256_hex
+from trada.config import load_limits, SizingConfig
 from trada.data.bars import Bar
-from trada.prereg import load_registration, load_resolutions, PreregError
+from trada.prereg import (
+    check_registration_names,
+    load_approval,
+    load_registration,
+    load_resolutions,
+    PreregError,
+    REGISTRATION_SCHEMA_8,
+    registration_paths,
+)
+from trada.research.guard import check_fetch_authorization
 
 from tests.support.bt002 import (
     accept,
@@ -28,7 +42,9 @@ from tests.support.bt002 import (
     correct,
     guard,
     passing_env,
+    PKG,
     PREREG,
+    REPO,
     write_evidence,
     write_kibot,
 )
@@ -672,6 +688,42 @@ def test_40_schema_8_accepts_quotation_sha256(tmp_path):
                     'quotation_sha256 = "' + "c" * 64 + '"\n')
     entries = load_resolutions(path, registration_schema=p.schema).entries
     assert entries[0].quotation_sha256 == "c" * 64
+
+
+def test_shipped_resolutions_cover_the_reviewed_findings_and_keep_fetch_authorized(tmp_path: Path) -> None:
+    paths = registration_paths(PREREG, "base-trend-002")
+    registration = load_registration(paths.registration)
+    assert registration.schema == REGISTRATION_SCHEMA_8
+    approval = load_approval(paths.approval)
+    resolutions = load_resolutions(paths.resolutions, registration_schema=registration.schema)
+    check_registration_names(registration, approval=approval, resolutions=resolutions)
+    assert sha256_hex(resolutions.initial_bytes) == approval.resolutions_initial_sha256
+
+    limits, _ = load_limits(REPO / "config" / "limits.toml")
+    sizing = registration.sizing
+    config = SizingConfig(sizing.headroom, sizing.rebalance_band, sizing.min_order_notional_usd,
+                          sizing.share_mode, sizing.quantity_step)
+    errors, _ = check_fetch_authorization(
+        prereg_dir=PREREG, research_dir=tmp_path, package_dir=PKG, registration_id=registration.id,
+        limits=limits, sizing_config=config, need_ledger=False,
+    )
+    assert errors == []
+
+    entries = resolutions.entries
+    assert len(entries) == len({e.record_digest for e in entries}) == 51
+    assert all(e.valid() and e.reviewer == "trada-reviewer" and e.reviewer != e.author for e in entries)
+    confirmations = [e for e in entries if e.kind == "confirm_reported_value"]
+    moves = [e for e in confirmations if e.field == ""]
+    assert len(moves) == 2 and all(e.quotation_sha256 == "" for e in moves)
+    splits = [e for e in entries if e.kind == "supply_missing_fact"]
+    assert Counter(e.author for e in splits) == {"trada-sme": 4, "irbux": 1}
+    assert all(e.announcement_evidence_kind == "date_only" for e in splits)
+    corrections = [e for e in entries if e.kind == "correct_fact"]
+    assert len(corrections) == 1
+    gaps = [e for e in confirmations if e.field in {"open", "close"}]
+    assert Counter(e.share_multiplier for e in gaps) == {"3": 6, "2": 2, "1": 35}
+    hashes = {e.quotation_sha256 for e in splits + corrections + gaps}
+    assert len(hashes) == 49 and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes)
 
 
 def test_40_the_shipped_resolutions_file_holds_no_quotation_key_and_no_decimal():
