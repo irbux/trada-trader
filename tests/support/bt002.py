@@ -29,7 +29,7 @@ from trada.clock import FixedClock
 from trada.config import load_limits, SizingConfig
 from trada.data.cache import bar_content_digest, bar_to_row
 from trada.data.events import Split
-from trada.prereg import load_registration
+from trada.prereg import load_registration, load_resolutions, REGISTRATION_SCHEMA_8
 from trada.research.guard import settings_digest, source_tree_digest
 from trada.research.ledger import init_ledger
 
@@ -145,8 +145,11 @@ def bt2_repo(tmp_path: Path, monkeypatch) -> tuple[Path, Path, object]:
     folder = repo / "prereg"
     folder.mkdir(parents=True)
     for name in ("base-trend-001.toml", "base-trend-002.toml", "base-trend-002.evidence.md",
-                 "base-trend-002.resolutions.toml", "base-trend-002.approval.toml"):
+                 "base-trend-002.approval.toml"):
         shutil.copy(PREREG / name, folder / name)
+    resolutions = load_resolutions(PREREG / "base-trend-002.resolutions.toml",
+                                   registration_schema=REGISTRATION_SCHEMA_8)
+    (folder / "base-trend-002.resolutions.toml").write_bytes(resolutions.initial_bytes)
     shutil.copytree(REPO / "config", repo / "config")
     write_build(folder)
     git(repo, "init", "-q")
