@@ -16,3 +16,12 @@ source_url = "https://query1.finance.yahoo.com/v8/finance/chart/EEM?period1=1223
 independent_source = "Yahoo Finance chart API, retrieved 2026-12-11, sha256:4b7fa988cb41aa1ef1edf85ae58535bc81bb7c8a10e7528400e4b48f59020392"
 author = "trada-sme"
 reviewer = "trada-reviewer"
+
+[[entry]]
+kind = "confirm_reported_value"
+record_digest = "sha256:afe03cba78966564cbe630eceb0e3224ea243980db9ce9aa58a716d8457e9df5"
+replacement_digest = "sha256:3a131501a2b836f628c645e62683e9e5d81d991e0b4d80872216f78792df9f61"
+source_url = "https://query1.finance.yahoo.com/v8/finance/chart/IYR?period1=1227830400&period2=1228176000&interval=1d"
+independent_source = "Yahoo Finance chart API, retrieved 2026-12-11, sha256:73ed471f3b4dd981ee8f968e1ce48257b19d2707bd11acea1af2bf354e25bbce"
+author = "trada-sme"
+reviewer = "trada-reviewer"
